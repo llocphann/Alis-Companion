@@ -1,0 +1,10 @@
+{
+  "id": "alis-companion",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "host": "Alis",
+  "session": "AlisSession.qml",
+  "output": "AlisOutput.qml",
+  "settings": "modules/settings/CompanionConfig.qml",
+  "binary": "native/bin/alis-companiond"
+}
