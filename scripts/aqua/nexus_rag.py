@@ -19,7 +19,7 @@ import tempfile
 import time
 import unicodedata
 
-from permission_store import is_forbidden_path
+from permission_store import is_forbidden_path, is_sensitive_path, is_symlink_raw
 
 IGNORED_VAULT_DIRS = frozenset({
     ".git",
@@ -472,45 +472,25 @@ def _extract_frontmatter_and_body(text: str, rel_path: str) -> tuple[str, list[s
 
 
 def _chunk_note_body(body: str, default_heading: str, max_chunk_chars: int = 950) -> list[tuple[str, str]]:
-    chunks: list[tuple[str, str]] = []
-    heading = default_heading
-    buf: list[str] = []
-    buf_len = 0
+    import knowledge_index
 
-    def _flush() -> None:
-        nonlocal buf, buf_len
-        joined = "\n".join(buf).strip()
-        if joined:
-            if len(joined) > max_chunk_chars:
-                joined = joined[:max_chunk_chars]
-            chunks.append((heading, joined))
-        buf = []
-        buf_len = 0
-
-    for line in str(body or "").splitlines():
-        s = line.strip()
-        if not s:
-            if buf_len >= max_chunk_chars - 120:
-                _flush()
-            continue
-        m_h = re.match(r"^(#{1,4})\s+(.+)$", s)
-        if m_h:
-            _flush()
-            heading = m_h.group(2).strip()[:140]
-            continue
-        if buf_len + len(s) + 1 > max_chunk_chars and buf:
-            _flush()
-        buf.append(s)
-        buf_len += len(s) + 1
-        if len(chunks) >= 24:
-            break
-    _flush()
-    if not chunks and body.strip():
-        chunks.append((default_heading, body.strip()[:max_chunk_chars]))
-    return chunks
+    chunks = knowledge_index.chunk_document(
+        body,
+        title=default_heading,
+        source_label=default_heading,
+        max_chunk_chars=max_chunk_chars,
+        overlap_ratio=0.15,
+        max_chunks=200,
+    )
+    if not chunks and str(body or "").strip():
+        return [(default_heading, str(body).strip()[:max_chunk_chars])]
+    return [(str(c["heading"]), str(c["content"])) for c in chunks]
 
 
 def _init_nexus_db(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("CREATE TABLE IF NOT EXISTS nexus_meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS nexus_files ("
@@ -551,8 +531,9 @@ def _index_single_file(
         "VALUES (?, ?, ?, ?, ?, ?)",
         (rel_str, st_mtime_ns, st_size, title, folder, tags_str),
     )
+    import knowledge_index
     rows = []
-    folded_meta = _fold_ascii(f"{rel_str} {title} {folder} {tags_str}")
+    folded_meta = knowledge_index.fold_text(f"{rel_str} {title} {folder} {tags_str}", include_cjk_bigrams=True)
     for hd, txt in chunks:
         rows.append((
             rel_str,
@@ -561,7 +542,7 @@ def _index_single_file(
             tags_str,
             hd,
             txt,
-            f"{folded_meta}\n{_fold_ascii(hd)}\n{_fold_ascii(txt)}",
+            f"{folded_meta}\n{knowledge_index.fold_text(hd, include_cjk_bigrams=True)}\n{knowledge_index.fold_text(txt, include_cjk_bigrams=True)}",
         ))
     conn.executemany(
         "INSERT INTO nexus_fts(rel_path, title, folder, tags, heading, body, folded) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -588,6 +569,10 @@ def sync_nexus_vault_index(
 
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
         _init_nexus_db(conn)
         meta = dict(conn.execute("SELECT key, value FROM nexus_meta").fetchall())
         prev_vault = meta.get("vault_path", "")
@@ -775,12 +760,16 @@ def search_nexus_knowledge(
             "indexedNotes": sync_info.get("indexedNotes", 0),
         }
 
-    conn = sqlite3.connect(str(db_path), timeout=3.0)
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
     scored_rows: list[tuple[float, dict]] = []
     try:
+        conn.execute("PRAGMA busy_timeout=5000")
         seen_keys: set[tuple[str, str]] = set()
         fts_expr_and = " AND ".join(f'"{t}"*' for t in terms[:6]) if terms else ""
         fts_expr_or = " OR ".join(f'"{t}"*' for t in terms[:8]) if terms else ""
+
+        def _esc_like(s: str) -> str:
+            return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
         def _run_fts(expr: str, bonus: float) -> None:
             if not expr:
@@ -788,12 +777,12 @@ def search_nexus_knowledge(
             where_clauses = ["nexus_fts MATCH ?"]
             params: list[object] = [expr]
             if folder:
-                where_clauses.append("(lower(folder) LIKE ? OR lower(rel_path) LIKE ?)")
-                f_low = f"%{folder.strip().lower()}%"
+                where_clauses.append("(lower(folder) LIKE ? ESCAPE '\\' OR lower(rel_path) LIKE ? ESCAPE '\\')")
+                f_low = f"%{_esc_like(folder.strip().lower())}%"
                 params.extend([f_low, f_low])
             if tag:
-                where_clauses.append("lower(tags) LIKE ?")
-                params.append(f"%{tag.strip().lstrip('#').lower()}%")
+                where_clauses.append("lower(tags) LIKE ? ESCAPE '\\'")
+                params.append(f"%{_esc_like(tag.strip().lstrip('#').lower())}%")
             sql = (
                 "SELECT rel_path, title, folder, tags, heading, body, "
                 "bm25(nexus_fts, 1.5, 2.8, 1.2, 1.8, 2.0, 1.0, 0.9) AS rank "
@@ -832,7 +821,27 @@ def search_nexus_knowledge(
     finally:
         conn.close()
 
-    scored_rows.sort(key=lambda x: (-x[0], x[1]["relPath"]))
+    import knowledge_index
+    exact_ranked = [((str(c["relPath"]), str(c["heading"]))) for _, c in sorted(scored_rows, key=lambda x: (-x[0], x[1]["relPath"]))]
+    lex_ranked = [
+        (str(c["relPath"]), str(c["heading"]))
+        for _, c in sorted(
+            scored_rows,
+            key=lambda x: (
+                -sum(1 for t in terms if t in knowledge_index.fold_text(f"{x[1]['title']} {x[1]['heading']} {x[1]['snippet']}")),
+                x[1]["relPath"],
+            ),
+        )
+    ]
+    rrf_scores = dict(knowledge_index.rrf_fuse([exact_ranked, lex_ranked], k=60))
+    reranked: list[tuple[float, dict]] = []
+    for base_sc, c in scored_rows:
+        r_key = (str(c["relPath"]), str(c["heading"]))
+        final_sc = base_sc + rrf_scores.get(r_key, 0.0) * 18.0
+        c["score"] = round(final_sc, 3)
+        reranked.append((final_sc, c))
+    reranked.sort(key=lambda x: (-x[0], x[1]["relPath"]))
+    scored_rows = reranked
     citations: list[dict] = []
     snippets: list[str] = []
     est_tokens = 0
@@ -867,20 +876,22 @@ def read_nexus_note(target: str, *, vault_path: str = "", max_chars: int = 6000)
     if not raw or "\x00" in raw or raw.startswith("/") or ".." in Path(raw).parts:
         raise NexusRagError("invalid_note_path", "Invalid or unsafe Nexus note path.")
 
-    cand = (vault / raw).resolve(strict=False)
+    raw_cand = vault / raw
+    cand = raw_cand.resolve(strict=False)
     try:
         cand.relative_to(vault)
     except ValueError as exc:
         raise NexusRagError("forbidden_note_path", "Note path resolves outside Nexus Vault.") from exc
 
     resolved_file: Path | None = None
-    if cand.is_file() and not cand.is_symlink() and not is_forbidden_path(cand):
+    if not is_symlink_raw(raw_cand, root_dir=vault) and cand.is_file() and not cand.is_symlink() and not is_forbidden_path(cand) and not is_sensitive_path(cand):
         resolved_file = cand
     elif not raw.endswith(".md"):
-        cand_md = (vault / f"{raw}.md").resolve(strict=False)
+        raw_cand_md = vault / f"{raw}.md"
+        cand_md = raw_cand_md.resolve(strict=False)
         try:
             cand_md.relative_to(vault)
-            if cand_md.is_file() and not cand_md.is_symlink() and not is_forbidden_path(cand_md):
+            if not is_symlink_raw(raw_cand_md, root_dir=vault) and cand_md.is_file() and not cand_md.is_symlink() and not is_forbidden_path(cand_md) and not is_sensitive_path(cand_md):
                 resolved_file = cand_md
         except ValueError:
             pass
@@ -891,10 +902,11 @@ def read_nexus_note(target: str, *, vault_path: str = "", max_chars: int = 6000)
         if cites:
             rp = str(cites[0].get("relPath") or "")
             if rp:
-                alt = (vault / rp).resolve(strict=False)
+                raw_alt = vault / rp
+                alt = raw_alt.resolve(strict=False)
                 try:
                     alt.relative_to(vault)
-                    if alt.is_file() and not alt.is_symlink():
+                    if not is_symlink_raw(raw_alt, root_dir=vault) and alt.is_file() and not alt.is_symlink() and not is_sensitive_path(alt):
                         resolved_file = alt
                 except ValueError:
                     pass
@@ -1022,17 +1034,19 @@ def save_rag_note(
         dst = target_dir / f"{slug}-{suffix_idx}.md"
         suffix_idx += 1
 
+    clean_title = re.sub(r"[\r\n\x00]+", " ", clean_title).strip()
     tag_list = ["system/rag", "alis/companion"]
     for t in (tags or []):
-        ts = str(t or "").strip().lstrip("#")
+        ts = re.sub(r"[\r\n\x00:#]+", " ", str(t or "")).strip().lstrip("#")
         if ts and ts not in tag_list:
             tag_list.append(ts)
 
     now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     fm_tags = "\n".join(f"  - {t}" for t in tag_list)
+    safe_title_yaml = clean_title.replace('"', "'").replace("---", "-")
     md_text = (
         "---\n"
-        f"title: \"{clean_title.replace(chr(34), chr(39))}\"\n"
+        f"title: \"{safe_title_yaml}\"\n"
         "tags:\n"
         f"{fm_tags}\n"
         f"created: {now_iso}\n"

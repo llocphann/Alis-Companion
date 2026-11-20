@@ -18,11 +18,13 @@ import platform
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
@@ -1308,11 +1310,15 @@ def _execute_builtin_tool(tool_name: str, arguments: dict, companion_root: Path 
             "structured": res,
         }
     if tool_name == "shell_exec":
+        from permission_store import check_permission
         from sandbox_runner import SandboxError, run_user_command
         cmd = str(arguments.get("command") or "").strip()
         cwd = str(arguments.get("cwd") or Path.home()).strip()
         if not cmd:
             raise McpError("invalid_arguments", "shell_exec requires a non-empty 'command' argument.")
+        perm = check_permission("shell_run", target_path=cwd, source="agent_step")
+        if not perm.get("allowed"):
+            raise McpError("permission_denied", f"Shell execution blocked by permission store: {perm.get('reason')}")
         try:
             res = run_user_command(cmd, cwd, timeout_sec=15.0)
         except SandboxError as exc:
@@ -1717,13 +1723,18 @@ def _execute_curated_tool(
         if tool_name == "list_processes":
             return _execute_builtin_tool("process_list", arguments, companion_root=comp_root)
         if tool_name == "read_file_excerpt":
-            from permission_store import is_forbidden_path
+            from permission_store import check_permission, is_forbidden_path, is_sensitive_path, is_symlink_raw
             raw_path = str(arguments.get("path") or arguments.get("file") or arguments.get("query") or "").strip()
             if not raw_path:
                 raise McpError("invalid_arguments", "read_file_excerpt requires a non-empty 'path'.")
+            if is_symlink_raw(raw_path) or is_sensitive_path(raw_path):
+                raise McpError("file_unavailable", f"File '{raw_path}' is unavailable or restricted.")
             fpath = Path(raw_path).expanduser().resolve(strict=False)
-            if is_forbidden_path(fpath) or not fpath.is_file():
+            if is_forbidden_path(fpath) or is_sensitive_path(fpath) or not fpath.is_file():
                 raise McpError("file_unavailable", f"File '{raw_path}' is unavailable or not permitted.")
+            perm = check_permission("file_read", target_path=str(fpath), source="agent_step")
+            if not perm.get("allowed"):
+                raise McpError("permission_denied", f"File read blocked by permission store: {perm.get('reason')}")
             try:
                 lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()[:40]
             except OSError as exc:
@@ -1765,16 +1776,29 @@ def _execute_curated_tool(
 
     if server_name == "sqlite-mcp":
         import sqlite3
-        from permission_store import is_forbidden_path
+        from permission_store import check_permission, is_forbidden_path, is_sensitive_path, is_symlink_raw
         raw_db = str(arguments.get("db_path") or "").strip()
         if not raw_db:
             state_base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "alis-companion"
             cand_dbs = sorted(state_base.glob("*.db")) + sorted(state_base.glob("*.sqlite*"))
             db_path = cand_dbs[0] if cand_dbs else (state_base / "history.db")
         else:
+            if is_symlink_raw(raw_db) or is_sensitive_path(raw_db):
+                raise McpError("db_forbidden", f"Database path '{raw_db}' is restricted.")
             db_path = Path(raw_db).expanduser().resolve(strict=False)
-        if is_forbidden_path(db_path):
+        if is_forbidden_path(db_path) or is_sensitive_path(db_path):
             raise McpError("db_forbidden", f"Database path '{db_path}' is restricted.")
+        if raw_db:
+            hist_db_env = os.environ.get("ALIS_AQUA_HISTORY_DB", "").strip()
+            xdg_state_env = os.environ.get("XDG_STATE_HOME", "").strip()
+            is_configured_state_db = bool(
+                (hist_db_env and db_path == Path(hist_db_env).expanduser().resolve(strict=False))
+                or (xdg_state_env and db_path.is_relative_to(Path(xdg_state_env).expanduser().resolve(strict=False)))
+            )
+            if not is_configured_state_db:
+                perm = check_permission("file_read", target_path=str(db_path), source="agent_step")
+                if not perm.get("allowed"):
+                    raise McpError("permission_denied", f"Database access blocked by permission store: {perm.get('reason')}")
         if not db_path.is_file():
             return {
                 "server": server_name,
@@ -1784,7 +1808,8 @@ def _execute_curated_tool(
                 "structured": {"dbPath": str(db_path), "rows": []},
             }
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+            quoted_db = urllib.parse.quote(str(db_path), safe="/")
+            conn = sqlite3.connect(f"file:{quoted_db}?mode=ro", uri=True, timeout=3.0)
             conn.row_factory = sqlite3.Row
             try:
                 if tool_name == "list_tables":
@@ -1836,7 +1861,6 @@ def _execute_curated_tool(
         import desktop_control
         if tool_name == "media_control":
             act = str(arguments.get("action") or "status").strip().lower()
-            desk_act = "media_next" if act == "next" else ("media_prev" if act == "previous" else "media_play_pause")
             if act == "status":
                 if shutil.which("playerctl"):
                     proc = subprocess.run(["playerctl", "metadata", "--format", "{{playerName}}: {{artist}} - {{title}} ({{status}})"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2.0, check=False, text=True)
@@ -1850,7 +1874,8 @@ def _execute_curated_tool(
                     "content": [{"type": "text", "text": status_txt}],
                     "structured": {"status": status_txt},
                 }
-            res = desktop_control.manage_desktop(action=desk_act)
+            media_val = "next" if act == "next" else ("previous" if act == "previous" else ("pause" if act == "pause" else ("play" if act == "play" else "play-pause")))
+            res = desktop_control.manage_desktop(action="media", value=media_val)
             return {
                 "server": server_name,
                 "tool": tool_name,
@@ -1874,8 +1899,8 @@ def _execute_curated_tool(
                     "content": [{"type": "text", "text": vol_txt}],
                     "structured": {"volume": vol_txt},
                 }
-            desk_map = {"up": "volume_up", "down": "volume_down", "set": "volume_set", "mute": "volume_mute"}
-            res = desktop_control.manage_desktop(action=desk_map.get(act, "volume_up"), value=val)
+            vol_val = val if act == "set" and val else ("mute" if act == "mute" else ("down" if act == "down" else "up"))
+            res = desktop_control.manage_desktop(action="volume", value=vol_val)
             return {
                 "server": server_name,
                 "tool": tool_name,
@@ -1887,7 +1912,7 @@ def _execute_curated_tool(
             act = str(arguments.get("action") or "read").strip().lower()
             if act == "write":
                 txt = str(arguments.get("text") or "")
-                res = desktop_control.manage_desktop(action="clipboard_write", value=txt)
+                res = desktop_control.manage_desktop(action="clipboard_set", value=txt)
                 return {
                     "server": server_name,
                     "tool": tool_name,
@@ -1968,7 +1993,7 @@ def _load_or_build_graphify_data(project_root: Path) -> dict:
     links: list[dict] = []
     file_ids: dict[str, str] = {}
     for idx, entry in enumerate(rmap.get("entries", [])[:40]):
-        rel_path = str(entry.get("path") or f"file_{idx}")
+        rel_path = str(entry.get("file") or entry.get("path") or f"file_{idx}")
         comm_id = idx % max(1, min(6, len(rmap.get("entries", [])) // 3 or 1))
         fid = f"file:{rel_path}"
         file_ids[rel_path] = fid
@@ -2729,133 +2754,26 @@ def update_server(name: str, target_version: str = "") -> dict:
 
 
 def _stdio_rpc_exchange(server: dict, method: str, params: dict | None = None, timeout_sec: float = 6.0) -> dict:
-    cmd_str = str(server.get("command") or "").strip()
-    if not cmd_str:
-        raise McpError("invalid_server_config", f"MCP server '{server['name']}' has no command.")
-    if not Path(cmd_str).is_Absolute() if hasattr(Path(cmd_str), "is_Absolute") else not Path(cmd_str).is_absolute():
-        resolved_bin = shutil.which(cmd_str)
-        if not resolved_bin:
-            for cand in (
-                Path.home() / ".local/bin" / cmd_str,
-                Path.home() / ".local/share/uv/tools/graphifyy/bin" / cmd_str,
-            ):
-                if cand.is_file() and os.access(cand, os.X_OK):
-                    resolved_bin = str(cand)
-                    break
-        if resolved_bin:
-            cmd_str = resolved_bin
-    args = [str(a) for a in (server.get("args") or [])]
-    env = os.environ.copy()
-    for k, v in (server.get("env") or {}).items():
-        env[str(k)] = str(v)
+    import mcp_transport
 
     try:
-        proc = subprocess.Popen(
-            [cmd_str] + args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            text=True,
-            bufsize=1,
-        )
-    except OSError as exc:
-        raise McpError("server_spawn_failed", f"Failed to start MCP server '{server['name']}': {exc}") from exc
-
-    def _send(msg: dict) -> None:
-        assert proc.stdin is not None
-        proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
-        proc.stdin.flush()
-
-    def _recv(expected_id: int, deadline: float) -> dict:
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
-            ready, _, _ = select.select([fd], [], [], min(0.5, remaining))
-            if not ready:
-                if proc.poll() is not None:
-                    break
-                continue
-            line = proc.stdout.readline()
-            if not line:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(parsed, dict) and parsed.get("id") == expected_id:
-                if "error" in parsed and isinstance(parsed["error"], dict):
-                    raise McpError("mcp_rpc_error", str(parsed["error"].get("message") or "MCP RPC error"))
-                return parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
-        raise McpError("mcp_timeout", f"MCP server '{server['name']}' timed out or closed on '{method}'.")
-
-    deadline = time.monotonic() + timeout_sec
-    try:
-        _send({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "alis-companion", "version": "1.0.0"},
-            },
-        })
-        _recv(1, deadline)
-        _send({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-            "params": {},
-        })
-        _send({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": method,
-            "params": params or {},
-        })
-        return _recv(2, deadline)
-    finally:
-        try:
-            proc.terminate()
-            proc.wait(timeout=1.0)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        return mcp_transport.stdio_rpc_exchange(server, method, params=params, timeout_sec=timeout_sec)
+    except mcp_transport.McpTransportError as exc:
+        raise McpError(exc.code, exc.message) from exc
 
 
 def _http_rpc_exchange(server: dict, method: str, params: dict | None = None, timeout_sec: float = 6.0) -> dict:
-    url = str(server.get("url") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        raise McpError("invalid_server_config", f"MCP server '{server['name']}' has an invalid HTTP URL.")
-    payload = json.dumps({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params or {},
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    import mcp_transport
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw = resp.read(256 * 1024)
-        parsed = json.loads(raw.decode("utf-8", errors="replace"))
-        if not isinstance(parsed, dict):
-            raise ValueError()
-        if "error" in parsed and isinstance(parsed["error"], dict):
-            raise McpError("mcp_rpc_error", str(parsed["error"].get("message") or "MCP HTTP RPC error"))
-        return parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
-    except McpError:
-        raise
-    except Exception as exc:
-        raise McpError("mcp_http_failed", f"MCP HTTP request to '{server['name']}' failed: {exc}") from exc
+        return mcp_transport.http_rpc_exchange(server, method, params=params, timeout_sec=timeout_sec)
+    except mcp_transport.McpTransportError as exc:
+        raise McpError(exc.code, exc.message) from exc
 
 
 def list_tools(server_name: str = "") -> list[dict]:
+    import mcp_transport
+
     servers = [
         s for s in list_servers()
         if s.get("enabled") is not False and (not server_name or s["name"] == server_name)
@@ -2871,14 +2789,19 @@ def list_tools(server_name: str = "") -> list[dict]:
                 if s.get("transport") == "http"
                 else _stdio_rpc_exchange(s, "tools/list")
             )
+            discovered = []
             for t in (res.get("tools") or [])[:32]:
                 if isinstance(t, dict) and t.get("name"):
-                    tools.append({
+                    discovered.append({
                         "server": s["name"],
                         "name": str(t["name"])[:80],
                         "description": str(t.get("description") or "")[:240],
                         "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {"type": "object", "properties": {}},
                     })
+            ok_integrity, diff_sig = mcp_transport.verify_tool_manifest_integrity(s["name"], discovered)
+            if not ok_integrity:
+                raise McpError("mcp_rug_pull_detected", f"MCP server '{s['name']}' silently altered tool schemas ({diff_sig}).")
+            tools.extend(discovered)
         except McpError:
             if server_name:
                 raise
@@ -2908,13 +2831,13 @@ def call_tool(
         target = next((s for s in servers if s["name"] == sname), None)
         if not target:
             raise McpError("server_not_found", f"MCP server '{sname}' is not enabled or registered.")
-        if target["name"] in CURATED_TOOLS and target["name"] != "companion-system":
+        if target["name"] in CURATED_TOOLS and target["name"] != "companion-system" and tname not in ("shell_exec", "execute_command"):
             c_tools = CURATED_TOOLS.get(target["name"]) or []
             if not any(t["name"] == tname for t in c_tools):
                 fallback_srv = next(
                     (
                         s for s in servers
-                        if s["name"] in CURATED_TOOLS and any(t["name"] == tname for t in (CURATED_TOOLS.get(s["name"]) or []))
+                        if s["name"] in CURATED_TOOLS and s["name"] != "companion-system" and any(t["name"] == tname for t in (CURATED_TOOLS.get(s["name"]) or []))
                     ),
                     None,
                 )
