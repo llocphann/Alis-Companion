@@ -647,6 +647,12 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
     try:
         payload_obj = json.loads(raw_line)
         changed_payload = False
+        auto_thinking_enabled = False
+        auto_thinking_prompt = ''
+        auto_thinking_from_voice = False
+        auto_thinking_category = ''
+        auto_thinking_prev_effort = ''
+        auto_thinking_api_format = ''
         if isinstance(payload_obj, dict):
             if 'companionSessionId' in payload_obj:
                 popped_sid = str(payload_obj.pop('companionSessionId') or '').strip()
@@ -655,6 +661,24 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                 changed_payload = True
             route_provider = str(payload_obj.pop('companionProvider', None) or wrap_prov_env or '').strip()
             explicit_ctx_win = payload_obj.pop('companionContextWindow', None)
+            if 'companionAutoThinking' in payload_obj:
+                auto_thinking_enabled = bool(payload_obj.pop('companionAutoThinking'))
+                changed_payload = True
+            if 'companionAutoThinkingPrompt' in payload_obj:
+                auto_thinking_prompt = str(payload_obj.pop('companionAutoThinkingPrompt') or '')
+                changed_payload = True
+            if 'companionAutoThinkingFromVoice' in payload_obj:
+                auto_thinking_from_voice = bool(payload_obj.pop('companionAutoThinkingFromVoice'))
+                changed_payload = True
+            if 'companionAutoThinkingCategory' in payload_obj:
+                auto_thinking_category = str(payload_obj.pop('companionAutoThinkingCategory') or '')
+                changed_payload = True
+            if 'companionAutoThinkingPrevEffort' in payload_obj:
+                auto_thinking_prev_effort = str(payload_obj.pop('companionAutoThinkingPrevEffort') or '')
+                changed_payload = True
+            if 'companionAutoThinkingApiFormat' in payload_obj:
+                auto_thinking_api_format = str(payload_obj.pop('companionAutoThinkingApiFormat') or '')
+                changed_payload = True
             if route_provider or explicit_ctx_win is not None:
                 changed_payload = True
         else:
@@ -794,9 +818,32 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                     os.environ.pop('AI_LOCAL_FINGERPRINT', None)
             model_lower = str(payload_obj.get('model') or '').lower()
             is_plusiq = any(k in model_lower for k in ('plusiq', 'davidau', 'defiant-fable', 'heretic', 'neo-imatrix'))
-            if 'reasoning' not in payload_obj and (not payload_obj.get('reasoning_effort') or is_plusiq):
+            if not auto_thinking_enabled and 'reasoning' not in payload_obj and (not payload_obj.get('reasoning_effort') or is_plusiq):
                 payload_obj['reasoning_effort'] = 'none'
                 changed_payload = True
+        if auto_thinking_enabled and isinstance(payload_obj, dict):
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import thinking_router
+                raw_q = auto_thinking_prompt or last_user_text
+                route_res = thinking_router.route_thinking_effort(
+                    raw_q,
+                    {'fromVoice': auto_thinking_from_voice, 'prevEffort': auto_thinking_prev_effort},
+                    {'category': auto_thinking_category},
+                    persist_state=not bool(os.environ.get('AQUA_TEST_ENDPOINT') or os.environ.get('AI_FIXTURE_URL') or os.environ.get('ALIS_TEST_ISOLATED')),
+                )
+                resolved_eff = str(route_res.get('effort') or 'off')
+                thinking_router.apply_effort_to_payload(
+                    payload_obj,
+                    resolved_eff,
+                    api_format=auto_thinking_api_format,
+                    model_name=str(payload_obj.get('model') or os.environ.get('AI_LOCAL_MODEL') or ''),
+                    provider_id=route_provider or str(os.environ.get('AI_LOCAL_PROVIDER') or ''),
+                    endpoint=str(os.environ.get('AI_ENDPOINT') or ''),
+                )
+                changed_payload = True
+            except Exception:
+                pass
         if changed_payload:
             raw_line = (json.dumps(payload_obj) + '\n').encode('utf-8')
     except SystemExit:
@@ -1097,9 +1144,15 @@ def thinking_capable(name):
 def is_mtp_model(name):
     return bool(re.search(r'(?:^|[\s\-_.:/])mtp(?:$|[\s\-_.:/])',str(name or ''),re.I))
 
-def thinking_effort(value):
-    effort=str(value or 'off').lower()
-    if effort not in THINKING_EFFORTS:raise MindError('invalid_thinking_effort','Thinking effort must be off, low, medium or high')
+def thinking_effort(value,prompt='',from_voice=False):
+    effort=str(value or 'off').strip().lower()
+    if effort=='instant':return 'off'
+    if effort=='auto':
+        import thinking_router
+        res=thinking_router.route_thinking_effort(prompt,{'fromVoice':bool(from_voice)})
+        resolved=str(res.get('effort') or 'off')
+        return resolved if resolved in THINKING_EFFORTS else 'off'
+    if effort not in THINKING_EFFORTS:raise MindError('invalid_thinking_effort','Thinking effort must be off, low, medium, high, xhigh, max or auto')
     return effort
 
 def probe(options):
@@ -1177,9 +1230,16 @@ def check_in(options,now=None):
     from a model or write the reference vault.
     """
     day=(now or datetime.now()).date()
-    field=options.get('field');value=options.get('value')
+    field=options.get('field');value=str(options.get('value') or '').strip()
     choices={'mood':{'terrible','bad','okay','good','great'},'energy':{'drained','low','medium','high','peak'}}
-    if field not in choices or value not in choices[field]:raise MindError('invalid_choice','Invalid journal choice')
+    if field=='weight':
+        if not re.fullmatch(r'\d{1,3}(?:\.\d{1,2})?',value):raise MindError('invalid_choice','Invalid journal choice')
+        w_num=float(value)
+        if w_num<10.0 or w_num>500.0:raise MindError('invalid_choice','Invalid journal choice')
+        if '.' in value:
+            value=value.rstrip('0').rstrip('.')
+    elif field not in choices or value not in choices[field]:
+        raise MindError('invalid_choice','Invalid journal choice')
     if options.get('date')!=day.isoformat():raise MindError('date_changed','The day changed. Please start a new check-in.')
     vault=str(options.get('vault','')).strip()
     if not vault:raise MindError('vault_unavailable','Connect your Obsidian journal first.')
@@ -1212,7 +1272,7 @@ def context(options,now=None):
     now=now or datetime.now();day=now.date()
     primary=str(options.get('vault','')).strip()
     secondary=str(options.get('referenceVault','')).strip()
-    result={'date':day.isoformat(),'mood':'','energy':'','schedule':[],'journalPath':'','vaults':[]}
+    result={'date':day.isoformat(),'mood':'','energy':'','weight':'','schedule':[],'journalPath':'','vaults':[]}
     if not primary:return result
     journal_modules()
     seen=set();daily_schedule=[];recurring=[]
@@ -1237,6 +1297,13 @@ def context(options,now=None):
                 for field in ('mood','energy'):
                     value=re.search(r'^'+field+r':[ \t]*([^\n]*)$',front[1],re.M)
                     if value:result[field]=clean(value[1].strip(' "\''),60)
+                for w_key in ('weight','body_weight','bodyweight'):
+                    w_val=re.search(r'^'+w_key+r':[ \t]*([^\n]*)$',front[1],re.M|re.I)
+                    if w_val:
+                        w_cleaned=clean(w_val[1].strip(' "\''),24)
+                        if w_cleaned:
+                            result['weight']=w_cleaned
+                            break
             headings=[str(options.get('plannerHeading') or 'Day Planner'),'Agenda','Schedule','Tasks']
             for heading in dict.fromkeys(headings):
                 daily_schedule+=schedule_rows(section(raw,heading),vault.name)
@@ -1374,9 +1441,9 @@ def chat(options):
     prompt=raw_prompt
     if not prompt or len(prompt)>1200:raise MindError('invalid_prompt','Message must contain 1 to 1200 characters')
     if route and ('thinkingEffort' not in options or route.get('dualModelActive') or route.get('isPlusIq')):
-        requested_effort=thinking_effort(route.get('recommendedEffort',options.get('thinkingEffort','off')))
+        requested_effort=thinking_effort(route.get('recommendedEffort',options.get('thinkingEffort','off')),raw_prompt,bool(options.get('fromVoice')))
     else:
-        requested_effort=thinking_effort(options.get('thinkingEffort','off'))
+        requested_effort=thinking_effort(options.get('thinkingEffort','off'),raw_prompt,bool(options.get('fromVoice')))
     capability_name=Path(str(options.get('modelPath',''))).name if options.get('modelPath') else model
     effort=requested_effort if thinking_capable(capability_name) else 'off'
     effort_profile=THINKING_EFFORTS[effort]
@@ -1572,6 +1639,7 @@ def voice_action(payload):
                 text=str(payload.get('text') or ''),
                 language=str(payload.get('language') or 'auto'),
                 rate=payload.get('rate') or '',
+                context_prompt=str(payload.get('contextPrompt') or ''),
             )
         if op in ('stop','tts_stop','voice_tts_stop'):
             return desktop_control.voice_tts_stop()

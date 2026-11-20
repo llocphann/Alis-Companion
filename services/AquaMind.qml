@@ -12,6 +12,7 @@ import "AquaPersona.js" as AquaPersona
 import "AquaModelPolicy.js" as ModelPolicy
 import "AquaProactivePolicy.js" as ProactivePolicy
 import "AquaReminderPolicy.js" as ReminderPolicy
+import "../modules/abyss/companion/AquaThinkingRouter.js" as ThinkingRouter
 
 // On-demand model I/O is isolated from the renderer/native companion clock.
 Singleton {
@@ -745,7 +746,21 @@ Singleton {
     }
     onLocalOnlyChanged: if (localOnly && pending?.action === "ai_chat" && pending.request.local !== true)
         cancel()
-    readonly property string thinkingEffort: ["off", "instant", "low", "medium", "high", "xhigh", "max"].includes(String(options.thinkingEffort ?? "off")) ? String(options.thinkingEffort ?? "off") : "off"
+    readonly property string thinkingEffort: ["auto", "off", "instant", "low", "medium", "high", "xhigh", "max"].includes(String(options.thinkingEffort ?? "off")) ? String(options.thinkingEffort ?? "off") : "off"
+    property string lastAutoResolvedEffort: ""
+    property bool thinkingRouterInstalled: false
+    property bool thinkingRouterInstalling: false
+    property string thinkingRouterModelLabel: "mmBERT-small (141M INT8)"
+    property string thinkingRouterStatusError: ""
+    property string lastAutoRouterSource: ""
+    property var lastAutoRouterDetail: null
+    readonly property string thinkingRouterStatePath: {
+        const override = String(Quickshell.env("ALIS_THINKING_ROUTER_STATE") ?? "").trim();
+        if (override.length > 0)
+            return override;
+        const base = String(Quickshell.env("XDG_STATE_HOME") || (String(Quickshell.env("HOME") || "/tmp") + "/.local/state"));
+        return base + "/alis-companion/last_auto_thinking.json";
+    }
     onEffectiveThinkingEffortChanged: if (!refreshingModels && pending?.action === "ai_chat" && pending.request.userEffort !== thinkingEffort)
         cancel()
     readonly property string referenceVault: String(options.referenceVault ?? "")
@@ -856,10 +871,14 @@ Singleton {
     property int voiceElapsedSeconds: 0
     property int voiceSessionSerial: 0
     property real voiceInputLevel: 0.0
+    property var voiceInputBands: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    property bool voiceInputHasBands: false
     property int _fallbackVoiceTtsEnabled: -1
     property bool voiceTtsEnabled: _fallbackVoiceTtsEnabled >= 0 ? (_fallbackVoiceTtsEnabled === 1) : (options.voiceTtsEnabled === true)
     property string lastVoiceTranscript: ""
     property string lastSpokenText: ""
+    property string lastUserPrompt: ""
+    property string _queuedTtsContextPrompt: ""
     property string voiceErrorNotice: ""
     property bool activeTurnFromVoice: false
     readonly property bool voiceInputTurn: activeTurnFromVoice
@@ -868,13 +887,34 @@ Singleton {
     property string pendingVoiceTranscriptText: ""
     property var lastVoiceReplyMeta: ({})
     signal voiceTranscriptReady(string transcript, bool autoSent)
+    function _resetVoiceInputMetrics(): void {
+        voiceInputLevel = 0.0;
+        voiceInputHasBands = false;
+        voiceInputBands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    }
     function _handleVoiceCaptureLine(rawLine): void {
         const line = String(rawLine ?? "").trim();
         if (!line.startsWith("LEVEL:"))
             return;
-        const val = Number(line.slice(6));
+        const body = line.slice(6);
+        const sep = body.indexOf("|");
+        const val = Number(sep >= 0 ? body.slice(0, sep) : body);
         if (Number.isFinite(val)) {
             voiceInputLevel = Math.max(0.0, Math.min(1.0, val));
+        }
+        if (sep >= 0) {
+            const parts = body.slice(sep + 1).split(",");
+            if (parts.length === 8) {
+                const nextBands = [];
+                for (let i = 0; i < 8; ++i) {
+                    const b = Number(parts[i]);
+                    nextBands.push(Number.isFinite(b) ? Math.max(0.0, Math.min(1.0, b)) : 0.0);
+                }
+                voiceInputBands = nextBands;
+                voiceInputHasBands = true;
+            }
+        } else {
+            voiceInputHasBands = false;
         }
     }
     onRefreshingModelsChanged: if (!refreshingModels)
@@ -1326,7 +1366,7 @@ Singleton {
         errorMessage = "";
         voiceErrorNotice = "";
         voiceElapsedSeconds = 0;
-        voiceInputLevel = 0.0;
+        _resetVoiceInputMetrics();
         voiceTranscribing = false;
         voiceRecording = true;
         voiceModeOpen = true;
@@ -1334,7 +1374,7 @@ Singleton {
         if (liveModelAutoDetectAllowed) {
             if (voiceCaptureWorker.running) {
                 voiceCaptureWorker.restartQueued = true;
-                voiceCaptureWorker.signal(2);
+                voiceCaptureWorker.signal(15);
             } else {
                 voiceCaptureWorker.restartQueued = false;
                 voiceCaptureWorker.running = true;
@@ -1350,10 +1390,11 @@ Singleton {
         const wasActive = voiceModeOpen || voiceRecording || voiceTranscribing || voiceCaptureWorker.running || (voiceWorker.running && voiceWorker.opKind === "stt");
         voiceSessionSerial += 1;
         voiceElapsedTimer.stop();
+        voiceCaptureStopTimeout.stop();
         voiceCaptureWorker.restartQueued = false;
         voiceCaptureWorker.transcribeQueued = false;
         if (voiceCaptureWorker.running) {
-            voiceCaptureWorker.signal(2);
+            voiceCaptureWorker.signal(15);
             voiceCaptureWorker.running = false;
         }
         if (voiceWorker.running && voiceWorker.opKind === "stt") {
@@ -1364,7 +1405,7 @@ Singleton {
         voiceRecording = false;
         voiceTranscribing = false;
         voiceElapsedSeconds = 0;
-        voiceInputLevel = 0.0;
+        _resetVoiceInputMetrics();
         touchConversation();
         return wasActive;
     }
@@ -1373,12 +1414,13 @@ Singleton {
             return false;
         const shouldAutoSend = (autoSendOverride !== null && autoSendOverride !== undefined) ? Boolean(autoSendOverride) : voiceAutoSend;
         voiceElapsedTimer.stop();
+        voiceCaptureStopTimeout.stop();
         voiceCaptureWorker.restartQueued = false;
         if (voiceSessionSerial <= 0)
             voiceSessionSerial = 1;
         voiceModeOpen = true;
         voiceRecording = false;
-        voiceInputLevel = 0.0;
+        _resetVoiceInputMetrics();
         voiceTranscribing = true;
         const explicitAudio = _normalizeImagePath(audioPath);
         const targetAudio = explicitAudio || (liveModelAutoDetectAllowed ? voiceCaptureWorker.captureFilePath : "");
@@ -1387,30 +1429,54 @@ Singleton {
             voiceCaptureWorker.queuedAutoSend = shouldAutoSend;
             voiceCaptureWorker.queuedAudioPath = targetAudio;
             voiceCaptureWorker.queuedSerial = voiceSessionSerial;
-            voiceCaptureWorker.signal(2);
+            voiceCaptureWorker.signal(15);
+            voiceCaptureStopTimeout.restart();
             touchConversation();
             return true;
         }
         voiceCaptureWorker.transcribeQueued = false;
         if (voiceCaptureWorker.running) {
-            voiceCaptureWorker.signal(2);
+            voiceCaptureWorker.signal(15);
         }
         _startVoiceSttWorker(targetAudio, shouldAutoSend, voiceSessionSerial);
         touchConversation();
         return true;
     }
-    function speakText(textToSpeak = "", forceInterrupt = false): bool {
+    property string _queuedTtsText: ""
+    Timer {
+        id: ttsRestartTimer
+        interval: 60
+        repeat: false
+        onTriggered: {
+            const next = root._queuedTtsText;
+            const nextCtx = root._queuedTtsContextPrompt;
+            root._queuedTtsText = "";
+            root._queuedTtsContextPrompt = "";
+            if (next)
+                root.speakText(next, true, nextCtx);
+        }
+    }
+    function speakText(textToSpeak = "", forceInterrupt = false, contextPrompt = ""): bool {
         const clean = String(textToSpeak || text || "").trim().slice(0, 600);
         if (!clean)
             return false;
+        const ctxPrompt = String(contextPrompt || root.lastUserPrompt || "").trim();
         if (voiceWorker.running) {
             if (!forceInterrupt && voiceWorker.opKind !== "tts")
                 return false;
             voiceWorker.cancelled = true;
             voiceWorker.running = false;
+            root._queuedTtsText = clean;
+            root._queuedTtsContextPrompt = ctxPrompt;
+            ttsRestartTimer.restart();
+            return true;
         }
+        ttsRestartTimer.stop();
+        root._queuedTtsText = "";
+        root._queuedTtsContextPrompt = "";
         lastSpokenText = clean;
         ttsSpeaking = true;
+        voiceWorker.environment = ({});
         voiceWorker.cancelled = false;
         voiceWorker.autoSend = false;
         voiceWorker.opKind = "tts";
@@ -1419,12 +1485,15 @@ Singleton {
             action: "voice_action",
             op: "tts",
             text: clean,
+            contextPrompt: ctxPrompt,
             language: "auto"
         };
         voiceWorker.running = true;
         return true;
     }
     function stopVoiceTts(): bool {
+        ttsRestartTimer.stop();
+        root._queuedTtsText = "";
         if (voiceWorker.running && voiceWorker.opKind === "tts") {
             voiceWorker.cancelled = true;
             voiceWorker.running = false;
@@ -1642,9 +1711,28 @@ Singleton {
     }
     readonly property var currentModelInfo: selectableModels.find(m => m.name === model) ?? null
     readonly property bool thinkingSupported: reasoningSupported || instantSupported
-    readonly property string effectiveThinkingEffort: thinkingEffort === "instant" ? (instantSupported ? "instant" : "off") : (reasoningSupported && ["low", "medium", "high", "xhigh", "max"].includes(thinkingEffort) ? thinkingEffort : "off")
-    readonly property string thinkingEffortLabel: thinkingLevels.find(e => e.value === effectiveThinkingEffort)?.label ?? (effectiveThinkingEffort === "off" && instantSupported ? "Instant" : "Provider default")
-    readonly property string thinkingEffortShortLabel: thinkingEffortLabel === "Provider default" ? "Default" : (thinkingEffortLabel === "Extra High" ? "XHigh" : thinkingEffortLabel)
+    function _effortDisplayName(val): string {
+        switch (String(val ?? "").toLowerCase()) {
+        case "off":
+        case "instant":
+            return "Instant";
+        case "low":
+            return "Low";
+        case "medium":
+            return "Medium";
+        case "high":
+            return "High";
+        case "xhigh":
+            return "Extra High";
+        case "max":
+            return "Max";
+        default:
+            return "Auto";
+        }
+    }
+    readonly property string effectiveThinkingEffort: thinkingEffort === "auto" ? "auto" : (thinkingEffort === "instant" ? (instantSupported ? "instant" : "off") : (reasoningSupported && ["low", "medium", "high", "xhigh", "max"].includes(thinkingEffort) ? thinkingEffort : "off"))
+    readonly property string thinkingEffortLabel: effectiveThinkingEffort === "auto" ? (lastAutoResolvedEffort ? ("Auto · " + _effortDisplayName(lastAutoResolvedEffort)) : "Auto") : (thinkingLevels.find(e => e.value === effectiveThinkingEffort)?.label ?? (effectiveThinkingEffort === "off" && instantSupported ? "Instant" : "Provider default"))
+    readonly property string thinkingEffortShortLabel: effectiveThinkingEffort === "auto" ? "Auto" : (thinkingEffortLabel === "Provider default" ? "Default" : (thinkingEffortLabel === "Extra High" ? "XHigh" : thinkingEffortLabel))
     readonly property string currentModelLabel: {
         void modelAliases;
         const custom = modelAliasFor(model);
@@ -1694,6 +1782,7 @@ Singleton {
     readonly property string currentDay: Qt.formatDateTime(DateTime.todayDate ?? DateTime.clock.date, "yyyy-MM-dd")
     readonly property string userMood: Persistent.states.aquaCheckIn.date === currentDay ? Persistent.states.aquaCheckIn.mood : ""
     readonly property string userEnergy: Persistent.states.aquaCheckIn.date === currentDay ? Persistent.states.aquaCheckIn.energy : ""
+    readonly property string userWeight: (Persistent.states.aquaCheckIn.date === currentDay && ("weight" in Persistent.states.aquaCheckIn)) ? String(Persistent.states.aquaCheckIn.weight ?? "") : ""
     readonly property bool checkInComplete: userMood.length > 0 && userEnergy.length > 0
     property string checkInStage: ""
     property string checkInDate: ""
@@ -2534,10 +2623,15 @@ Singleton {
     function setMtpOptimizeEnabled(enabled): void {
         Config.setNestedValue("abyss.companionMind.mtpOptimizeEnabled", enabled === true);
     }
-    function classifyTaskType(rawPrompt): var {
-        return classifyPromptModelRole(rawPrompt);
+    function resolveAutoThinkingEffort(rawPrompt, fromVoice = false, meta = null): string {
+        return ThinkingRouter.resolveEffort(rawPrompt, fromVoice, Object.assign({
+            prevEffort: lastAutoResolvedEffort
+        }, meta || {}));
     }
-    function classifyPromptModelRole(rawPrompt): var {
+    function classifyTaskType(rawPrompt, fromVoice = false): var {
+        return classifyPromptModelRole(rawPrompt, fromVoice);
+    }
+    function classifyPromptModelRole(rawPrompt, fromVoice = false): var {
         const raw = String(rawPrompt ?? "").trim();
         const folded = raw.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").trim();
         const isVi = /[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ]/i.test(raw) || /\b(?:hay|vui long|man hinh|thu muc|tep|ung dung|suy luan|phan tich|thuat toan|kien truc|lap ke hoach|tai sao|vi sao|cau hinh|kiem tra)\b/.test(folded);
@@ -2577,7 +2671,7 @@ Singleton {
                 /\b(?:do you (?:have|know)|have you (?:got|learned)|are you familiar with|can you help with|what do you know about|ban co (?:biet|kien thuc|nam duoc|hieu))\b/.test(folded)
                 || /\b(?:knowledge|kien thuc|domain rag|3-stage rag|rag 3 tang)\b/.test(folded)
             ) && !/\b(?:how to|how do i|how does|why does|why is|fix|error|bug|broken|crash|write|create|configure|edit|setup|install|lam sao|nhu the nao|sua loi|viet|tao|cai dat)\b/.test(folded));
-            const isCasualChat = /\b(?:how are you|how is your day|how's your day|how is it going|how's it going|what's up|whats up|what is your name|who are you|good morning|good afternoon|good evening|ban ten la gi|ban la ai|ban khoe khong|hom nay the nao)\b/.test(folded);
+            const isCasualChat = /\b(?:can you hear me|do you hear me|hear me|are you listening|listening to me|mic test|test mic|testing mic|alo+|nghe ro khong|nghe thay khong|co nghe khong|ban nghe khong|how are you|how is your day|how's your day|how is it going|how's it going|what's up|whats up|what is your name|who are you|good morning|good afternoon|good evening|ban ten la gi|ban la ai|ban khoe khong|hom nay the nao)\b/.test(folded);
 
             if (deepMatch && (!uiMatch || strongDeepCue)) {
                 role = "thinking";
@@ -2619,7 +2713,14 @@ Singleton {
         const isLightKnowledge = (category === "domain_rag" || category === "knowledge_qa") && !strongDeepCue && !deepMatch;
 
         let recommendedEffort = "off";
-        if (!autoOn) {
+        if (thinkingEffort === "auto") {
+            const autoEffort = resolveAutoThinkingEffort(raw, fromVoice, { category, isDomainCap });
+            if (autoEffort === "off" || autoEffort === "instant") {
+                recommendedEffort = targetInstant && autoEffort === "instant" ? "instant" : "off";
+            } else {
+                recommendedEffort = targetSupportsThinking ? autoEffort : "off";
+            }
+        } else if (!autoOn) {
             recommendedEffort = thinkingEffort === "instant" ? (targetInstant ? "instant" : "off") : (targetSupportsThinking && ["low", "medium", "high", "xhigh", "max"].includes(thinkingEffort) ? thinkingEffort : "off");
         } else if (role === "thinking") {
             if (isDomainCap) {
@@ -2648,7 +2749,7 @@ Singleton {
         if (explicitReason) {
             inChatDirective = explicitReason[0];
         } else if (isPlusIq) {
-            if (!autoOn) {
+            if (!autoOn || thinkingEffort === "auto") {
                 if (recommendedEffort === "off" || recommendedEffort === "instant") {
                     inChatDirective = "{REASON:imedium}";
                 } else if (recommendedEffort === "low") {
@@ -2692,7 +2793,7 @@ Singleton {
             actionModel: actionModel,
             thinkingModel: thinkingModel,
             recommendedEffort: recommendedEffort,
-            enableThinking: autoOn ? (role === "thinking" && !isLightKnowledge) : (recommendedEffort !== "off" && recommendedEffort !== "instant"),
+            enableThinking: thinkingEffort === "auto" ? (recommendedEffort !== "off" && recommendedEffort !== "instant") : (autoOn ? (role === "thinking" && !isLightKnowledge) : (recommendedEffort !== "off" && recommendedEffort !== "instant")),
             isPlusIq: isPlusIq,
             isQwen35: isQwen35,
             isMtp: isMtp,
@@ -2708,9 +2809,32 @@ Singleton {
     }
     function setThinkingEffort(value): void {
         const effort = String(value ?? "off");
-        if (effort !== "off" && !thinkingLevels.some(entry => entry.value === effort))
+        if (effort !== "off" && effort !== "auto" && !thinkingLevels.some(entry => entry.value === effort))
             return;
+        lastAutoResolvedEffort = "";
+        lastAutoRouterSource = "";
         Config.setNestedValue("abyss.companionMind.thinkingEffort", effort);
+    }
+    function refreshThinkingRouterStatus(): void {
+        if (!liveModelAutoDetectAllowed || _thinkingRouterStatusProc.running)
+            return;
+        _thinkingRouterStatusProc.command = ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/thinking_router.py", "--status"];
+        _thinkingRouterStatusProc.running = true;
+    }
+    function installThinkingRouter(): void {
+        if (thinkingRouterInstalling || _thinkingRouterInstallProc.running)
+            return;
+        thinkingRouterInstalling = true;
+        thinkingRouterStatusError = "";
+        _thinkingRouterInstallProc.command = ["/usr/bin/bash", AlisCompanion.packageRoot + "/scripts/aqua/install-thinking-router.sh"];
+        _thinkingRouterInstallProc.running = true;
+    }
+    function uninstallThinkingRouter(): void {
+        if (thinkingRouterInstalling || _thinkingRouterUninstallProc.running)
+            return;
+        thinkingRouterStatusError = "";
+        _thinkingRouterUninstallProc.command = ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/thinking_router.py", "--uninstall"];
+        _thinkingRouterUninstallProc.running = true;
     }
     function refreshJournal(automatic = false): bool {
         return false;
@@ -3296,8 +3420,12 @@ Singleton {
                     id: String(e.id ?? ""),
                     title: String(e.title ?? "")
                 })) : [];
-        const route = classifyPromptModelRole(trimmed);
+        const route = classifyPromptModelRole(trimmed, isVoiceTurn);
         lastModelRoute = route;
+        if (!isSudoInput)
+            lastUserPrompt = trimmed;
+        if (thinkingEffort === "auto")
+            lastAutoResolvedEffort = String(route.recommendedEffort || "off");
         const routedModelId = route.selectedModel || model;
         workActivityExpanded = false;
         currentActivityLine = "Analyzing request & routing tools ›";
@@ -3967,8 +4095,11 @@ Singleton {
         }
         if (historyClearPending)
             return false;
-        const route = classifyPromptModelRole(prompt);
+        const route = classifyPromptModelRole(prompt, turnFromVoice);
         lastModelRoute = route;
+        lastUserPrompt = prompt;
+        if (thinkingEffort === "auto")
+            lastAutoResolvedEffort = String(route.recommendedEffort || "off");
         const targetModel = (route.selectedModel && Ai.models[route.selectedModel] && ModelPolicy.allowed(Ai.models[route.selectedModel], localOnly) && Ai.modelCanRun(Ai.models[route.selectedModel])) ? route.selectedModel : model;
         const targetModelObj = Ai.models[targetModel];
         const targetEffort = route.recommendedEffort;
@@ -3978,8 +4109,9 @@ Singleton {
             return false;
         }
         const serial = ++epoch;
-        const modelPrompt = (route.inChatDirective && isPlusIqModel(targetModel, targetModelObj) && !prompt.includes("{REASON:")) ? (route.inChatDirective + "\n" + prompt).slice(0, 1200) : prompt;
         const isFixtureEnv = Boolean(Quickshell.env("AQUA_TEST_ENDPOINT") || Quickshell.env("AI_FIXTURE_URL") || Quickshell.env("COMPANION_PROVIDER_RESULT"));
+        const willWrapAutoThinking = (thinkingEffort === "auto") && !isFixtureEnv;
+        const modelPrompt = (!willWrapAutoThinking && route.inChatDirective && isPlusIqModel(targetModel, targetModelObj) && !prompt.includes("{REASON:")) ? (route.inChatDirective + "\n" + prompt).slice(0, 1200) : prompt;
         const historySliceLimit = isFixtureEnv ? 11 : 80;
         const priorRows = history.filter(entry => !entry.failed && !entry.pending && !(entry.role === "assistant" && /^\*\*🖥\s*[^\n*]*$/i.test(String(entry.content ?? "").trim()))).slice(-historySliceLimit).map(entry => entry.role === "assistant" ? Object.assign({}, entry, {
                 content: String(entry.content ?? "").replace(/^\*\*🖥[^\n]*\n+/, "").trim()
@@ -4179,7 +4311,7 @@ Singleton {
         const selectedEndpoint = String(targetModelObj?.endpoint ?? "");
         const cmdSeq = aiSession?.transport?.command;
         const cmdArr = (cmdSeq && typeof cmdSeq.length === "number" && cmdSeq.length > 0) ? Array.from(cmdSeq) : [];
-        const shouldWrapProvider = !isFixtureEnv && cmdArr.length > 0 && ((ModelPolicy.isLocal(targetModelObj) && (selectedEndpoint.includes(":1234/") || selectedEndpoint.includes(":11434/") || currentImages.length > 0 || currentFiles.length > 0 || route.category === "domain_rag" || route.roleLabel === "Domain RAG")) || rows.length > 12);
+        const shouldWrapProvider = !isFixtureEnv && cmdArr.length > 0 && (thinkingEffort === "auto" || (ModelPolicy.isLocal(targetModelObj) && (selectedEndpoint.includes(":1234/") || selectedEndpoint.includes(":11434/") || currentImages.length > 0 || currentFiles.length > 0 || route.category === "domain_rag" || route.roleLabel === "Domain RAG")) || rows.length > 12);
         if (shouldWrapProvider && String(cmdArr[2] ?? "") !== "--wrap-provider") {
             aiSession.transport.command = ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/local_mind.py", "--wrap-provider"].concat(cmdArr);
         }
@@ -4189,6 +4321,14 @@ Singleton {
             aiSession.payload.companionProvider = String(targetModelObj?.provider_id ?? "");
             if (Number(targetModelObj?.context_window ?? 0) > 0) {
                 aiSession.payload.companionContextWindow = Number(targetModelObj.context_window);
+            }
+            if (thinkingEffort === "auto") {
+                aiSession.payload.companionAutoThinking = true;
+                aiSession.payload.companionAutoThinkingPrompt = String(prompt ?? "");
+                aiSession.payload.companionAutoThinkingFromVoice = Boolean(turnFromVoice);
+                aiSession.payload.companionAutoThinkingCategory = String(route.category ?? "");
+                aiSession.payload.companionAutoThinkingPrevEffort = String(lastAutoResolvedEffort ?? "");
+                aiSession.payload.companionAutoThinkingApiFormat = String(aiSession.modelSnapshot?.api_format ?? targetModelObj?.api_format ?? "");
             }
         }
         pending = {
@@ -4339,9 +4479,11 @@ Singleton {
         }
         connectionStatus = "ready";
         say(value, "ai");
-        if (isVoiceTurn && value) {
-            root.speakText(value, true);
-            voiceTranscriptRevealTimer.restart();
+        const shouldSpeak = Boolean((isVoiceTurn || root.voiceTtsEnabled) && value);
+        if (shouldSpeak) {
+            root.speakText(value, true, String(job.request.prompt ?? root.lastUserPrompt ?? ""));
+            if (isVoiceTurn)
+                voiceTranscriptRevealTimer.restart();
         }
         if (hostVisible)
             reactionRequested(guarded.expression);
@@ -4407,39 +4549,47 @@ Singleton {
         const nexus = (typeof AlisIntergration !== "undefined" && AlisIntergration?.nexus) ? AlisIntergration.nexus : null;
         const queueBefore = Array.isArray(nexus?._docQueue) ? nexus._docQueue.length : -1;
         const busyBefore = Boolean(nexus?.docBusy);
-        const prevDate = String(Persistent.states.aquaCheckIn.date ?? "");
-        const prevVal = String(field === "mood" ? (Persistent.states.aquaCheckIn.mood ?? "") : (Persistent.states.aquaCheckIn.energy ?? ""));
+        const ci = Persistent.states.aquaCheckIn;
+        const hasWeightField = ("weight" in ci);
+        const prevDate = String(ci.date ?? "");
+        const prevVal = String(field === "mood" ? (ci.mood ?? "") : field === "energy" ? (ci.energy ?? "") : (hasWeightField ? (ci.weight ?? "") : ""));
         if (prevDate !== checkInDate) {
-            Persistent.states.aquaCheckIn.mood = "";
-            Persistent.states.aquaCheckIn.energy = "";
-            Persistent.states.aquaCheckIn.date = checkInDate;
+            ci.mood = "";
+            ci.energy = "";
+            if (hasWeightField)
+                ci.weight = "";
+            ci.date = checkInDate;
         }
         if (field === "mood")
-            Persistent.states.aquaCheckIn.mood = value;
-        else
-            Persistent.states.aquaCheckIn.energy = value;
+            ci.mood = value;
+        else if (field === "energy")
+            ci.energy = value;
+        else if (field === "weight" && hasWeightField)
+            ci.weight = value;
         journal = Object.assign({}, journal, {
             [field]: value
         });
         enqueueContextUpdate("mood_checkin", {
             date: checkInDate,
-            mood: String(Persistent.states.aquaCheckIn.mood ?? ""),
-            energy: String(Persistent.states.aquaCheckIn.energy ?? "")
+            mood: String(ci.mood ?? ""),
+            energy: String(ci.energy ?? ""),
+            weight: hasWeightField ? String(ci.weight ?? "") : ""
         }, "mood_checkin");
-        const syncToken = String(checkInDate ?? "") + "|" + String(Persistent.states.aquaCheckIn.mood ?? "") + "|" + String(Persistent.states.aquaCheckIn.energy ?? "");
+        const syncToken = String(checkInDate ?? "") + "|" + String(ci.mood ?? "") + "|" + String(ci.energy ?? "") + "|" + (hasWeightField ? String(ci.weight ?? "") : "");
         const reactiveHandled = nexus !== null && ((queueBefore >= 0 && Array.isArray(nexus._docQueue) && nexus._docQueue.length > queueBefore) || (!busyBefore && Boolean(nexus.docBusy)));
         const authoritativeMatch = Boolean(nexus?.todayJournalInfo?.exists && String(nexus.todayJournalInfo.date ?? "") === String(checkInDate ?? "") && String(nexus.todayJournalInfo[field] ?? "").trim().toLowerCase() === String(value ?? "").trim().toLowerCase());
         if (typeof nexus?.syncCompanionCheckIn === "function" && !reactiveHandled && !(authoritativeMatch && _lastCheckInSyncToken === syncToken && prevDate === checkInDate && prevVal === value)) {
             nexus.syncCompanionCheckIn(
                 checkInDate,
                 field === "mood" ? value : undefined,
-                field === "energy" ? value : undefined
+                field === "energy" ? value : undefined,
+                field === "weight" ? value : undefined
             );
         }
         _lastCheckInSyncToken = syncToken;
         if (checkInStage !== field)
             return;
-        if (conversationOpen) {
+        if (conversationOpen || field === "weight") {
             checkInStage = "";
             lastCheckIn = Date.now();
             reactionRequested("happy");
@@ -4456,6 +4606,31 @@ Singleton {
     }
     function checkInChoices(field): var {
         return field === "mood" ? ["terrible", "bad", "okay", "good", "great"] : field === "energy" ? ["drained", "low", "medium", "high", "peak"] : [];
+    }
+    function normalizeWeightInput(raw): string {
+        let s = String(raw ?? "").trim().replace(/,/g, ".").replace(/\s*(?:kg|lbs?)$/i, "").trim();
+        if (!/^\d{1,3}(?:\.\d{1,2})?$/.test(s))
+            return "";
+        const num = Number(s);
+        if (!Number.isFinite(num) || num < 10 || num > 500)
+            return "";
+        return s.indexOf(".") >= 0 ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
+    }
+    function setChatWeight(rawValue): bool {
+        const clean = normalizeWeightInput(rawValue);
+        if (!clean || busy || !talkEnabled)
+            return false;
+        acknowledgeAutomatic();
+        checkInDate = today();
+        checkInStage = "";
+        if (obsidianEnabled)
+            return dispatch("check_in", {
+                field: "weight",
+                value: clean,
+                date: checkInDate
+            });
+        choiceSaved("weight", clean);
+        return true;
     }
     function setCheckInChoice(field, value): bool {
         if (!checkInChoices(field).includes(value) || field !== checkInStage || busy)
@@ -4768,6 +4943,13 @@ Singleton {
             journal = result;
             lastContext = Date.now();
             lastContextAttempt = lastContext;
+            if (result.date === currentDay && ("weight" in Persistent.states.aquaCheckIn)) {
+                const parsedWeight = root.normalizeWeightInput(result.weight ?? "");
+                if (parsedWeight.length > 0 && Persistent.states.aquaCheckIn.weight !== parsedWeight) {
+                    Persistent.states.aquaCheckIn.date = currentDay;
+                    Persistent.states.aquaCheckIn.weight = parsedWeight;
+                }
+            }
             if (result.date === currentDay && ["terrible", "bad", "okay", "good", "great"].includes(String(result.mood).toLowerCase()) && ["drained", "low", "medium", "high", "peak"].includes(String(result.energy).toLowerCase()) && !checkInComplete) {
                 Persistent.states.aquaCheckIn.date = currentDay;
                 Persistent.states.aquaCheckIn.mood = String(result.mood).toLowerCase();
@@ -4779,7 +4961,8 @@ Singleton {
             if (contextOpen && !checkInComplete)
                 askCheckIn(userMood ? "energy" : "mood");
         } else if (job.action === "check_in") {
-            if (result?.saved === true && result.field === job.request.field && result.value === job.request.value && checkInChoices(result.field).includes(result.value) && result.date === job.request.date && result.date === checkInDate && typeof result.journalPath === "string" && result.journalPath.length > 0 && result.journalPath.length <= 4096 && !/[\u0000\r\n]/.test(result.journalPath)) {
+            const validChoice = (result?.field === "weight" && root.normalizeWeightInput(result?.value ?? "") === result?.value) || checkInChoices(result?.field).includes(result?.value);
+            if (result?.saved === true && result.field === job.request.field && result.value === job.request.value && validChoice && result.date === job.request.date && result.date === checkInDate && typeof result.journalPath === "string" && result.journalPath.length > 0 && result.journalPath.length <= 4096 && !/[\u0000\r\n]/.test(result.journalPath)) {
                 journal = Object.assign({}, journal, {
                     journalPath: result.journalPath,
                     date: result.date
@@ -4905,6 +5088,7 @@ Singleton {
                 if (root.liveModelAutoDetectAllowed) {
                     root.refreshAvailableModels(true);
                     root.refreshAgentStatus();
+                    root.refreshThinkingRouterStatus();
                 } else {
                     root.reconcileAvailableModels();
                 }
@@ -4917,6 +5101,7 @@ Singleton {
                 Qt.callLater(() => {
                     root.refreshAvailableModels(true);
                     root.refreshAgentStatus();
+                    root.refreshThinkingRouterStatus();
                 });
             } else {
                 root.reconcileAvailableModels();
@@ -5408,14 +5593,16 @@ Singleton {
             } : {});
             root.history = root.history.concat([assistantTurnEntry]).slice(-2000);
             root.say(replyText, "ai");
-            if (isVoiceTurn && replyText) {
+            const shouldSpeak = Boolean((isVoiceTurn || root.voiceTtsEnabled) && replyText);
+            if (shouldSpeak) {
                 if (res.voiceReply?.spoken === true) {
                     root.lastSpokenText = String(res.voiceReply.spokenText || replyText).slice(0, 600);
                     root.ttsSpeaking = true;
                 } else {
-                    root.speakText(replyText, true);
+                    root.speakText(replyText, true, String(agentTurnWorker.requestPayload?.prompt ?? root.lastUserPrompt ?? ""));
                 }
-                voiceTranscriptRevealTimer.restart();
+                if (isVoiceTurn)
+                    voiceTranscriptRevealTimer.restart();
             }
             if (root.hostVisible)
                 root.reactionRequested(String(res.expression ?? "happy"));
@@ -5707,12 +5894,30 @@ Singleton {
     }
     Timer {
         id: voiceTranscriptRevealTimer
-        interval: 220
+        interval: 1200
         repeat: false
         onTriggered: {
             root.revealPendingVoiceTranscript();
             if (root.ttsSpeaking && !voiceWorker.running)
                 root.ttsSpeaking = false;
+        }
+    }
+    Timer {
+        id: voiceCaptureStopTimeout
+        interval: 1500
+        repeat: false
+        onTriggered: {
+            if (!voiceCaptureWorker.transcribeQueued)
+                return;
+            const targetAudio = voiceCaptureWorker.queuedAudioPath || voiceCaptureWorker.captureFilePath;
+            const shouldAutoSend = voiceCaptureWorker.queuedAutoSend;
+            const serial = voiceCaptureWorker.queuedSerial;
+            voiceCaptureWorker.transcribeQueued = false;
+            if (voiceCaptureWorker.running) {
+                voiceCaptureWorker.signal(9);
+                voiceCaptureWorker.running = false;
+            }
+            root._startVoiceSttWorker(targetAudio, shouldAutoSend, serial);
         }
     }
     Process {
@@ -5724,12 +5929,13 @@ Singleton {
         property string queuedAudioPath: ""
         property int queuedSerial: 0
         readonly property string captureFilePath: (Quickshell.env("XDG_STATE_HOME") ? (Quickshell.env("XDG_STATE_HOME") + "/alis-companion/voice") : (String(Quickshell.env("HOME") || "/tmp") + "/.local/state/alis-companion/voice")) + "/voice_live_capture.wav"
-        command: ["/usr/bin/python3", "-c", "import os, sys, time, math, array, shutil, signal, subprocess\nout_path = sys.argv[1]\nrec_flag = out_path + '.recording'\nos.makedirs(os.path.dirname(out_path), exist_ok=True)\nfor p in (out_path, rec_flag):\n    try:\n        os.remove(p)\n    except OSError:\n        pass\ncmd = None\nif shutil.which('pw-record'):\n    cmd = ['pw-record', '--rate=16000', '--channels=1', '--format=s16', out_path]\nelif shutil.which('arecord'):\n    cmd = ['arecord', '-q', '-f', 'S16_LE', '-r', '16000', '-c', '1', out_path]\nif not cmd:\n    sys.exit(0)\ntry:\n    with open(rec_flag, 'wb') as rf:\n        rf.write(b'1')\nexcept OSError:\n    pass\ndef _pdeath():\n    try:\n        import ctypes\n        ctypes.CDLL('libc.so.6').prctl(1, signal.SIGINT)\n    except Exception:\n        pass\nproc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=_pdeath)\ndef _cleanup_flag():\n    try:\n        os.remove(rec_flag)\n    except OSError:\n        pass\ndef _stop(signum, frame):\n    signal.signal(signal.SIGINT, signal.SIG_IGN)\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n    if proc.poll() is None:\n        try:\n            proc.send_signal(signal.SIGINT)\n            proc.wait(timeout=0.6)\n        except Exception:\n            try:\n                proc.kill()\n            except Exception:\n                pass\n    _cleanup_flag()\n    sys.exit(0)\nsignal.signal(signal.SIGINT, _stop)\nsignal.signal(signal.SIGTERM, _stop)\nsmooth = 0.0\ntry:\n    while proc.poll() is None:\n        time.sleep(0.06)\n        lvl = 0.0\n        try:\n            sz = os.path.getsize(out_path)\n            end_pos = sz - (sz % 2)\n            if end_pos > 160:\n                start_pos = max(44, end_pos - 3200)\n                start_pos += (start_pos % 2)\n                read_len = end_pos - start_pos\n                if read_len >= 64:\n                    with open(out_path, 'rb') as f:\n                        f.seek(start_pos)\n                        buf = f.read(read_len)\n                        buf = buf[:len(buf) - (len(buf) % 2)]\n                        samples = array.array('h')\n                        samples.frombytes(buf)\n                        if len(samples) > 0:\n                            rms = math.sqrt(sum(s * s for s in samples) / len(samples)) / 32768.0\n                            noise_floor = 0.008\n                            if rms > noise_floor:\n                                lvl = min(1.0, ((rms - noise_floor) / 0.12) ** 0.65)\n        except Exception:\n            pass\n        if lvl < 0.02:\n            smooth = smooth * 0.45 if smooth > 0.03 else 0.0\n        else:\n            smooth = max(lvl, smooth * 0.55 + lvl * 0.45)\n        sys.stdout.write(f'LEVEL:{smooth:.3f}\\n')\n        sys.stdout.flush()\nfinally:\n    _cleanup_flag()\n", captureFilePath]
+        command: ["/usr/bin/python3", "-c", "import os, sys, time, math, array, wave, shutil, signal, subprocess\nout_path = sys.argv[1]\nrec_flag = out_path + '.recording'\nos.makedirs(os.path.dirname(out_path), exist_ok=True)\nfor p in (out_path, rec_flag):\n    try:\n        os.remove(p)\n    except OSError:\n        pass\nstream_cmd = None\npoll_cmd = None\nif shutil.which('parec'):\n    stream_cmd = ['parec', '--raw', '--rate=16000', '--channels=1', '--format=s16le', '--latency-msec=30', '--process-time-msec=20', '-d', '@DEFAULT_SOURCE@']\nelif shutil.which('arecord'):\n    stream_cmd = ['arecord', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', '16000', '-c', '1', '-']\nelif shutil.which('pw-record'):\n    poll_cmd = ['pw-record', '--rate=16000', '--channels=1', '--format=s16', out_path]\nif not stream_cmd and not poll_cmd:\n    sys.exit(0)\ntry:\n    with open(rec_flag, 'wb') as rf:\n        rf.write(b'1')\nexcept OSError:\n    pass\ndef _pdeath():\n    try:\n        import ctypes\n        ctypes.CDLL('libc.so.6').prctl(1, signal.SIGINT)\n    except Exception:\n        pass\nstopping = [False]\nproc = subprocess.Popen(stream_cmd or poll_cmd, stdout=(subprocess.PIPE if stream_cmd else subprocess.DEVNULL), stderr=subprocess.DEVNULL, preexec_fn=_pdeath)\ndef _cleanup_flag():\n    try:\n        os.remove(rec_flag)\n    except OSError:\n        pass\ndef _stop(signum, frame):\n    stopping[0] = True\n    signal.signal(signal.SIGINT, signal.SIG_IGN)\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n    if proc.poll() is None:\n        try:\n            proc.send_signal(signal.SIGINT if poll_cmd else signal.SIGTERM)\n            proc.wait(timeout=0.35)\n        except Exception:\n            try:\n                proc.kill()\n            except Exception:\n                pass\n    if poll_cmd:\n        _cleanup_flag()\n        sys.exit(0)\nsignal.signal(signal.SIGINT, _stop)\nsignal.signal(signal.SIGTERM, _stop)\nsmooth = 0.0\nnoise_floor = 0.004\nband_smooth = [0.0] * 8\nfreqs = (140.0, 260.0, 440.0, 720.0, 1150.0, 1800.0, 2700.0, 3800.0)\ncoeffs = [2.0 * math.cos(2.0 * math.pi * f / 16000.0) for f in freqs]\nwf = None\ntry:\n    if stream_cmd:\n        wf = wave.open(out_path, 'wb')\n        wf.setnchannels(1)\n        wf.setsampwidth(2)\n        wf.setframerate(16000)\n        while not stopping[0]:\n            buf = proc.stdout.read(1024)\n            if not buf:\n                break\n            even = len(buf) - (len(buf) % 2)\n            if even >= 2:\n                pcm = buf[:even]\n                wf.writeframesraw(pcm)\n                samples = array.array('h')\n                samples.frombytes(pcm)\n                n = len(samples)\n                if n > 0:\n                    mean = sum(samples) / n\n                    dc_free = [s - mean for s in samples]\n                    rms = math.sqrt(sum(x * x for x in dc_free) / n) / 32768.0\n                    if rms < max(0.015, noise_floor * 2.2):\n                        noise_floor = noise_floor * 0.94 + rms * 0.06\n                    gate = max(0.0035, noise_floor * 1.45)\n                    raw_lvl = 0.0 if rms <= gate else min(1.0, ((rms - gate) / 0.09) ** 0.58)\n                    smooth = (smooth * 0.50 if smooth > 0.025 else 0.0) if raw_lvl < 0.02 else max(raw_lvl, smooth * 0.58 + raw_lvl * 0.42)\n                    half_norm = max(1.0, n * 0.5 * 32768.0)\n                    b_vals = []\n                    for idx_b, c in enumerate(coeffs):\n                        q1 = 0.0\n                        q2 = 0.0\n                        for x in dc_free:\n                            q0 = c * q1 - q2 + x\n                            q2 = q1\n                            q1 = q0\n                        amp = math.sqrt(max(0.0, q1 * q1 + q2 * q2 - q1 * q2 * c)) / half_norm\n                        b_raw = 0.0 if rms <= gate else min(1.0, (amp / 0.06) ** 0.62)\n                        pb = band_smooth[idx_b]\n                        cb = (pb * 0.48 if pb > 0.02 else 0.0) if b_raw < 0.02 else max(b_raw, pb * 0.52 + b_raw * 0.48)\n                        band_smooth[idx_b] = cb\n                        b_vals.append(f'{cb:.2f}')\n                    sys.stdout.write(f'LEVEL:{smooth:.3f}|' + ','.join(b_vals) + '\\n')\n                    sys.stdout.flush()\n    else:\n        while proc.poll() is None:\n            time.sleep(0.05)\n            lvl = 0.0\n            try:\n                sz = os.path.getsize(out_path)\n                end_pos = sz - (sz % 2)\n                if end_pos > 160:\n                    start_pos = max(44, end_pos - 3200)\n                    start_pos += (start_pos % 2)\n                    read_len = end_pos - start_pos\n                    if read_len >= 64:\n                        with open(out_path, 'rb') as f:\n                            f.seek(start_pos)\n                            buf = f.read(read_len)\n                            buf = buf[:len(buf) - (len(buf) % 2)]\n                            samples = array.array('h')\n                            samples.frombytes(buf)\n                            n = len(samples)\n                            if n > 0:\n                                mean = sum(samples) / n\n                                dc_free = [s - mean for s in samples]\n                                rms = math.sqrt(sum(x * x for x in dc_free) / n) / 32768.0\n                                if rms > 0.006:\n                                    lvl = min(1.0, ((rms - 0.006) / 0.11) ** 0.62)\n            except Exception:\n                pass\n            smooth = (smooth * 0.45 if smooth > 0.03 else 0.0) if lvl < 0.02 else max(lvl, smooth * 0.55 + lvl * 0.45)\n            sys.stdout.write(f'LEVEL:{smooth:.3f}\\n')\n            sys.stdout.flush()\nfinally:\n    if wf is not None:\n        try:\n            wf.close()\n        except Exception:\n            pass\n    _cleanup_flag()\n", captureFilePath]
         stdout: SplitParser {
             onRead: line => root._handleVoiceCaptureLine(line)
         }
         onExited: (code, status) => {
-            root.voiceInputLevel = 0.0;
+            voiceCaptureStopTimeout.stop();
+            root._resetVoiceInputMetrics();
             if (voiceCaptureWorker.restartQueued) {
                 voiceCaptureWorker.restartQueued = false;
                 voiceCaptureWorker.transcribeQueued = false;
@@ -5747,6 +5953,17 @@ Singleton {
             }
         }
     }
+    Timer {
+        id: voiceWorkerFlushTimer
+        interval: 120
+        repeat: false
+        onTriggered: {
+            if (voiceWorker._exited && !voiceWorker._finalized) {
+                voiceWorker._stdoutDone = true;
+                voiceWorker._maybeFinalize();
+            }
+        }
+    }
     Process {
         id: voiceWorker
         running: false
@@ -5756,14 +5973,45 @@ Singleton {
         property bool cancelled: false
         property string opKind: ""
         property int sessionSerial: 0
+        property bool _exited: false
+        property int _exitCode: 0
+        property bool _stdoutDone: false
+        property bool _finalized: false
         command: ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/local_mind.py", "--host-root", Quickshell.shellPath("")]
         stdout: StdioCollector {
             id: voiceReply
+            onStreamFinished: {
+                voiceWorker._stdoutDone = true;
+                voiceWorker._maybeFinalize();
+            }
         }
         onStarted: {
+            voiceWorker._exited = false;
+            voiceWorker._exitCode = 0;
+            voiceWorker._stdoutDone = false;
+            voiceWorker._finalized = false;
+            voiceWorkerFlushTimer.stop();
             write(JSON.stringify(voiceWorker.requestPayload) + "\n");
         }
+        function _maybeFinalize(): void {
+            if (!voiceWorker._exited || voiceWorker._finalized)
+                return;
+            if (!voiceWorker._stdoutDone)
+                return;
+            voiceWorker._finalized = true;
+            voiceWorkerFlushTimer.stop();
+            voiceWorker._finalize(voiceWorker._exitCode);
+        }
         onExited: (code, status) => {
+            voiceWorker._exited = true;
+            voiceWorker._exitCode = code;
+            if (voiceWorker._stdoutDone) {
+                voiceWorker._maybeFinalize();
+            } else {
+                voiceWorkerFlushTimer.restart();
+            }
+        }
+        function _finalize(code): void {
             const wasCancelled = voiceWorker.cancelled;
             const isStt = (voiceWorker.opKind === "stt" || voiceWorker.requestPayload?.op === "stt");
             const isTts = (voiceWorker.opKind === "tts" || voiceWorker.requestPayload?.op === "tts");
@@ -5783,7 +6031,7 @@ Singleton {
                 root.voiceTranscribing = false;
                 root.voiceModeOpen = false;
                 root.voiceElapsedSeconds = 0;
-                root.voiceInputLevel = 0.0;
+                root._resetVoiceInputMetrics();
             }
             const parsed = AquaHelperReplyGuard.parse("voice_action", String(voiceReply.text ?? ""), code);
             if (parsed.ok && parsed.result) {
@@ -5808,7 +6056,9 @@ Singleton {
                         root.lastSpokenText = res.text.trim();
                     root.toolNotice = "Voice spoken via " + String(res.backend || "tts");
                 } else if (res.summary) {
-                    const noticeText = isStt ? "No speech detected — try speaking closer to the microphone." : String(res.summary).slice(0, 120);
+                    const noticeText = (isStt && res.status !== "stt_error" && !res.error)
+                        ? "No speech detected — try speaking closer to the microphone."
+                        : String(res.summary).slice(0, 140);
                     root.toolNotice = noticeText;
                     if (isStt) {
                         root.voiceErrorNotice = noticeText;
@@ -6022,6 +6272,55 @@ Singleton {
                 cancelledPrefixWorker.requestPayload = nextReq;
                 cancelledPrefixWorker.running = true;
             }
+        }
+    }
+    FileView {
+        id: thinkingRouterTelemetryView
+        path: root.liveModelAutoDetectAllowed ? Qt.resolvedUrl("file://" + root.thinkingRouterStatePath) : ""
+        watchChanges: root.liveModelAutoDetectAllowed
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: {
+            try {
+                const raw = String(thinkingRouterTelemetryView.text() ?? "").trim();
+                if (!raw)
+                    return;
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === "object" && parsed.effort) {
+                    if (root.thinkingEffort === "auto")
+                        root.lastAutoResolvedEffort = String(parsed.effort);
+                    root.lastAutoRouterSource = String(parsed.source ?? "");
+                    root.lastAutoRouterDetail = parsed;
+                }
+            } catch (e) {}
+        }
+    }
+    Process {
+        id: _thinkingRouterStatusProc
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    const info = JSON.parse((text ?? "").trim() || "{}");
+                    root.thinkingRouterInstalled = Boolean(info.installed);
+                    if (info.modelLabel)
+                        root.thinkingRouterModelLabel = String(info.modelLabel);
+                } catch (e) {}
+            }
+        }
+    }
+    Process {
+        id: _thinkingRouterInstallProc
+        onExited: (exitCode) => {
+            root.thinkingRouterInstalling = false;
+            root.thinkingRouterStatusError = exitCode === 0 ? "" : "Install failed (check uv / network)";
+            root.refreshThinkingRouterStatus();
+        }
+    }
+    Process {
+        id: _thinkingRouterUninstallProc
+        onExited: () => {
+            root.thinkingRouterStatusError = "";
+            root.refreshThinkingRouterStatus();
         }
     }
     Process {

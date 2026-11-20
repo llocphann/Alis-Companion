@@ -2706,6 +2706,33 @@ def _is_mtp_model(model_id: str) -> bool:
     return bool(re.search(r"(?:^|[\s\-_.:/])mtp(?:$|[\s\-_.:/])", str(model_id or ""), re.IGNORECASE))
 
 
+_CASUAL_OR_MIC_RE = re.compile(
+    r"\b(?:can you hear me|do you hear me|hear me|are you listening|listening to me|mic test|test mic|testing mic|alo+|nghe ro khong|nghe thay khong|co nghe khong|ban nghe khong|how are you|how is your day|how's your day|how is it going|how's it going|what's up|whats up|what is your name|who are you|good morning|good afternoon|good evening|ban ten la gi|ban la ai|ban khoe khong|hom nay the nao)\b"
+)
+def resolve_auto_thinking_detail(
+    prompt: str, options: dict | None = None, route_meta: dict | None = None
+) -> dict:
+    """Adaptively classify prompt complexity via local mmBERT ONNX router + weighted sigmoid fallback."""
+    opts = options if isinstance(options, dict) else {}
+    meta = route_meta if isinstance(route_meta, dict) else {}
+    import thinking_router
+
+    persist = bool(opts.get("persistRouterState")) and not bool(
+        os.environ.get("AQUA_TEST_ENDPOINT")
+        or os.environ.get("AI_FIXTURE_URL")
+        or os.environ.get("ALIS_TEST_ISOLATED")
+    )
+    return thinking_router.route_thinking_effort(prompt, opts, meta, persist_state=persist)
+
+
+def resolve_auto_thinking_effort(
+    prompt: str, options: dict | None = None, route_meta: dict | None = None
+) -> str:
+    """Adaptively choose thinking effort ('off', 'low', 'medium', 'high', 'max') by prompt complexity & efficiency."""
+    res = resolve_auto_thinking_detail(prompt, options, route_meta)
+    return str(res.get("effort") or "off")
+
+
 def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict:
     """Classify a prompt into 'action' (Desktop UI & Fast Action) vs 'thinking' (Deep Thinking / Domain RAG).
 
@@ -2865,10 +2892,7 @@ def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict
                     else "Direct desktop, file, or system action routed for instant execution"
                 )
             elif (
-                not re.search(
-                    r"\b(?:how are you|how is your day|how's your day|how is it going|how's it going|what's up|whats up|what is your name|who are you|good morning|good afternoon|good evening|ban ten la gi|ban la ai|ban khoe khong|hom nay the nao)\b",
-                    folded,
-                )
+                not _CASUAL_OR_MIC_RE.search(folded)
                 and (
                     len(raw) >= 140
                     or (not ui_action_match and user_effort_hint in ("high", "xhigh", "max"))
@@ -2906,10 +2930,7 @@ def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict
                     r"\b(?:what is|what are|how does|how do|how to|can you explain|explain|difference between|compare|do you know|do you have|la gi|nhu the nao|lam sao|giai thich|so sanh|co biet|kien thuc)\b",
                     folded,
                 )
-                and not re.search(
-                    r"\b(?:how are you|how is your day|how's your day|how is it going|how's it going|what's up|whats up|what is your name|who are you|good morning|good afternoon|good evening|ban ten la gi|ban la ai|ban khoe khong|hom nay the nao)\b",
-                    folded,
-                )
+                and not _CASUAL_OR_MIC_RE.search(folded)
             ):
                 role = "thinking"
                 role_label = "Deep Thinking"
@@ -2961,7 +2982,7 @@ def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict
     action_endpoint = str(opts.get("actionEndpoint") or "").strip() or base_endpoint
     thinking_endpoint = str(opts.get("thinkingEndpoint") or "").strip() or base_endpoint
     user_effort = str(opts.get("thinkingEffort") or "off").strip().lower()
-    if user_effort not in ("off", "instant", "low", "medium", "high", "xhigh", "max"):
+    if user_effort not in ("auto", "off", "instant", "low", "medium", "high", "xhigh", "max"):
         user_effort = "off"
 
     dual_model_active = bool(auto_enabled and action_model and thinking_model and action_model != thinking_model)
@@ -2971,7 +2992,31 @@ def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict
         and not deep_thinking_match
     )
 
-    if not auto_enabled:
+    auto_router_detail: dict | None = None
+    if user_effort == "auto":
+        auto_router_detail = resolve_auto_thinking_detail(
+            raw,
+            opts,
+            {
+                "role": role,
+                "category": category,
+                "is_domain_cap": bool(is_domain_cap or is_domain_concept or is_config_check),
+            },
+        )
+        auto_effort = str(auto_router_detail.get("effort") or "off")
+        if not auto_enabled:
+            selected_model = base_model
+            selected_endpoint = base_endpoint
+            recommended_effort = auto_effort
+        elif role == "thinking":
+            selected_model = thinking_model
+            selected_endpoint = thinking_endpoint
+            recommended_effort = auto_effort
+        else:
+            selected_model = action_model
+            selected_endpoint = action_endpoint
+            recommended_effort = "off" if (dual_model_active or auto_effort == "off") else auto_effort
+    elif not auto_enabled:
         selected_model = base_model
         selected_endpoint = base_endpoint
         recommended_effort = user_effort
@@ -2998,7 +3043,32 @@ def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict
     if explicit_reason:
         in_chat_directive = explicit_reason.group(0)
     elif is_plus_iq and auto_enabled:
-        if role == "action" or is_light_knowledge:
+        if user_effort == "auto":
+            if any(
+                k in folded
+                for k in (
+                    "spoon",
+                    "no spoon",
+                    "triet hoc",
+                    "philosophy",
+                    "philosophical",
+                    "sang tao sau",
+                    "out of the box",
+                    "lateral thinking",
+                )
+            ) and recommended_effort in ("high", "max"):
+                in_chat_directive = "{REASON:spoon}"
+            elif recommended_effort == "max":
+                in_chat_directive = "{REASON:einstein}"
+            elif recommended_effort == "high":
+                in_chat_directive = "{REASON:xhigh}"
+            elif recommended_effort == "medium":
+                in_chat_directive = "{REASON:medium}"
+            elif recommended_effort == "low":
+                in_chat_directive = "{REASON:low}"
+            else:
+                in_chat_directive = "{REASON:imedium}"
+        elif role == "action" or is_light_knowledge:
             in_chat_directive = "{REASON:ixhigh}" if (role == "action" and user_effort in ("xhigh", "max")) else "{REASON:imedium}"
         else:
             if any(
@@ -3025,9 +3095,13 @@ def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict
         in_chat_directive = ""
 
     enable_thinking = (
-        (role == "thinking" and not is_light_knowledge)
-        if auto_enabled
-        else (recommended_effort not in ("off", "instant"))
+        (recommended_effort not in ("off", "instant"))
+        if user_effort == "auto"
+        else (
+            (role == "thinking" and not is_light_knowledge)
+            if auto_enabled
+            else (recommended_effort not in ("off", "instant"))
+        )
     )
     if not auto_enabled:
         routing_mode = "manual"
@@ -3069,6 +3143,10 @@ def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict
         "recommendedTemperature": 0.7 if mtp_active else 0.65,
         "recommendedRepetitionPenalty": 1.0 if mtp_active else None,
         "inChatDirective": in_chat_directive,
+        "autoRouterSource": str(auto_router_detail.get("source") or "") if auto_router_detail else "",
+        "autoRouterScore": float(auto_router_detail.get("score") or 0.0) if auto_router_detail else 0.0,
+        "autoRouterTask": str(auto_router_detail.get("task") or "") if auto_router_detail else "",
+        "autoRouterConfidence": float(auto_router_detail.get("confidence") or 0.0) if auto_router_detail else 0.0,
     }
 
 
@@ -5461,12 +5539,18 @@ def execute_agent_turn(options: dict, companion_root: Path, host_root: Path) -> 
     except Exception:
         pass
 
-    route_info = classify_prompt_model_role(str(options.get("prompt") or ""), options)
+    route_opts = dict(options)
+    if str(options.get("thinkingEffort") or "").strip().lower() == "auto":
+        route_opts["persistRouterState"] = True
+    route_info = classify_prompt_model_role(str(options.get("prompt") or ""), route_opts)
     effective_options = dict(options)
     if route_info.get("selectedModel"):
         effective_options["model"] = route_info["selectedModel"]
     if route_info.get("selectedEndpoint"):
         effective_options["endpoint"] = route_info["selectedEndpoint"]
+    if str(options.get("thinkingEffort") or "").strip().lower() == "auto":
+        effective_options["thinkingEffort"] = str(route_info.get("recommendedEffort") or "off")
+        effective_options["thinkingEffortMode"] = "auto"
     effective_options["routedRole"] = route_info["role"]
     effective_options["modelRoute"] = route_info
 
@@ -5582,6 +5666,7 @@ def execute_agent_turn(options: dict, companion_root: Path, host_root: Path) -> 
                     tts_res = desktop_control.voice_tts(
                         text=str(result.get("text") or ""),
                         language=str(result.get("language") or "auto"),
+                        context_prompt=str(options.get("prompt") or ""),
                     )
                 result["voiceReply"] = {
                     "spoken": bool(tts_res.get("spoken", True)),
@@ -6723,7 +6808,11 @@ def _execute_agent_turn_inner(options: dict, companion_root: Path, host_root: Pa
                     prompt.strip(),
                     flags=re.IGNORECASE,
                 ).strip() or prompt.strip()
-                v_res = desktop_control.voice_tts(text=clean_tts, language=lang)
+                v_res = desktop_control.voice_tts(
+                    text=clean_tts,
+                    language=lang,
+                    context_prompt=str(prompt or ""),
+                )
                 tts_backend = str(v_res.get("ttsBackend") or v_res.get("backend") or "tts")
                 msg = (
                     f"🔊 Đã đọc thành tiếng qua `{tts_backend}`: \"{clean_tts}\""

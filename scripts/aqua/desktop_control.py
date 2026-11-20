@@ -978,8 +978,8 @@ def _load_voice_config_and_keys() -> tuple[dict, dict[str, str]]:
     cfg_voice: dict = {}
     xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     for cfg_path in (
-        xdg_cfg / "illogical-impulse" / "config.json",
         xdg_cfg / "alis" / "config.json",
+        xdg_cfg / "illogical-impulse" / "config.json",
     ):
         if cfg_path.is_file():
             try:
@@ -1020,7 +1020,7 @@ def _load_voice_config_and_keys() -> tuple[dict, dict[str, str]]:
     else:
         secret_tool = shutil.which("secret-tool")
         if secret_tool:
-            for app_id in ("illogical-impulse", "alis"):
+            for app_id in ("alis", "illogical-impulse"):
                 try:
                     proc = subprocess.run(
                         [secret_tool, "lookup", "application", app_id],
@@ -1195,9 +1195,10 @@ def _transcribe_gemini_inline(
         "If the audio contains only silence or background noise with no speech, output nothing."
     )
     models_to_try = [model or "gemini-2.5-flash"]
-    if "gemini-2.0-flash" not in models_to_try:
-        models_to_try.append("gemini-2.0-flash")
+    if "gemini-2.5-flash-lite" not in models_to_try:
+        models_to_try.append("gemini-2.5-flash-lite")
 
+    last_err = ""
     for cur_model in models_to_try:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -1238,8 +1239,19 @@ def _transcribe_gemini_inline(
                 if not p.get("thought") and str(p.get("text") or "").strip()
             ]
             return _clean_stt_transcript(" ".join(non_thought))
-        except Exception:
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace")[:200]
+            except Exception:
+                pass
+            last_err = f"Gemini HTTP {exc.code} ({cur_model}): {body or exc.reason}"
             continue
+        except Exception as exc:
+            last_err = f"Gemini error ({cur_model}): {exc}"
+            continue
+    if last_err:
+        raise RuntimeError(last_err)
     return ""
 
 
@@ -1410,6 +1422,7 @@ def voice_stt(audio_path: str = "", duration_sec: float = 4.0, lang: str = "auto
     local_models = _candidate_local_whisper_models(str(cfg_voice.get("localModelPath") or ""))
     transcript = ""
     backend_used = Path(stt_bin).name if stt_bin else "whisper-cli"
+    last_provider_err = ""
 
     if target_wav.is_file() and target_wav.stat().st_size > 64:
         for prov in provider_order:
@@ -1466,8 +1479,8 @@ def voice_stt(audio_path: str = "", duration_sec: float = 4.0, lang: str = "auto
                     )
                     if transcript:
                         backend_used = "groq"
-                except Exception:
-                    pass
+                except Exception as exc:
+                    last_provider_err = f"groq: {exc}"
             elif prov == "gemini" and api_keys.get("gemini"):
                 try:
                     gemini_model = str(cfg_voice.get("geminiModel") or "gemini-2.5-flash").strip()
@@ -1479,8 +1492,8 @@ def voice_stt(audio_path: str = "", duration_sec: float = 4.0, lang: str = "auto
                     )
                     if transcript:
                         backend_used = "gemini"
-                except Exception:
-                    pass
+                except Exception as exc:
+                    last_provider_err = str(exc)
             elif prov == "openai" and api_keys.get("openai"):
                 try:
                     openai_model = str(cfg_voice.get("openaiModel") or "gpt-4o-mini-transcribe").strip()
@@ -1493,13 +1506,18 @@ def voice_stt(audio_path: str = "", duration_sec: float = 4.0, lang: str = "auto
                     )
                     if transcript:
                         backend_used = "openai"
-                except Exception:
-                    pass
+                except Exception as exc:
+                    last_provider_err = f"openai: {exc}"
 
     preview = (transcript[:180] + "...") if len(transcript) > 180 else transcript
-    return {
+    err_summary = (
+        f"Voice transcription error: {last_provider_err[:160]}"
+        if (not transcript and last_provider_err)
+        else ("No speech transcript returned from STT." if not transcript else f"Transcribed voice input: {preview}")
+    )
+    out_res = {
         "action": "voice_stt",
-        "status": "completed" if transcript else "no_speech_detected",
+        "status": "completed" if transcript else ("stt_error" if last_provider_err else "no_speech_detected"),
         "ok": bool(transcript),
         "text": transcript,
         "transcript": transcript,
@@ -1507,9 +1525,12 @@ def voice_stt(audio_path: str = "", duration_sec: float = 4.0, lang: str = "auto
         "backend": backend_used,
         "sttBackend": backend_used,
         "audioPath": str(target_wav),
-        "summary": f"Transcribed voice input: {preview}" if transcript else "No speech transcript returned from STT.",
-        "lines": [transcript] if transcript else ["(no speech transcript detected)"],
+        "summary": err_summary,
+        "lines": [transcript] if transcript else ([last_provider_err[:200]] if last_provider_err else ["(no speech transcript detected)"]),
     }
+    if not transcript and last_provider_err:
+        out_res["error"] = last_provider_err
+    return out_res
 
 
 def clipboard_get() -> dict:
@@ -1696,13 +1717,56 @@ def voice_tts_stop() -> dict:
     }
 
 
-def _clean_text_for_tts(raw_text: str) -> str:
+_TTS_EMOJI_CLUSTER_RE = re.compile(
+    r"[\U0001F1E6-\U0001F1FF]{2}"
+    r"|(?:[\U0001F300-\U0001FAFF\u2600-\u26FF\u2700-\u27BF\u231A-\u23FA\u2B05-\u2B55\u2934\u2935\u3030\u303D\u3297\u3299\u203C\u2049\u2122\u2139\u2194-\u2199\u21A9-\u21AA\u24C2\u25AA-\u25FE]|[#*0-9]\uFE0F?\u20E3)"
+    r"(?:[\uFE0E\uFE0F\U0001F3FB-\U0001F3FF]|\u200D[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\U0001F3FB-\U0001F3FF]+)*"
+    r"|[›•▸▪◦◆◇★☆✓✔✕✖]+"
+)
+_TTS_ICON_INTENT_RE = re.compile(
+    r"\b(?:emoji|emojis|emoticon|emoticons|icon|icons|symbol|symbols|unicode|glyph|biểu tượng|bieu tuong|ký hiệu|ky hieu|icon\s+gì|emoji\s+nào)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_decorative_icons_for_tts(raw_text: str, context_prompt: str = "") -> str:
+    ctx = str(context_prompt or "").strip()
+    if not raw_text:
+        return ""
+    keep_all_icons = bool(_TTS_ICON_INTENT_RE.search(ctx))
+    prompt_icons = set(_TTS_EMOJI_CLUSTER_RE.findall(ctx)) if ctx else set()
+    if keep_all_icons:
+        return raw_text
+
+    def _keep_or_drop(match: re.Match) -> str:
+        tok = match.group(0)
+        if tok in prompt_icons:
+            return tok
+        start, end = match.span()
+        before = raw_text[max(0, start - 24) : start]
+        after = raw_text[end : min(len(raw_text), end + 28)]
+        # Preserve icon if explicitly quoted/code-wrapped or directly explained
+        if before.endswith(('"', "'", "`", "«", "“", "‘")) and after.startswith(('"', "'", "`", "»", "”", "’")):
+            return tok
+        if re.match(r"^\s*(?:=|means\b|is\b|là\b|nghĩa là\b|represents\b|biểu thị\b|stands for\b)", after, re.IGNORECASE):
+            return tok
+        if re.search(r"(?:emoji|icon|symbol|biểu tượng|ký hiệu)\s*[:=\-]?\s*$", before, re.IGNORECASE):
+            return tok
+        return " "
+
+    return _TTS_EMOJI_CLUSTER_RE.sub(_keep_or_drop, raw_text)
+
+
+def _clean_text_for_tts(raw_text: str, context_prompt: str = "") -> str:
     txt = str(raw_text or "").strip()
+    txt = _strip_decorative_icons_for_tts(txt, context_prompt=context_prompt)
     txt = re.sub(r"```[\s\S]*?```", " ", txt)
     txt = re.sub(r"`([^`]+)`", r"\1", txt)
     txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
     txt = re.sub(r"[#*_~>|]+", " ", txt)
-    return " ".join(txt.split())[:600]
+    txt = " ".join(txt.split())
+    txt = re.sub(r"\s+([,.!?;:])", r"\1", txt)
+    return txt[:600]
 
 
 def voice_tts(
@@ -1714,12 +1778,13 @@ def voice_tts(
     rate: str | int | float = "",
     engine: str = "",
     wait: bool = False,
+    context_prompt: str = "",
 ) -> dict:
     """Synthesize speech using natural Neural TTS (edge-tts) first, with Piper, espeak-ng, or spd-say fallback (safe dry-run in test environments)."""
     voice_tts_stop()
     eff_voice = str(voice or language or lang or "").strip()
     req_engine = str(engine or "").strip().lower()
-    clean_txt = _clean_text_for_tts(text)
+    clean_txt = _clean_text_for_tts(text, context_prompt=context_prompt)
     if not clean_txt:
         raise DesktopControlError("empty_tts_text", "Provide non-empty text to synthesize with local TTS.")
     if eff_voice in ("", "default", "auto"):
@@ -1824,18 +1889,18 @@ def voice_tts(
                     except OSError:
                         pass
             try:
-                if ffplay_bin:
+                if play_bin and out_wav.is_file() and out_wav.stat().st_size > 64:
                     proc = subprocess.Popen(
-                        [ffplay_bin, "-nodisp", "-autoexit", "-loglevel", "quiet", str(out_mp3)],
+                        [play_bin, str(out_wav)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
                     )
                     spawned_proc = proc
                     spawned_pid = proc.pid
-                elif play_bin and out_wav.is_file() and out_wav.stat().st_size > 64:
+                elif ffplay_bin:
                     proc = subprocess.Popen(
-                        [play_bin, str(out_wav)],
+                        [ffplay_bin, "-nodisp", "-autoexit", "-loglevel", "quiet", str(out_mp3)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,

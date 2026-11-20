@@ -25,7 +25,7 @@ Item {
     property bool swarmOpen: false
     readonly property AquaSwarmPane activeSwarmPane: (root.visible && swarmPaneLoader.active) ? (swarmPaneLoader.item as AquaSwarmPane) : null
     readonly property bool hasSwarmInputFocus: Boolean(activeSwarmPane && activeSwarmPane.visible && activeSwarmPane.hasActiveInputFocus)
-    readonly property bool hasActiveTextInputFocus: message.activeFocus || editorTextArea.activeFocus || clarificationCustomField.activeFocus || root.hasSidebarInputFocus || root.hasSwarmInputFocus || root.anySelectableTextFocused || root.voiceStageActive
+    readonly property bool hasActiveTextInputFocus: message.activeFocus || editorTextArea.activeFocus || clarificationCustomField.activeFocus || chatWeightField.activeFocus || root.hasSidebarInputFocus || root.hasSwarmInputFocus || root.anySelectableTextFocused || root.voiceStageActive
     readonly property bool keyboardFocusActive: root.visible && (root.wantsKeyboardFocus || root.hasActiveTextInputFocus)
     readonly property bool cloudHovered: root.visible && talkCloudHover.hovered
     readonly property AquaPocketPane activePocketPane: (root.visible && pocketPaneLoader.active) ? (pocketPaneLoader.item as AquaPocketPane) : null
@@ -75,8 +75,37 @@ Item {
             editorTextArea.focus = false;
         if (clarificationCustomField.activeFocus)
             clarificationCustomField.focus = false;
+        if (chatWeightField.activeFocus)
+            chatWeightField.focus = false;
         if (root.activeFocus)
             root.focus = false;
+    }
+    property string chatCheckInField: ""
+    readonly property string activeChatCheckInField: {
+        if (!root.editing || root.profileStage !== 0 || root.editorMode || root.voiceStageActive)
+            return "";
+        if (root.chatCheckInField === "mood" || root.chatCheckInField === "energy" || root.chatCheckInField === "weight")
+            return root.chatCheckInField;
+        return "";
+    }
+    readonly property var moodOptions: [
+        { value: "terrible", label: Translation.tr("Awful") },
+        { value: "bad", label: Translation.tr("Low") },
+        { value: "okay", label: Translation.tr("Okay") },
+        { value: "good", label: Translation.tr("Good") },
+        { value: "great", label: Translation.tr("Great") }
+    ]
+    readonly property var energyOptions: [
+        { value: "drained", label: Translation.tr("Drained") },
+        { value: "low", label: Translation.tr("Low") },
+        { value: "medium", label: Translation.tr("Mid") },
+        { value: "high", label: Translation.tr("High") },
+        { value: "peak", label: Translation.tr("Peak") }
+    ]
+    function formatCheckInLabel(field, value): string {
+        const list = field === "energy" ? root.energyOptions : root.moodOptions;
+        const match = list.find(item => item.value === String(value ?? "").toLowerCase());
+        return match ? String(match.label) : String(value ?? "");
     }
     // 0 = closed, 1 = thinking effort, 2 = model picker.
     property int profileStage: 0
@@ -157,7 +186,7 @@ Item {
         const r = s % 60;
         return (m < 10 ? "0" + m : String(m)) + ":" + (r < 10 ? "0" + r : String(r));
     }
-    function voiceBarHeight(index, total, phase, recording, transcribing, inputLevel = 0.0): real {
+    function voiceBarHeight(index, total, phase, recording, transcribing, inputLevel = 0.0, bands = null): real {
         const count = Math.max(2, Number(total) || 32);
         const norm = index / Math.max(1, count - 1);
         const envelope = Math.sin(norm * Math.PI);
@@ -168,6 +197,17 @@ Item {
         const level = Math.max(0.0, Math.min(1.0, Number(inputLevel) || 0.0));
         if (!recording || level <= 0.02) {
             return 4;
+        }
+        if (Array.isArray(bands) && bands.length >= 8) {
+            const distFromCenter = Math.abs(norm - 0.5) * 2.0;
+            const bandPos = Math.max(0.0, Math.min(7.0, distFromCenter * 7.0));
+            const lo = Math.floor(bandPos);
+            const hi = Math.min(7, lo + 1);
+            const frac = bandPos - lo;
+            const bVal = (Number(bands[lo]) || 0.0) * (1.0 - frac) + (Number(bands[hi]) || 0.0) * frac;
+            const ripple = 0.88 + 0.12 * Math.sin(phase * 1.8 + index * 0.65);
+            const drive = Math.max(0.10, Math.min(1.0, (bVal * 0.78 + level * 0.32) * ripple));
+            return Math.round(4 + 20 * drive * (0.28 + 0.72 * envelope));
         }
         const w1 = Math.sin(phase * 2.5 + index * 0.48);
         const w2 = Math.cos(phase * 1.7 - index * 0.73);
@@ -854,7 +894,7 @@ Item {
         id: thinkingPulseTimer
         interval: 260
         repeat: true
-        running: root.visible && AquaMind.isWorking
+        running: root.visible && root.editing && !root.editorMode && AquaMind.isWorking
         onTriggered: root.thinkingAnimTick = (root.thinkingAnimTick + 1) % 3
     }
     function findChildByObjectName(item, targetName) {
@@ -983,26 +1023,16 @@ Item {
         return false;
     }
 
-    readonly property bool backgroundThinkingBubble: !embeddedMode && !panelMode && AquaMind.isWorking && AquaMind.text.length === 0 && AquaMind.checkInStage.length === 0
-    onBackgroundThinkingBubbleChanged: {
-        if (actor) {
-            if (backgroundThinkingBubble) {
-                actor.expression = "thinking";
-                actor.activity = "thinking";
-            } else if (actor.activity === "thinking" && !AquaMind.isWorking) {
-                actor.expression = "idle";
-                actor.activity = "idle";
-            }
-        }
-    }
+    readonly property bool backgroundThinkingBubble: false
 
     readonly property real compactPanelWidth: (sidebarOpen && editing) ? Math.min(Math.max(574, outputWidth - 24), Math.max(420, 380 + sidebarOffset)) : Math.min(380, Math.max(240, outputWidth - 32))
     readonly property real expandedSwarmWidth: Math.min(Math.max(420, outputWidth - 24), Math.round(compactPanelWidth + swarmSidebarTargetWidth + 10))
-    readonly property real baseCloudWidth: embeddedMode ? (parent ? parent.width : outputWidth) : backgroundThinkingBubble ? 58 : panelMode ? Math.round(compactPanelWidth + (expandedSwarmWidth - compactPanelWidth) * swarmExpandProgress) : Math.min(380, Math.max(220, outputWidth - 32))
+    readonly property real baseCloudWidth: embeddedMode ? (parent ? parent.width : outputWidth) : panelMode ? Math.round(compactPanelWidth + (expandedSwarmWidth - compactPanelWidth) * swarmExpandProgress) : Math.min(380, Math.max(220, outputWidth - 32))
     width: embeddedMode ? baseCloudWidth : Math.round(baseCloudWidth * editorScaleFactor)
-    focus: visible && !backgroundThinkingBubble && (!editing || (!message.activeFocus && !editorTextArea.activeFocus && !root.anySelectableTextFocused))
+    focus: visible && (!editing || (!message.activeFocus && !editorTextArea.activeFocus && !root.anySelectableTextFocused))
     function closePopup(): void {
         root.profileStage = 0;
+        root.chatCheckInField = "";
         root.slashMenuDismissed = false;
         root.swarmOpen = false;
         if (root.embeddedMode) {
@@ -1092,9 +1122,9 @@ Item {
     readonly property real nonEditingContentHeight: AquaMind.contextOpen ? content.implicitHeight : speechText.implicitHeight + (AquaMind.checkInStage.length > 0 ? content.spacing + 28 : 0)
     readonly property real compactPanelHeight: Math.min(440, Math.max(280, outputHeight - 48))
     readonly property real expandedSwarmHeight: Math.min(540, Math.max(340, outputHeight - 48))
-    readonly property real baseCloudHeight: embeddedMode ? (parent ? parent.height : outputHeight) : backgroundThinkingBubble ? 32 : (editing || pocketOpen || swarmOpen || swarmExpandProgress > 0.001) ? Math.round(compactPanelHeight + (expandedSwarmHeight - compactPanelHeight) * swarmExpandProgress) : nonEditingContentHeight + bodyTop + 12
+    readonly property real baseCloudHeight: embeddedMode ? (parent ? parent.height : outputHeight) : (editing || pocketOpen || swarmOpen || swarmExpandProgress > 0.001) ? Math.round(compactPanelHeight + (expandedSwarmHeight - compactPanelHeight) * swarmExpandProgress) : nonEditingContentHeight + bodyTop + 12
     height: embeddedMode ? baseCloudHeight : Math.round(baseCloudHeight * editorScaleFactor)
-    visible: embeddedMode || (allowed && actor && actor.visible && actor.inputReady && (pocketOpen || swarmOpen || AquaMind.text.length > 0 || AquaMind.conversationOpen || AquaMind.contextOpen || AquaMind.isWorking))
+    visible: embeddedMode || (allowed && actor && actor.visible && actor.inputReady && (pocketOpen || swarmOpen || AquaMind.text.length > 0 || AquaMind.conversationOpen || AquaMind.contextOpen))
     readonly property real actorVisualScale: (visible && actor) ? Math.max(.1, Number(actor.scale) || 1) : 1
     readonly property real actorVisualWidth: (visible && actor) ? actor.width * actorVisualScale : 0
     readonly property real actorVisualHeight: (visible && actor) ? actor.height * actorVisualScale : 0
@@ -1150,46 +1180,6 @@ Item {
             height: 1.5
             radius: 1
             color: Qt.alpha(AbyssStyle.accent, 0.45)
-        }
-    }
-
-    Item {
-        id: backgroundThinkingDotsItem
-        objectName: "aquaBackgroundThinkingDotsBubble"
-        visible: root.backgroundThinkingBubble
-        anchors.fill: parent
-        Row {
-            objectName: "aquaBackgroundThinkingDotsRow"
-            anchors.centerIn: parent
-            spacing: 5
-            Repeater {
-                model: 3
-                Rectangle {
-                    required property int index
-                    width: 6
-                    height: 6
-                    radius: 3
-                    color: AbyssStyle.accent
-                    opacity: root.thinkingAnimTick === index ? 1.0 : 0.34
-                    scale: root.thinkingAnimTick === index ? 1.18 : 0.92
-                    Behavior on opacity {
-                        NumberAnimation {
-                            duration: 180
-                        }
-                    }
-                    Behavior on scale {
-                        NumberAnimation {
-                            duration: 180
-                        }
-                    }
-                }
-            }
-        }
-        MouseArea {
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: AquaMind.openChat()
         }
     }
 
@@ -1578,7 +1568,7 @@ Item {
             y: todayContextHeader.visible ? (todayContextHeader.height + content.spacing) : 0
             width: content.width
             Layout.fillWidth: true
-            visible: !root.editing && !root.backgroundThinkingBubble
+            visible: !root.editing
             text: useRichSpeech ? root.formatBubbleMarkdown(displaySpeech) : displaySpeech
             textFormat: useRichSpeech ? Text.RichText : Text.PlainText
             wrapMode: Text.WordWrap
@@ -1598,7 +1588,7 @@ Item {
             Layout.fillWidth: true
             StyledText {
                 Layout.fillWidth: true
-                text: Translation.tr("Mood") + ": " + AquaMind.userMood + "  ·  " + Translation.tr("Energy") + ": " + AquaMind.userEnergy
+                text: Translation.tr("Mood") + ": " + AquaMind.userMood + "  ·  " + Translation.tr("Energy") + ": " + AquaMind.userEnergy + (AquaMind.userWeight.length > 0 ? ("  ·  " + Translation.tr("Weight") + ": " + AquaMind.userWeight + " kg") : "")
                 wrapMode: Text.WordWrap
                 color: Appearance.colors.colSubtext
             }
@@ -1614,12 +1604,305 @@ Item {
                 }
             }
         }
+        Rectangle {
+            id: chatCheckInCard
+            objectName: "aquaChatCheckInCard"
+            visible: root.editing && !root.editorMode && !root.voiceStageActive
+            x: 0
+            y: 0
+            width: content.width
+            height: visible ? implicitHeight : 0
+            implicitHeight: chatCheckInCol.implicitHeight + 10
+            radius: Math.max(10, Math.min(14, root.edgeRadius - 6))
+            color: Qt.alpha(AbyssStyle.textColor, 0.05)
+            border.width: 1
+            border.color: Qt.alpha(AbyssStyle.textColor, 0.08)
+            ColumnLayout {
+                id: chatCheckInCol
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    top: parent.top
+                    margins: 5
+                }
+                spacing: 6
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Flow {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: 4
+                        RippleButton {
+                            id: chatMoodBtn
+                            objectName: "aquaChatMoodButton"
+                            height: 22
+                            implicitHeight: 22
+                            implicitWidth: chatMoodRow.implicitWidth + 14
+                            width: Math.min(parent.width, implicitWidth)
+                            clip: true
+                            buttonRadius: 11
+                            toggled: root.activeChatCheckInField === "mood"
+                            colBackground: Qt.alpha(AbyssStyle.textColor, 0.06)
+                            colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.14)
+                            colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.22)
+                            colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.30)
+                            onClicked: {
+                                root.profileStage = 0;
+                                root.chatCheckInField = (root.activeChatCheckInField === "mood" ? "" : "mood");
+                            }
+                            contentItem: Item {
+                                Row {
+                                    id: chatMoodRow
+                                    anchors.centerIn: parent
+                                    spacing: 4
+                                    MaterialSymbol {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "mood"
+                                        iconSize: 13
+                                        color: chatMoodBtn.toggled || AquaMind.userMood ? AbyssStyle.accent : AbyssStyle.textColorMuted
+                                    }
+                                    StyledText {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: Translation.tr("Mood") + ": " + (AquaMind.userMood ? root.formatCheckInLabel("mood", AquaMind.userMood) : "—")
+                                        font.pixelSize: Appearance.font.pixelSize.smallest
+                                        font.weight: chatMoodBtn.toggled ? Font.DemiBold : Font.Normal
+                                        color: chatMoodBtn.toggled ? AbyssStyle.textColor : Appearance.colors.colSubtext
+                                    }
+                                }
+                            }
+                        }
+                        RippleButton {
+                            id: chatEnergyBtn
+                            objectName: "aquaChatEnergyButton"
+                            height: 22
+                            implicitHeight: 22
+                            implicitWidth: chatEnergyRow.implicitWidth + 14
+                            width: Math.min(parent.width, implicitWidth)
+                            clip: true
+                            buttonRadius: 11
+                            toggled: root.activeChatCheckInField === "energy"
+                            colBackground: Qt.alpha(AbyssStyle.textColor, 0.06)
+                            colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.14)
+                            colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.22)
+                            colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.30)
+                            onClicked: {
+                                root.profileStage = 0;
+                                root.chatCheckInField = (root.activeChatCheckInField === "energy" ? "" : "energy");
+                            }
+                            contentItem: Item {
+                                Row {
+                                    id: chatEnergyRow
+                                    anchors.centerIn: parent
+                                    spacing: 4
+                                    MaterialSymbol {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "bolt"
+                                        iconSize: 13
+                                        color: chatEnergyBtn.toggled || AquaMind.userEnergy ? AbyssStyle.accent : AbyssStyle.textColorMuted
+                                    }
+                                    StyledText {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: Translation.tr("Energy") + ": " + (AquaMind.userEnergy ? root.formatCheckInLabel("energy", AquaMind.userEnergy) : "—")
+                                        font.pixelSize: Appearance.font.pixelSize.smallest
+                                        font.weight: chatEnergyBtn.toggled ? Font.DemiBold : Font.Normal
+                                        color: chatEnergyBtn.toggled ? AbyssStyle.textColor : Appearance.colors.colSubtext
+                                    }
+                                }
+                            }
+                        }
+                        RippleButton {
+                            id: chatWeightBtn
+                            objectName: "aquaChatWeightButton"
+                            height: 22
+                            implicitHeight: 22
+                            implicitWidth: chatWeightRow.implicitWidth + 14
+                            width: Math.min(parent.width, implicitWidth)
+                            clip: true
+                            buttonRadius: 11
+                            toggled: root.activeChatCheckInField === "weight"
+                            colBackground: Qt.alpha(AbyssStyle.textColor, 0.06)
+                            colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.14)
+                            colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.22)
+                            colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.30)
+                            onClicked: {
+                                root.profileStage = 0;
+                                if (root.activeChatCheckInField === "weight") {
+                                    root.chatCheckInField = "";
+                                } else {
+                                    root.chatCheckInField = "weight";
+                                    chatWeightField.text = AquaMind.userWeight;
+                                    Qt.callLater(() => {
+                                        if (chatWeightField.visible) {
+                                            chatWeightField.forceActiveFocus();
+                                            chatWeightField.selectAll();
+                                        }
+                                    });
+                                }
+                            }
+                            contentItem: Item {
+                                Row {
+                                    id: chatWeightRow
+                                    anchors.centerIn: parent
+                                    spacing: 4
+                                    MaterialSymbol {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "monitor_weight"
+                                        iconSize: 13
+                                        color: chatWeightBtn.toggled || AquaMind.userWeight.length > 0 ? AbyssStyle.accent : AbyssStyle.textColorMuted
+                                    }
+                                    StyledText {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: AquaMind.userWeight.length > 0 ? (AquaMind.userWeight + " kg") : Translation.tr("Weight")
+                                        font.pixelSize: Appearance.font.pixelSize.smallest
+                                        font.weight: chatWeightBtn.toggled ? Font.DemiBold : Font.Normal
+                                        color: chatWeightBtn.toggled ? AbyssStyle.textColor : Appearance.colors.colSubtext
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RippleButton {
+                        id: chatOpenJournalBtn
+                        objectName: "aquaChatOpenJournal"
+                        visible: AquaMind.journal.journalPath.length > 0 || (typeof AlisIntergration !== "undefined" && Boolean(AlisIntergration?.nexus?.vaultConfigured))
+                        Layout.preferredWidth: 22
+                        Layout.preferredHeight: 22
+                        Layout.alignment: Qt.AlignTop
+                        implicitWidth: 22
+                        implicitHeight: 22
+                        buttonRadius: 11
+                        colBackground: Qt.alpha(AbyssStyle.textColor, 0.06)
+                        colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.16)
+                        onClicked: AquaMind.openJournal()
+                        StyledToolTip {
+                            extraVisibleCondition: chatOpenJournalBtn.buttonHovered
+                            text: Translation.tr("Open journal")
+                        }
+                        contentItem: Item {
+                            MaterialSymbol {
+                                anchors.centerIn: parent
+                                text: "open_in_new"
+                                iconSize: 13
+                                color: AbyssStyle.accent
+                            }
+                        }
+                    }
+                }
+                RowLayout {
+                    objectName: "aquaChatCheckInChoices"
+                    visible: root.activeChatCheckInField === "mood" || root.activeChatCheckInField === "energy"
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Repeater {
+                        model: root.activeChatCheckInField === "energy" ? root.energyOptions : root.moodOptions
+                        RippleButton {
+                            id: chatChoiceChip
+                            required property var modelData
+                            objectName: "aquaChatChoice-" + root.activeChatCheckInField + "-" + String(modelData.value)
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.preferredHeight: 24
+                            implicitHeight: 24
+                            buttonRadius: 10
+                            enabled: !AquaMind.busy
+                            toggled: (root.activeChatCheckInField === "energy" ? AquaMind.userEnergy : AquaMind.userMood) === modelData.value
+                            colBackground: Qt.alpha(AbyssStyle.textColor, 0.06)
+                            colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.14)
+                            colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.24)
+                            colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.32)
+                            onClicked: {
+                                const targetField = root.activeChatCheckInField;
+                                if (AquaMind.setChatCheckInChoice(targetField, modelData.value)) {
+                                    if (targetField === "mood" && !AquaMind.userEnergy)
+                                        root.chatCheckInField = "energy";
+                                    else
+                                        root.chatCheckInField = "";
+                                }
+                            }
+                            contentItem: Item {
+                                StyledText {
+                                    anchors.centerIn: parent
+                                    text: chatChoiceChip.modelData.label
+                                    horizontalAlignment: Text.AlignHCenter
+                                    font.pixelSize: Appearance.font.pixelSize.smallest
+                                    font.weight: chatChoiceChip.toggled ? Font.DemiBold : Font.Normal
+                                    color: chatChoiceChip.toggled ? AbyssStyle.textColor : Appearance.colors.colSubtext
+                                }
+                            }
+                        }
+                    }
+                }
+                RowLayout {
+                    objectName: "aquaChatWeightRow"
+                    visible: root.activeChatCheckInField === "weight"
+                    Layout.fillWidth: true
+                    spacing: 6
+                    TextField {
+                        id: chatWeightField
+                        objectName: "aquaChatWeightInput"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        implicitHeight: 26
+                        font.pixelSize: Appearance.font.pixelSize.smallest
+                        color: AbyssStyle.textColor
+                        placeholderText: Translation.tr("Weight (kg)")
+                        placeholderTextColor: AbyssStyle.textColorMuted
+                        inputMethodHints: Qt.ImhFormattedNumbersOnly
+                        leftPadding: 8
+                        rightPadding: 8
+                        background: Rectangle {
+                            radius: 9
+                            color: Qt.alpha(AbyssStyle.textColor, 0.06)
+                            border.width: 1
+                            border.color: chatWeightField.activeFocus ? Qt.alpha(AbyssStyle.accent, 0.6) : Qt.alpha(AbyssStyle.textColor, 0.10)
+                        }
+                        onActiveFocusChanged: if (activeFocus)
+                            root.wantsKeyboardFocus = true
+                        Keys.onEscapePressed: event => {
+                            root.chatCheckInField = "";
+                            event.accepted = true;
+                        }
+                        onAccepted: {
+                            if (AquaMind.setChatWeight(chatWeightField.text))
+                                root.chatCheckInField = "";
+                        }
+                    }
+                    RippleButton {
+                        id: chatWeightSaveBtn
+                        objectName: "aquaChatWeightSave"
+                        Layout.preferredHeight: 26
+                        Layout.preferredWidth: chatWeightSaveLabel.implicitWidth + 16
+                        implicitHeight: 26
+                        implicitWidth: Layout.preferredWidth
+                        buttonRadius: 9
+                        enabled: !AquaMind.busy && AquaMind.normalizeWeightInput(chatWeightField.text).length > 0
+                        colBackground: Qt.alpha(AbyssStyle.accent, 0.22)
+                        colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.34)
+                        onClicked: {
+                            if (AquaMind.setChatWeight(chatWeightField.text))
+                                root.chatCheckInField = "";
+                        }
+                        contentItem: Item {
+                            StyledText {
+                                id: chatWeightSaveLabel
+                                anchors.centerIn: parent
+                                text: Translation.tr("Save")
+                                font.pixelSize: Appearance.font.pixelSize.smallest
+                                font.weight: Font.DemiBold
+                                color: AbyssStyle.textColor
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Keep empty-state flex spacer active across all profileStage values so controlsColumn stays bottom-aligned
         Item {
             id: emptyStateSpacer
             visible: root.editing && !root.editorMode && AquaMind.history.length === 0
             x: 0
-            y: 0
+            y: chatCheckInCard.visible ? (chatCheckInCard.height + content.spacing) : 0
             width: content.width
             height: Math.max(0, content.height - y - (thinkingCard.visible ? thinkingCard.height + content.spacing : 0) - (controlsColumn.visible ? controlsColumn.height + content.spacing : 0))
             Layout.fillWidth: true
@@ -1644,7 +1927,7 @@ Item {
                     root.scrollToLatestMessage();
             }
             x: 0
-            y: 0
+            y: chatCheckInCard.visible ? (chatCheckInCard.height + content.spacing) : 0
             width: content.width
             height: Math.max(80, content.height - y - (thinkingCard.visible ? thinkingCard.height + content.spacing : 0) - (controlsColumn.visible ? controlsColumn.height + content.spacing : 0))
             Layout.fillWidth: true
@@ -3195,10 +3478,11 @@ Item {
                         y: profilePanel.subPanelOffset
                         width: parent.width
                         height: implicitHeight
-                        implicitHeight: 20 + effortMenu.implicitHeight
+                        implicitHeight: 24 + effortMenu.implicitHeight
                         RowLayout {
                             width: parent.width
-                            height: 16
+                            height: 20
+                            spacing: 6
                             StyledText {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
@@ -3206,6 +3490,35 @@ Item {
                                 verticalAlignment: Text.AlignVCenter
                                 font.pixelSize: Appearance.font.pixelSize.smallest
                                 color: Appearance.colors.colSubtext
+                            }
+                            RippleButton {
+                                id: autoEffortBtn
+                                objectName: "aquaEffortOption-auto"
+                                readonly property bool isSelected: AquaMind.effectiveThinkingEffort === "auto"
+                                implicitWidth: 44
+                                implicitHeight: 20
+                                width: 44
+                                height: 20
+                                toggled: isSelected
+                                enabled: !AquaMind.busy
+                                buttonRadius: 10
+                                colBackground: Qt.alpha(AbyssStyle.textColor, 0.08)
+                                colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.16)
+                                colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.22)
+                                colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.28)
+                                onClicked: {
+                                    AquaMind.setThinkingEffort("auto");
+                                    root.triggerEffortSlideClose();
+                                }
+                                contentItem: Item {
+                                    StyledText {
+                                        anchors.centerIn: parent
+                                        text: "Auto"
+                                        font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                                        font.weight: autoEffortBtn.isSelected ? Font.DemiBold : Font.Normal
+                                        color: autoEffortBtn.isSelected ? AbyssStyle.accent : Appearance.colors.colSubtext
+                                    }
+                                }
                             }
                             StyledText {
                                 text: AquaMind.thinkingEffortLabel
@@ -3218,10 +3531,12 @@ Item {
                         Item {
                             id: effortMenu
                             objectName: "aquaThinkingEffort"
-                            y: 20
+                            y: 24
                             width: parent.width
                             height: implicitHeight
                             implicitHeight: 36
+                            readonly property bool autoActive: AquaMind.effectiveThinkingEffort === "auto"
+                            opacity: autoActive ? 0.55 : 1.0
                             property bool draggingSlider: false
                             readonly property int stepCount: Math.max(1, effortRepeater.count)
                             readonly property real stepSlotWidth: width / stepCount
@@ -3280,7 +3595,7 @@ Item {
                                 id: effortSliderTrackFill
                                 x: effortSliderTrackBg.x
                                 y: effortSliderTrackBg.y
-                                width: effortMenu.stepCount > 1 ? Math.round(effortSliderTrackBg.width * (effortMenu.animatedStepIndex / (effortMenu.stepCount - 1))) : 0
+                                width: effortMenu.autoActive ? 0 : (effortMenu.stepCount > 1 ? Math.round(effortSliderTrackBg.width * (effortMenu.animatedStepIndex / (effortMenu.stepCount - 1))) : 0)
                                 height: 4
                                 radius: 2
                                 color: AbyssStyle.accent
@@ -3288,6 +3603,7 @@ Item {
                             Rectangle {
                                 id: effortSliderThumb
                                 objectName: "aquaThinkingEffortThumb"
+                                visible: !effortMenu.autoActive
                                 z: 5
                                 width: 14
                                 height: 14
@@ -3349,7 +3665,7 @@ Item {
                                             height: 10
                                             radius: 5
                                             visible: !effortOption.toggled
-                                            color: effortOption.index <= effortMenu.activeStepIndex ? Qt.alpha(AbyssStyle.accent, 0.72) : Appearance.colors.colLayer2
+                                            color: (!effortMenu.autoActive && effortOption.index <= effortMenu.activeStepIndex) ? Qt.alpha(AbyssStyle.accent, 0.72) : Appearance.colors.colLayer2
                                             border.width: 1
                                             border.color: Qt.alpha(AbyssStyle.textColor, 0.28)
                                         }
@@ -4577,7 +4893,7 @@ Item {
                                     spacing: 4
                                     MaterialSymbol {
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: AquaMind.effectiveThinkingEffort === "instant" || AquaMind.effectiveThinkingEffort === "off" ? "bolt" : AquaMind.effectiveThinkingEffort === "xhigh" || AquaMind.effectiveThinkingEffort === "max" ? "auto_awesome" : "psychology"
+                                        text: AquaMind.effectiveThinkingEffort === "instant" || AquaMind.effectiveThinkingEffort === "off" ? "bolt" : (AquaMind.effectiveThinkingEffort === "auto" || AquaMind.effectiveThinkingEffort === "xhigh" || AquaMind.effectiveThinkingEffort === "max") ? "auto_awesome" : "psychology"
                                         iconSize: 15
                                         color: root.profileStage === 1 ? AbyssStyle.accent : Appearance.colors.colPrimary
                                     }
@@ -4895,11 +5211,18 @@ Item {
                                             required property int index
                                             objectName: "aquaVoiceWaveBar-" + index
                                             readonly property real barFraction: index / Math.max(1, voiceWaveform.barCount - 1)
-                                            readonly property real targetBarHeight: root.voiceBarHeight(index, voiceWaveform.barCount, root.voiceWavePhase, AquaMind.voiceRecording, AquaMind.voiceTranscribing, root.activeVoiceLevel)
+                                            readonly property real targetBarHeight: root.voiceBarHeight(index, voiceWaveform.barCount, root.voiceWavePhase, AquaMind.voiceRecording, AquaMind.voiceTranscribing, root.activeVoiceLevel, AquaMind.voiceInputHasBands ? AquaMind.voiceInputBands : null)
                                             readonly property color topStopColor: ColorUtils.mix(root.voiceAccentColor, root.voiceOnContainerColor, 0.72 - 0.35 * waveBar.barFraction)
                                             readonly property color bottomStopColor: ColorUtils.transparentize(ColorUtils.mix(root.voiceAccentColor, root.voiceContainerColor, 0.55), 0.18)
                                             width: Math.max(2.0, Math.min(5.0, (voiceWaveform.width - (voiceWaveform.barCount - 1) * waveBarRow.spacing) / voiceWaveform.barCount))
                                             height: targetBarHeight
+                                            Behavior on height {
+                                                enabled: root.visible
+                                                NumberAnimation {
+                                                    duration: 24
+                                                    easing.type: Easing.OutQuad
+                                                }
+                                            }
                                             anchors.verticalCenter: parent.verticalCenter
                                             radius: width / 2
                                             gradient: Gradient {
@@ -5330,6 +5653,7 @@ Item {
         } else {
             root.wantsKeyboardFocus = false;
             root.profileStage = 0;
+            root.chatCheckInField = "";
             root.slashMenuDismissed = false;
             root.resetSelectionState();
             if (!AquaMind.conversationOpen && !AquaMind.sidebarChatOpen && (AquaMind.voiceModeOpen || AquaMind.voiceRecording || AquaMind.voiceTranscribing))
