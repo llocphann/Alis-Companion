@@ -187,6 +187,8 @@ def _prewarm_modules() -> list[str]:
         "run_store",
         "mcp_transport",
         "mcp_client",
+        "a2ui_validator",
+        "a2ui_builder",
         "agent_runtime",
     ):
         try:
@@ -254,7 +256,13 @@ def _handle_daemon_op(op: str, payload: dict, sock_path: Path, prewarmed: list[s
         cancelled_runs: list[str] = []
         try:
             import run_store
-            cancelled_runs = list(run_store.cancel_active_runs(reason=reason) or [])
+            if not target_id:
+                cancelled_runs = list(run_store.cancel_active_runs(reason=reason) or [])
+            else:
+                run_row = run_store.get_run(target_id)
+                if isinstance(run_row, dict) and run_row.get("status") in ("running", "awaiting_confirmation"):
+                    run_store.finish_run(target_id, status="cancelled", stop_reason=reason, interrupted=True)
+                    cancelled_runs.append(target_id)
         except Exception:
             pass
         return {
@@ -318,16 +326,28 @@ def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], to
 
         import local_mind
 
-        _TOTAL_REQUESTS += 1
-        req_id = str(parsed.get("requestId") or f"req_{int(time.time() * 1000)}_{_TOTAL_REQUESTS}")
+        with _ACTIVE_REQUESTS_LOCK:
+            _TOTAL_REQUESTS += 1
+            req_seq = _TOTAL_REQUESTS
+        req_id = str(
+            parsed.get("_aqua_request_id")
+            or parsed.get("requestId")
+            or f"req_{int(time.time() * 1000)}_{req_seq}"
+        )
         cancel_ev = threading.Event()
         stream_stdout = bool(parsed.get("streamStdout"))
 
         def _stderr_cb(line: str) -> None:
-            _send_obj({"type": "stderr", "line": line})
+            try:
+                _send_obj({"type": "stderr", "line": line})
+            except OSError:
+                cancel_ev.set()
 
         def _stdout_cb(line: str) -> None:
-            _send_obj({"type": "stdout", "line": line})
+            try:
+                _send_obj({"type": "stdout", "line": line})
+            except OSError:
+                cancel_ev.set()
 
         with _bind_request_stream_sinks(req_id, _stderr_cb, _stdout_cb, cancel_ev, stream_stdout):
             try:
@@ -339,6 +359,14 @@ def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], to
                 envelope = {"ok": False, "error": {"code": "file_unavailable", "message": "Configured local file is unavailable"}}
             except (ValueError, TypeError, KeyError, UnicodeError):
                 envelope = {"ok": False, "error": {"code": "invalid_request", "message": "Invalid companion data"}}
+            except Exception as exc:
+                envelope = {
+                    "ok": False,
+                    "error": {
+                        "code": "daemon_dispatch_error",
+                        "message": f"{type(exc).__name__}: {str(exc)[:140]}",
+                    },
+                }
 
         touch_fn()
         _send_obj({"type": "result", "payload": envelope})
@@ -544,8 +572,12 @@ def ensure_daemon_running(sock_path: Path | None = None, timeout: float = 5.0) -
                 return True
             env = dict(os.environ)
             env["ALIS_COMPANION_DAEMON_SOCK"] = str(target)
+            spawn_cmd = [sys.executable, str(Path(__file__).resolve()), "--daemon"]
+            parent_pid_env = str(env.get("ALIS_PARENT_PID") or "").strip()
+            if parent_pid_env.isdigit() and int(parent_pid_env) > 1:
+                spawn_cmd.extend(["--parent-pid", parent_pid_env])
             subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--daemon"],
+                spawn_cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -559,7 +591,7 @@ def ensure_daemon_running(sock_path: Path | None = None, timeout: float = 5.0) -
                     return True
                 time.sleep(0.04)
         finally:
-            fcntl.flock(lock_path.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
     return False
 
 
@@ -585,7 +617,12 @@ def call_via_daemon(
 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
-        s.connect(str(target))
+        try:
+            s.connect(str(target))
+        except (ConnectionRefusedError, FileNotFoundError):
+            raise
+        except OSError as exc:
+            raise RuntimeError("daemon_unavailable") from exc
         s.sendall(raw)
         reader = s.makefile("r", encoding="utf-8", errors="replace")
         for line in reader:

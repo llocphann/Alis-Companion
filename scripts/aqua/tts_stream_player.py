@@ -9,7 +9,6 @@ playback and instant SIGTERM process-group teardown.
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 
 _ACTIVE_CHILD: subprocess.Popen | None = None
 _STOPPING = False
@@ -48,6 +48,8 @@ def _synth_edge_mp3(text: str, out_mp3: Path, voice: str, rate: str, edge_cli: s
     if _STOPPING or not text.strip():
         return False
     for attempt_rate in (rate, "+0%"):
+        if _STOPPING:
+            return False
         try:
             import edge_tts
 
@@ -62,6 +64,8 @@ def _synth_edge_mp3(text: str, out_mp3: Path, voice: str, rate: str, edge_cli: s
             pass
     if edge_cli and not _STOPPING:
         for attempt_rate in (rate, "+0%"):
+            if _STOPPING:
+                return False
             try:
                 subprocess.run(
                     [edge_cli, "--voice", voice, "--rate", attempt_rate, "--text", text, "--write-media", str(out_mp3)],
@@ -86,12 +90,16 @@ def _prepare_chunk(
     edge_cli: str,
     play_bin: str,
     ffmpeg_bin: str,
+    direct_mp3_player: bool = False,
 ) -> tuple[Path | None, list[Path]]:
     out_mp3 = chunk_dir / f"tts_chunk_{idx:03d}.mp3"
     out_wav = chunk_dir / f"tts_chunk_{idx:03d}.wav"
     temps = [out_mp3, out_wav]
     if not _synth_edge_mp3(chunk_text, out_mp3, voice, rate, edge_cli):
         return None, temps
+    # Skip unnecessary ffmpeg MP3->WAV transcoding when mpv/ffplay can play MP3 directly.
+    if direct_mp3_player:
+        return out_mp3, temps
     if play_bin and ffmpeg_bin:
         try:
             subprocess.run(
@@ -108,14 +116,18 @@ def _prepare_chunk(
     return out_mp3, temps
 
 
-def _play_file(path: Path, play_bin: str, ffplay_bin: str) -> None:
+def _play_file(path: Path, play_bin: str, ffplay_bin: str, mpv_bin: str = "") -> None:
     global _ACTIVE_CHILD
     if _STOPPING or not path or not path.is_file():
         return
     if path.suffix.lower() == ".wav" and play_bin:
         cmd = [play_bin, str(path)]
+    elif path.suffix.lower() == ".mp3" and mpv_bin:
+        cmd = [mpv_bin, "--no-video", "--really-quiet", "--audio-display=no", str(path)]
     elif ffplay_bin:
         cmd = [ffplay_bin, "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)]
+    elif mpv_bin:
+        cmd = [mpv_bin, "--no-video", "--really-quiet", "--audio-display=no", str(path)]
     elif play_bin:
         cmd = [play_bin, str(path)]
     else:
@@ -145,7 +157,6 @@ def main() -> int:
     to_unlink: list[Path] = [manifest_path]
     run_dir_to_clean: Path | None = None
     pid_file_path: Path | None = None
-    pool: ThreadPoolExecutor | None = None
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         first_audio = Path(str(data.get("firstAudioPath") or ""))
@@ -162,44 +173,59 @@ def main() -> int:
         play_bin = str(data.get("playBin") or "")
         ffmpeg_bin = str(data.get("ffmpegBin") or "")
         ffplay_bin = str(data.get("ffplayBin") or "")
+        mpv_bin = str(data.get("mpvBin") or shutil.which("mpv") or "")
         edge_cli = str(data.get("edgeCli") or "")
+        direct_mp3_player = bool(mpv_bin or ffplay_bin)
 
         if first_audio.is_file():
             to_unlink.append(first_audio)
         if first_mp3 and first_mp3.is_file():
             to_unlink.append(first_mp3)
 
-        futures = []
-        pool = ThreadPoolExecutor(max_workers=1)
-        for i, chunk_txt in enumerate(remaining, start=1):
-            futures.append(
-                pool.submit(
-                    _prepare_chunk,
-                    i,
-                    chunk_txt,
-                    chunk_dir,
-                    voice,
-                    rate,
-                    edge_cli,
-                    play_bin,
-                    ffmpeg_bin,
-                )
-            )
+        slot_events = [threading.Event() for _ in remaining]
+        slot_results: list[tuple[Path | None, list[Path]]] = [(None, []) for _ in remaining]
+
+        def _prefetch_worker() -> None:
+            for idx_zero, chunk_txt in enumerate(remaining):
+                if _STOPPING:
+                    slot_events[idx_zero].set()
+                    continue
+                try:
+                    slot_results[idx_zero] = _prepare_chunk(
+                        idx_zero + 1,
+                        chunk_txt,
+                        chunk_dir,
+                        voice,
+                        rate,
+                        edge_cli,
+                        play_bin,
+                        ffmpeg_bin,
+                        direct_mp3_player,
+                    )
+                except Exception:
+                    slot_results[idx_zero] = (None, [])
+                finally:
+                    slot_events[idx_zero].set()
+
+        if remaining:
+            prefetch_thread = threading.Thread(target=_prefetch_worker, daemon=True, name="tts-prefetch")
+            prefetch_thread.start()
 
         if first_audio.is_file() and not _STOPPING:
-            _play_file(first_audio, play_bin, ffplay_bin)
+            _play_file(first_audio, play_bin, ffplay_bin, mpv_bin)
 
-        for fut in futures:
+        for idx_zero, ev in enumerate(slot_events):
+            while not ev.wait(timeout=0.1):
+                if _STOPPING:
+                    break
             if _STOPPING:
                 break
-            audio_file, temps = fut.result()
+            audio_file, temps = slot_results[idx_zero]
             to_unlink.extend(temps)
             if audio_file and audio_file.is_file() and not _STOPPING:
-                _play_file(audio_file, play_bin, ffplay_bin)
+                _play_file(audio_file, play_bin, ffplay_bin, mpv_bin)
         return 0
     finally:
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
         _cleanup_child()
         for p in to_unlink:
             try:
