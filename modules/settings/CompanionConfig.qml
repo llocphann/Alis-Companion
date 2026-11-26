@@ -18,6 +18,47 @@ ContentPage {
     settingsPageName: Translation.tr("Companion")
     property string activeSection: "overview"
     readonly property bool isOverviewTab: activeSection !== "ai"
+    function activateSettingsSearchSection(section: string): bool {
+        const label = String(section ?? "").toLowerCase();
+        if (label.includes("render") || label.includes("quality") || label.includes("size")) {
+            root.activeSection = "overview";
+            root.scrollToIrisSection("Rendering");
+            return true;
+        }
+        if (label.includes("place") || label.includes("ambient") || label.includes("pocket")) {
+            root.activeSection = "overview";
+            root.scrollToIrisSection("Placement & Ambient");
+            return true;
+        }
+        if (label.includes("proactive") || label.includes("reminder") || label.includes("quiet")) {
+            root.activeSection = "overview";
+            root.scrollToIrisSection("Proactive & Reminders");
+            return true;
+        }
+        if (label.includes("dialog") || label.includes("context")) {
+            root.activeSection = "overview";
+            root.scrollToIrisSection("Dialogue & Context");
+            return true;
+        }
+        if (label.includes("behav") || label.includes("person") || label.includes("freq") || label.includes("voice")) {
+            root.activeSection = "overview";
+            root.scrollToIrisSection("Behavior");
+            return true;
+        }
+        if (label.includes("ai") || label.includes("local") || label.includes("model") || label.includes("memory")) {
+            if (root.embedded) {
+                root.activeSection = "ai";
+                return true;
+            }
+            root.activeSection = "overview";
+            root.scrollToIrisSection("Proactive & Reminders");
+            return true;
+        }
+        root.activeSection = "overview";
+        root.scrollToIrisSection("Overview");
+        return true;
+    }
+
     onActiveSectionChanged: {
         if (activeSection === "ai") {
             Ai.ensureInitialized();
@@ -221,53 +262,6 @@ ContentPage {
         Config.setNestedValues(values);
     }
 
-    component ChoiceRow: GridLayout {
-        id: choice
-        property string label: ""
-        property string description: ""
-        property var options: []
-        property string currentValue: ""
-        signal selected(string value)
-        Layout.fillWidth: true
-        columns: width > 540 ? 2 : 1
-        columnSpacing: 24
-        rowSpacing: 8
-        ColumnLayout {
-            Layout.fillWidth: true
-            spacing: 3
-            StyledText {
-                Layout.fillWidth: true
-                text: choice.label
-                wrapMode: Text.WordWrap
-            }
-            StyledText {
-                Layout.fillWidth: true
-                visible: text.length > 0
-                text: choice.description
-                color: Appearance.colors.colSubtext
-                font.pixelSize: Appearance.font.pixelSize.smaller
-                wrapMode: Text.WordWrap
-            }
-        }
-        StyledComboBox {
-            id: choiceCombo
-            objectName: choice.objectName + "Control"
-            Layout.preferredWidth: 224
-            Layout.fillWidth: choice.columns === 1
-            model: choice.options
-            textRole: "displayName"
-            settingsSearchLabel: choice.label
-            settingsSearchDescription: choice.description
-            currentIndex: Math.max(0, choice.options.findIndex(o => o.value === choice.currentValue))
-            Binding {
-                target: choiceCombo
-                property: "currentIndex"
-                value: Math.max(0, choice.options.findIndex(o => o.value === choice.currentValue))
-            }
-            onActivated: index => choice.selected(choice.options[index].value)
-        }
-    }
-
     component CompactToggle: SettingsSwitch {
         id: compactToggle
         property string tooltipText: ""
@@ -314,14 +308,14 @@ ContentPage {
         implicitHeight: 34
         buttonRadius: 17
         activeFocusOnTab: true
-        colBackground: Appearance.colors.colLayer2
-        colBackgroundHover: Appearance.colors.colLayer2Hover
+        colBackground: SettingsMaterialPreset.controlSurface
+        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
         Accessible.name: tooltipText
         contentItem: MaterialSymbol {
             anchors.centerIn: parent
             text: iconBtn.iconName
             iconSize: 18
-            color: iconBtn.enabled ? Appearance.colors.colOnLayer1 : Appearance.colors.colSubtext
+            color: iconBtn.enabled ? SettingsMaterialPreset.textColor : SettingsMaterialPreset.secondaryTextColor
         }
         StyledToolTip {
             text: iconBtn.tooltipText
@@ -338,8 +332,11 @@ ContentPage {
         implicitHeight: 36
         buttonRadius: 11
         activeFocusOnTab: true
-        colBackground: iconToggle.checked ? Qt.alpha(Appearance.colors.colPrimary, 0.22) : Appearance.colors.colLayer2
-        colBackgroundHover: iconToggle.checked ? Qt.alpha(Appearance.colors.colPrimary, 0.32) : Appearance.colors.colLayer2Hover
+        toggled: iconToggle.checked
+        colBackground: SettingsMaterialPreset.controlSurface
+        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+        colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
+        colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
         Accessible.checkable: true
         Accessible.checked: iconToggle.checked
         Accessible.name: iconToggle.text
@@ -349,14 +346,18 @@ ContentPage {
             anchors.fill: parent
             radius: iconToggle.buttonRadius
             color: "transparent"
-            border.width: iconToggle.checked ? 1.4 : 1
-            border.color: iconToggle.checked ? Appearance.colors.colPrimary : Qt.alpha(Appearance.colors.colSubtext, 0.22)
+            border.width: 1
+            border.color: iconToggle.checked ? SettingsMaterialPreset.accentBorder : SettingsMaterialPreset.controlBorderColor
         }
         contentItem: MaterialSymbol {
             anchors.centerIn: parent
             text: iconToggle.buttonIcon
             iconSize: 18
-            color: !iconToggle.enabled ? Qt.alpha(Appearance.colors.colSubtext, 0.4) : iconToggle.checked ? Appearance.colors.colPrimary : Appearance.colors.colSubtext
+            color: !iconToggle.enabled
+                ? Qt.alpha(SettingsMaterialPreset.secondaryTextColor, 0.45)
+                : iconToggle.checked
+                    ? SettingsMaterialPreset.pillSelectedTextColor
+                    : SettingsMaterialPreset.secondaryTextColor
         }
         StyledToolTip {
             text: iconToggle.text + " (" + (iconToggle.checked ? "On" : "Off") + ")" + (iconToggle.tooltipText.length > 0 ? " · " + iconToggle.tooltipText : "")
@@ -440,60 +441,6 @@ ContentPage {
         }
     }
 
-    component PercentageRow: RowLayout {
-        id: percentage
-        property string iconName: "tune"
-        property string label: ""
-        property string description: ""
-        property real value: 1
-        property real minimum: 0
-        property real maximum: 1
-        signal moved(real value)
-        Layout.fillWidth: true
-        spacing: 8
-        implicitHeight: Math.round(28 * Appearance.fontSizeScale)
-        MaterialSymbol {
-            text: percentage.iconName
-            iconSize: 16
-            color: Appearance.colors.colSubtext
-            Layout.alignment: Qt.AlignVCenter
-        }
-        StyledText {
-            Layout.preferredWidth: Math.max(implicitWidth, 108 * Appearance.fontSizeScale)
-            Layout.minimumWidth: implicitWidth
-            Layout.alignment: Qt.AlignVCenter
-            text: percentage.label
-            elide: Text.ElideRight
-            color: Appearance.colors.colOnSurface
-            font.pixelSize: Appearance.font.pixelSize.small
-        }
-        StyledSlider {
-            id: percentageSlider
-            objectName: percentage.objectName + "Control"
-            Layout.fillWidth: !isVertical && customLength <= 0
-            Layout.minimumWidth: isVertical ? implicitWidth : 64 * Appearance.fontSizeScale
-            Layout.maximumWidth: isVertical || customLength > 0 ? implicitWidth : Math.round(480 * Appearance.fontSizeScale)
-            Layout.alignment: Qt.AlignVCenter
-            configuration: StyledSlider.Configuration.S
-            from: percentage.minimum
-            to: percentage.maximum
-            stepSize: 0.01
-            value: percentage.value
-            tooltipContent: Math.round(value * 100) + "%" + (percentage.description.length > 0 ? " · " + percentage.description : "")
-            settingsSearchLabel: percentage.label
-            settingsSearchDescription: percentage.description
-            onMoved: percentage.moved(value)
-        }
-        StyledText {
-            Layout.preferredWidth: 42 * Appearance.fontSizeScale
-            Layout.alignment: Qt.AlignVCenter
-            horizontalAlignment: Text.AlignRight
-            text: Math.round(percentage.value * 100) + "%"
-            color: Appearance.colors.colPrimary
-            font.pixelSize: Appearance.font.pixelSize.small
-        }
-    }
-
     SettingsTaskNavigator {
         showIntro: false
         showTabBar: false
@@ -517,10 +464,10 @@ ContentPage {
         objectName: "companionUnifiedOverviewGrid"
         Layout.fillWidth: true
         visible: true
-        columns: root.isOverviewTab && width >= 980 * Appearance.fontSizeScale ? 2 : 1
-        uniformCellWidths: columns === 2
-        columnSpacing: 12
-        rowSpacing: 12
+        columns: 1
+        uniformCellWidths: true
+        columnSpacing: SettingsMaterialPreset.pageSpacing
+        rowSpacing: SettingsMaterialPreset.pageSpacing
 
         ColumnLayout {
             id: leftOverviewColumn
@@ -529,7 +476,7 @@ ContentPage {
             Layout.fillWidth: true
             Layout.fillHeight: false
             Layout.alignment: Qt.AlignTop
-            spacing: 12
+            spacing: SettingsMaterialPreset.pageSpacing
 
             SettingsCardSection {
                 id: overviewCard
@@ -546,11 +493,12 @@ ContentPage {
 
                 Rectangle {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     implicitHeight: hero.implicitHeight + 24
-                    radius: SettingsMaterialPreset.groupRadius
-                    color: Appearance.colors.colLayer1
+                    radius: 12
+                    color: SettingsMaterialPreset.controlSurface
                     border.width: 1
-                    border.color: Appearance.colors.colLayer0Border
+                    border.color: SettingsMaterialPreset.controlBorderColor
                     GridLayout {
                         id: hero
                         anchors.left: parent.left
@@ -559,17 +507,15 @@ ContentPage {
                         anchors.margins: 12
                         columns: overviewCard.width >= 480 ? 2 : 1
                         columnSpacing: 14
-                        rowSpacing: 8
+                        rowSpacing: 10
                         Rectangle {
                             Layout.fillWidth: hero.columns === 1
                             Layout.fillHeight: false
-                            Layout.preferredWidth: 184
-                            Layout.preferredHeight: 176
-                            Layout.minimumHeight: 172
-                            radius: SettingsMaterialPreset.groupRadius
-                            color: AbyssStyle.surface
-                            border.width: 1
-                            border.color: Qt.alpha(AbyssStyle.accent, 0.22)
+                            Layout.preferredWidth: 180
+                            Layout.preferredHeight: 168
+                            Layout.minimumHeight: 164
+                            radius: 10
+                            color: SettingsMaterialPreset.cardColor
                             HoverHandler {
                                 id: previewHover
                             }
@@ -779,26 +725,36 @@ ContentPage {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         columns: 1
-                        rowSpacing: 8
-                        PercentageRow {
+                        rowSpacing: 10
+                        SettingsPresetRow {
                             objectName: "companionSize"
-                            iconName: "open_in_full"
-                            label: Translation.tr("Companion size")
+                            icon: "open_in_full"
+                            text: Translation.tr("Companion size")
                             description: Translation.tr("Keep your companion small or give it a little more room.")
-                            value: root.preferences.size
-                            minimum: 0.65
-                            maximum: 1.5
-                            onMoved: value => root.setPreference("size", value)
+                            from: 65
+                            to: 150
+                            stepSize: 1
+                            value: Math.round(root.preferences.size * 100)
+                            displayValue: Math.round(liveValue) + "%"
+                            presets: [
+                                { label: "75%", value: 75 },
+                                { label: "100%", value: 100 },
+                                { label: "125%", value: 125 },
+                                { label: "150%", value: 150 }
+                            ]
+                            onMoved: nextValue => root.setPreference("size", Math.round(nextValue) / 100.0)
                         }
-                        PercentageRow {
+                        SettingsMetricControl {
                             objectName: "companionTranslucency"
-                            iconName: "opacity"
-                            label: Translation.tr("Translucency")
-                            description: Translation.tr("Let a little of the background show through the liquid. Eyes and bright reflections stay clear.")
-                            value: root.preferences.translucency
-                            minimum: 0
-                            maximum: 0.35
-                            onMoved: value => root.setPreference("translucency", value)
+                            icon: "opacity"
+                            text: Translation.tr("Translucency")
+                            description: "Subtle liquid see-through; eyes stay clear"
+                            from: 0
+                            to: 35
+                            stepSize: 1
+                            unit: "%"
+                            currentValue: Math.round(root.preferences.translucency * 100)
+                            onMoved: nextValue => root.setPreference("translucency", Math.round(nextValue) / 100.0)
                         }
                     }
                 }
@@ -854,15 +810,22 @@ ContentPage {
                         }
                     }
 
-                    PercentageRow {
+                    SettingsPresetRow {
                         objectName: "companionEdgeAlong"
-                        iconName: "straighten"
-                        label: "Edge position"
+                        icon: "straighten"
+                        text: "Edge position"
                         description: "Resting position along the selected screen edge."
-                        value: root.preferences.along
-                        minimum: 0.08
-                        maximum: 0.92
-                        onMoved: value => root.setPreference("along", value)
+                        from: 8
+                        to: 92
+                        stepSize: 1
+                        value: Math.round(root.preferences.along * 100)
+                        displayValue: Math.round(liveValue) + "%"
+                        presets: [
+                            { label: "20%", value: 20 },
+                            { label: "50%", value: 50 },
+                            { label: "80%", value: 80 }
+                        ]
+                        onMoved: nextValue => root.setPreference("along", Math.round(nextValue) / 100.0)
                     }
 
                     SettingsDivider {}
@@ -1034,6 +997,212 @@ ContentPage {
                             tooltipText: "Speak Companion chat replies aloud when voice output is enabled."
                             checked: AquaMind.voiceTtsEnabled
                             onToggledByUser: checked => AquaMind.setVoiceTtsEnabled(checked)
+                        }
+                    }
+
+                    GridLayout {
+                        objectName: "companionVoiceDiagnosticsRow"
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.minimumWidth: 0
+                        columns: width >= 540 * Appearance.fontSizeScale ? 2 : 1
+                        uniformCellWidths: columns > 1
+                        columnSpacing: 12
+                        rowSpacing: 8
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            Layout.minimumWidth: 0
+                            spacing: 8
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                implicitHeight: 32
+                                radius: 10
+                                color: SettingsMaterialPreset.controlSurface
+                                border.width: 1
+                                border.color: SettingsMaterialPreset.controlBorderColor
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 10
+                                    spacing: 6
+                                    MaterialSymbol {
+                                        text: AquaMind.offlineSttReady ? "mic" : "mic_off"
+                                        iconSize: 16
+                                        color: AquaMind.offlineSttReady ? Appearance.colors.colPrimary : SettingsMaterialPreset.secondaryTextColor
+                                    }
+                                    StyledText {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        wrapMode: Text.WordWrap
+                                        font.pixelSize: Appearance.font.pixelSize.smaller
+                                        color: SettingsMaterialPreset.textColor
+                                        text: (
+                                            "Offline STT: "
+                                            + (AquaMind.offlineSttReady ? AquaMind.offlineSttBackend : "unavailable")
+                                            + " · TTS: "
+                                            + (AquaMind.ttsReady ? ("ready (" + (AquaMind.localOnly ? "local offline" : "cloud/local") + ")") : "missing")
+                                        )
+                                    }
+                                }
+                            }
+
+                            RippleButton {
+                                id: voiceRefreshBtn
+                                objectName: "aquaVoiceRefreshButton"
+                                Layout.preferredHeight: 32
+                                Layout.preferredWidth: voiceRefreshRow.implicitWidth + 18
+                                implicitHeight: 32
+                                implicitWidth: Layout.preferredWidth
+                                buttonRadius: 10
+                                colBackground: SettingsMaterialPreset.controlSurface
+                                colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                                onClicked: AquaMind.refreshVoiceStatus()
+                                StyledToolTip {
+                                    extraVisibleCondition: voiceRefreshBtn.hovered
+                                    text: "Probe STT & TTS backend readiness"
+                                }
+                                contentItem: Item {
+                                    implicitWidth: voiceRefreshRow.implicitWidth
+                                    implicitHeight: voiceRefreshRow.implicitHeight
+                                    Row {
+                                        id: voiceRefreshRow
+                                        anchors.centerIn: parent
+                                        spacing: 4
+                                        MaterialSymbol {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "refresh"
+                                            iconSize: 15
+                                            color: Appearance.colors.colPrimary
+                                        }
+                                        StyledText {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: "Refresh"
+                                            font.pixelSize: Appearance.font.pixelSize.smaller
+                                            color: SettingsMaterialPreset.textColor
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            Layout.minimumWidth: 0
+                            spacing: 8
+
+                            StyledText {
+                                Layout.minimumWidth: 0
+                                text: "Local STT URL"
+                                color: SettingsMaterialPreset.secondaryTextColor
+                                font.pixelSize: Appearance.font.pixelSize.smaller
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 1
+                                Layout.minimumWidth: 0
+                                implicitWidth: 140
+                                implicitHeight: 32
+                                radius: 10
+                                color: SettingsMaterialPreset.controlSurface
+                                border.width: 1
+                                border.color: localSttEndpointInput.activeFocus
+                                    ? SettingsMaterialPreset.accentBorder
+                                    : SettingsMaterialPreset.controlBorderColor
+
+                                StyledTextInput {
+                                    id: localSttEndpointInput
+                                    objectName: "aquaLocalSttEndpointInput"
+                                    property string placeholderText: "http://127.0.0.1:8178/v1/audio/transcriptions"
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 10
+                                    verticalAlignment: Text.AlignVCenter
+                                    clip: true
+                                    selectByMouse: true
+                                    activeFocusOnTab: true
+                                    maximumLength: 240
+                                    text: Config.options?.abyss?.companionMind?.localSttEndpoint ?? ""
+                                    onAccepted: {
+                                        Config.setNestedValue("abyss.companionMind.localSttEndpoint", text.trim());
+                                        if (AquaMind.liveModelAutoDetectAllowed)
+                                            AquaMind.refreshVoiceStatus();
+                                    }
+                                    onEditingFinished: {
+                                        const nextVal = text.trim();
+                                        if (nextVal !== String(Config.options?.abyss?.companionMind?.localSttEndpoint ?? "").trim()) {
+                                            Config.setNestedValue("abyss.companionMind.localSttEndpoint", nextVal);
+                                            if (AquaMind.liveModelAutoDetectAllowed)
+                                                AquaMind.refreshVoiceStatus();
+                                        }
+                                    }
+                                }
+                                StyledText {
+                                    anchors.fill: localSttEndpointInput
+                                    verticalAlignment: Text.AlignVCenter
+                                    visible: localSttEndpointInput.text.length === 0
+                                    clip: true
+                                    text: localSttEndpointInput.placeholderText
+                                    color: SettingsMaterialPreset.secondaryTextColor
+                                    font.pixelSize: Appearance.font.pixelSize.smaller
+                                }
+                            }
+                        }
+                    }
+
+                    StyledText {
+                        visible: !AquaMind.offlineSttReady
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Appearance.font.pixelSize.smallest
+                        color: SettingsMaterialPreset.secondaryTextColor
+                        text: "Hint: Install whisper-cli + a .ggml model, openai-whisper (Python), or enter a Local STT HTTP endpoint URL above."
+                    }
+
+                    GridLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.minimumWidth: 0
+                        columns: width >= 500 * Appearance.fontSizeScale ? 2 : 1
+                        uniformCellWidths: columns > 1
+                        columnSpacing: 12
+                        rowSpacing: 8
+
+                        InlineChoice {
+                            objectName: "aquaSttLanguageChoice"
+                            Layout.preferredWidth: 1
+                            label: "Voice STT language"
+                            description: "Preferred speech recognition language"
+                            comboMinWidth: 132
+                            options: [
+                                { displayName: "Auto", value: "auto" },
+                                { displayName: "Vietnamese", value: "vi" },
+                                { displayName: "English", value: "en" }
+                            ]
+                            currentValue: String(Config.options?.abyss?.companionMind?.sttLanguage ?? "auto")
+                            onSelected: value => Config.setNestedValue("abyss.companionMind.sttLanguage", String(value))
+                        }
+
+                        InlineChoice {
+                            objectName: "aquaAmbientLanguageChoice"
+                            Layout.preferredWidth: 1
+                            label: "Commentary language"
+                            description: "Ambient mascot commentary language"
+                            comboMinWidth: 132
+                            options: [
+                                { displayName: "Auto", value: "auto" },
+                                { displayName: "Vietnamese", value: "vi" },
+                                { displayName: "English", value: "en" }
+                            ]
+                            currentValue: String(Config.options?.abyss?.companionMind?.ambientLanguage ?? "auto")
+                            onSelected: value => Config.setNestedValue("abyss.companionMind.ambientLanguage", String(value))
                         }
                     }
                 }
@@ -1454,6 +1623,7 @@ ContentPage {
                             dualModelRoutingGrid,
                             aiSlidersGrid,
                             aiDesktopAccessGrid,
+                            capabilityReadinessStrip,
                             storageFoldersRow
                         ];
                         for (let i = 0; i < parts.length; ++i) {
@@ -1587,7 +1757,11 @@ ContentPage {
                             visible: AquaMind.model.length > 0
                             iconName: "edit_note"
                             tooltipText: "Customize model display name"
-                            colBackground: root.modelAliasExpanded ? Qt.alpha(Appearance.colors.colPrimary, 0.22) : Appearance.colors.colLayer2
+                            toggled: root.modelAliasExpanded
+                            colBackground: SettingsMaterialPreset.controlSurface
+                            colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                            colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
+                            colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
                             onClicked: {
                                 root.modelAliasExpanded = !root.modelAliasExpanded;
                                 if (root.modelAliasExpanded) {
@@ -1685,26 +1859,27 @@ ContentPage {
                         id: settingsModelAliasSaveBtn
                         objectName: "aquaSettingsModelAliasSave"
                         Layout.fillWidth: false
-                        Layout.preferredWidth: 54
+                        Layout.preferredWidth: 58
                         Layout.preferredHeight: 32
-                        implicitWidth: 54
+                        implicitWidth: 58
                         implicitHeight: 32
                         buttonRadius: 9
-                        colBackground: Appearance.colors.colPrimaryContainer
-                        colBackgroundHover: Appearance.colors.colPrimaryContainerHover
+                        colBackground: SettingsMaterialPreset.pillSelectedColor
+                        colBackgroundHover: SettingsMaterialPreset.pillSelectedHoverColor
                         onClicked: {
                             AquaMind.setModelAlias(AquaMind.model, settingsModelAliasInput.text);
                             root.modelAliasExpanded = false;
                         }
                         contentItem: Item {
+                            anchors.fill: parent
                             StyledText {
-                                anchors.fill: parent
+                                anchors.centerIn: parent
                                 text: "Save"
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
                                 font.pixelSize: Appearance.font.pixelSize.smaller
                                 font.weight: Font.DemiBold
-                                color: Appearance.colors.colOnPrimaryContainer
+                                color: SettingsMaterialPreset.pillSelectedTextColor
                             }
                         }
                     }
@@ -1931,14 +2106,14 @@ ContentPage {
                             objectName: "aquaSettingsEffortAuto"
                             visible: AquaMind.thinkingSupported
                             enabled: AquaMind.thinkingSupported && !AquaMind.busy
-                            implicitWidth: 44
-                            implicitHeight: 26
-                            buttonRadius: 7
+                            implicitWidth: 48
+                            implicitHeight: 28
+                            buttonRadius: 8
                             toggled: AquaMind.thinkingEffort === "auto"
-                            colBackground: Appearance.colors.colLayer2
-                            colBackgroundHover: Qt.alpha(Appearance.colors.colPrimary, 0.14)
-                            colBackgroundToggled: Qt.alpha(Appearance.colors.colPrimary, 0.22)
-                            colBackgroundToggledHover: Qt.alpha(Appearance.colors.colPrimary, 0.28)
+                            colBackground: SettingsMaterialPreset.controlSurface
+                            colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                            colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
+                            colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
                             onClicked: AquaMind.setThinkingEffort(AquaMind.thinkingEffort === "auto" ? "off" : "auto")
                             StyledToolTip {
                                 extraVisibleCondition: settingsEffortAutoBtn.buttonHovered
@@ -1947,12 +2122,17 @@ ContentPage {
                                     : "Auto-adjust effort via weighted prompt scoring (install mmBERT ONNX below)"
                             }
                             contentItem: Item {
+                                anchors.fill: parent
                                 StyledText {
                                     anchors.centerIn: parent
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
                                     text: "Auto"
                                     font.pixelSize: Appearance.font.pixelSize.smallest - 1
                                     font.weight: settingsEffortAutoBtn.toggled ? Font.DemiBold : Font.Normal
-                                    color: settingsEffortAutoBtn.toggled ? Appearance.colors.colPrimary : Appearance.colors.colSubtext
+                                    color: settingsEffortAutoBtn.toggled
+                                        ? SettingsMaterialPreset.pillSelectedTextColor
+                                        : SettingsMaterialPreset.secondaryTextColor
                                 }
                             }
                         }
@@ -1964,9 +2144,11 @@ ContentPage {
                             Layout.preferredWidth: 1
                             Layout.minimumWidth: 80
                             implicitWidth: 150
-                            implicitHeight: 38
+                            implicitHeight: 40
                             radius: 10
-                            color: Appearance.colors.colLayer2
+                            color: SettingsMaterialPreset.controlSurface
+                            border.width: 1
+                            border.color: SettingsMaterialPreset.controlBorderColor
                             opacity: AquaMind.thinkingEffort === "auto" ? 0.55 : 1.0
                             enabled: AquaMind.thinkingSupported && !AquaMind.busy
                             readonly property int stepCount: Math.max(1, settingsEffortRepeater.count)
@@ -2132,9 +2314,11 @@ ContentPage {
                         Layout.fillWidth: true
                         Layout.preferredWidth: 1
                         Layout.minimumWidth: 0
-                        implicitHeight: 38
+                        implicitHeight: 40
                         radius: 10
-                        color: Appearance.colors.colLayer2
+                        color: SettingsMaterialPreset.controlSurface
+                        border.width: 1
+                        border.color: SettingsMaterialPreset.controlBorderColor
                         RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: 10
@@ -2148,7 +2332,7 @@ ContentPage {
                             }
                             StyledText {
                                 text: Translation.tr("Temperature")
-                                color: Appearance.colors.colOnSurface
+                                color: SettingsMaterialPreset.textColor
                                 font.pixelSize: Appearance.font.pixelSize.smaller
                                 font.weight: Font.DemiBold
                                 Layout.alignment: Qt.AlignVCenter
@@ -2171,16 +2355,16 @@ ContentPage {
                                 onMoved: AquaMind.setTemperature(value)
                             }
                             Rectangle {
-                                Layout.preferredWidth: 42
+                                Layout.preferredWidth: 44
                                 Layout.preferredHeight: 24
                                 radius: 7
-                                color: Qt.alpha(Appearance.colors.colPrimary, 0.14)
+                                color: SettingsMaterialPreset.pillSelectedColor
                                 Layout.alignment: Qt.AlignVCenter
                                 StyledText {
                                     anchors.centerIn: parent
                                     objectName: "aquaTemperatureValueText"
                                     text: Number(AquaMind.temperature).toFixed(2)
-                                    color: Appearance.colors.colPrimary
+                                    color: SettingsMaterialPreset.pillSelectedTextColor
                                     font.pixelSize: Appearance.font.pixelSize.smaller
                                     font.weight: Font.DemiBold
                                 }
@@ -2189,26 +2373,27 @@ ContentPage {
                                 id: tempResetBtn
                                 objectName: "aquaTemperatureResetButton"
                                 visible: AquaMind.hasCustomTemperature
-                                Layout.preferredWidth: 42
+                                Layout.preferredWidth: 44
                                 Layout.preferredHeight: 24
-                                implicitWidth: 42
+                                implicitWidth: 44
                                 implicitHeight: 24
                                 buttonRadius: 7
-                                colBackground: Appearance.colors.colLayer3
-                                colBackgroundHover: Appearance.colors.colLayer2Hover
+                                colBackground: SettingsMaterialPreset.cardColor
+                                colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
                                 onClicked: AquaMind.resetTemperature()
                                 StyledToolTip {
                                     extraVisibleCondition: tempResetBtn.hovered
                                     text: "Reset temperature to model default (Auto)"
                                 }
                                 contentItem: Item {
+                                    anchors.fill: parent
                                     StyledText {
-                                        anchors.fill: parent
+                                        anchors.centerIn: parent
                                         text: "Auto"
                                         horizontalAlignment: Text.AlignHCenter
                                         verticalAlignment: Text.AlignVCenter
                                         font.pixelSize: Appearance.font.pixelSize.smallest - 1
-                                        color: Appearance.colors.colSubtext
+                                        color: SettingsMaterialPreset.secondaryTextColor
                                     }
                                 }
                             }
@@ -2224,7 +2409,9 @@ ContentPage {
                     Layout.minimumWidth: 0
                     implicitHeight: 38
                     radius: 10
-                    color: Appearance.colors.colLayer2
+                    color: SettingsMaterialPreset.controlSurface
+                    border.width: 1
+                    border.color: SettingsMaterialPreset.controlBorderColor
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 10
@@ -2241,7 +2428,7 @@ ContentPage {
                             Layout.minimumWidth: 0
                             elide: Text.ElideRight
                             font.pixelSize: Appearance.font.pixelSize.smaller
-                            color: Appearance.colors.colSubtext
+                            color: SettingsMaterialPreset.secondaryTextColor
                             text: AquaMind.thinkingRouterInstalling
                                 ? "Installing mmBERT ONNX router…"
                                 : AquaMind.thinkingRouterStatusError.length > 0
@@ -2258,8 +2445,11 @@ ContentPage {
                             implicitWidth: actionBtnContent.implicitWidth + 18
                             implicitHeight: 26
                             buttonRadius: 7
-                            colBackground: AquaMind.thinkingRouterInstalled ? Appearance.colors.colLayer3 : Qt.alpha(Appearance.colors.colPrimary, 0.16)
-                            colBackgroundHover: AquaMind.thinkingRouterInstalled ? Appearance.colors.colLayer3Hover : Qt.alpha(Appearance.colors.colPrimary, 0.24)
+                            toggled: !AquaMind.thinkingRouterInstalled
+                            colBackground: SettingsMaterialPreset.cardColor
+                            colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                            colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
+                            colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
                             onClicked: {
                                 if (AquaMind.thinkingRouterInstalled)
                                     AquaMind.uninstallThinkingRouter();
@@ -2267,6 +2457,7 @@ ContentPage {
                                     AquaMind.installThinkingRouter();
                             }
                             contentItem: Item {
+                                anchors.fill: parent
                                 Row {
                                     id: actionBtnContent
                                     anchors.centerIn: parent
@@ -2275,14 +2466,14 @@ ContentPage {
                                         anchors.verticalCenter: parent.verticalCenter
                                         text: AquaMind.thinkingRouterInstalled ? "delete" : "download"
                                         iconSize: 14
-                                        color: AquaMind.thinkingRouterInstalled ? Appearance.colors.colSubtext : Appearance.colors.colPrimary
+                                        color: AquaMind.thinkingRouterInstalled ? SettingsMaterialPreset.secondaryTextColor : SettingsMaterialPreset.pillSelectedTextColor
                                     }
                                     StyledText {
                                         anchors.verticalCenter: parent.verticalCenter
                                         text: AquaMind.thinkingRouterInstalled ? "Remove" : "Install ML (~260 MB)"
                                         font.pixelSize: Appearance.font.pixelSize.smallest - 1
                                         font.weight: Font.DemiBold
-                                        color: AquaMind.thinkingRouterInstalled ? Appearance.colors.colSubtext : Appearance.colors.colPrimary
+                                        color: AquaMind.thinkingRouterInstalled ? SettingsMaterialPreset.secondaryTextColor : SettingsMaterialPreset.pillSelectedTextColor
                                     }
                                 }
                             }
@@ -2368,10 +2559,77 @@ ContentPage {
                         checked: AquaMind.a2uiGenerativeEnabled
                         onToggledByUser: checked => Config.setNestedValue("abyss.companionMind.a2uiGenerativeEnabled", checked)
                     }
+                    CompactToggle {
+                        objectName: "aquaLiveGuiControlEnabled"
+                        Layout.preferredWidth: 1
+                        Layout.minimumWidth: 0
+                        buttonIcon: "mouse"
+                        text: "Live GUI control"
+                        tooltipText: "Off by default. Allow Companion to send real Wayland virtual pointer/keyboard and AT-SPI actions to desktop apps."
+                        checked: AquaMind.liveGuiControlEnabled
+                        onToggledByUser: checked => Config.setNestedValue("abyss.companionMind.liveGuiControlEnabled", checked)
+                    }
                 }
 
-                // ROW 5B: Storage & Capabilities Sub-Tabs (Skills [Built-in + Learned merged], MCP, RAG / State)
+                // Capability readiness strip
                 RowLayout {
+                    id: capabilityReadinessStrip
+                    objectName: "aquaCapabilityReadinessStrip"
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    Layout.minimumWidth: 0
+                    spacing: 6
+                    readonly property var capabilityBadges: [
+                        { id: "input", label: "Input", ready: Boolean(AquaMind.capabilityStatus?.vpointerReady) },
+                        { id: "atspi", label: "AT-SPI", ready: Boolean(AquaMind.capabilityStatus?.atspiReady) },
+                        { id: "cdp", label: "CDP", ready: Boolean(AquaMind.capabilityStatus?.cdpReady) },
+                        { id: "embed", label: "Embed", ready: Boolean(AquaMind.capabilityStatus?.embedReady) },
+                        { id: "stt", label: "STT", ready: AquaMind.offlineSttReady },
+                        { id: "tts", label: "TTS", ready: AquaMind.ttsReady }
+                    ]
+                    StyledText {
+                        text: "Capabilities"
+                        font.pixelSize: Appearance.font.pixelSize.smallest
+                        color: Appearance.colors.colSubtext
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: 6
+                        Repeater {
+                            model: capabilityReadinessStrip.capabilityBadges
+                            delegate: Rectangle {
+                                required property var modelData
+                                objectName: "aquaCapabilityBadge-" + modelData.id
+                                implicitWidth: capBadgeRow.implicitWidth + 12
+                                implicitHeight: 22
+                                radius: 7
+                                color: Appearance.colors.colLayer2
+                                Row {
+                                    id: capBadgeRow
+                                    anchors.centerIn: parent
+                                    spacing: 4
+                                    Rectangle {
+                                        width: 6
+                                        height: 6
+                                        radius: 3
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: modelData.ready ? Appearance.colors.colPrimary : Appearance.colors.colSubtext
+                                    }
+                                    StyledText {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: String(modelData.label ?? "")
+                                        font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                                        color: modelData.ready ? Appearance.colors.colOnLayer2 : Appearance.colors.colSubtext
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ROW 5B: Storage & Capabilities Sub-Tabs (Skills [Built-in + Learned merged], MCP, RAG / State, Schedules)
+                Flow {
                     id: storageFoldersRow
                     objectName: "aquaStorageFoldersRow"
                     Layout.fillWidth: true
@@ -2382,13 +2640,16 @@ ContentPage {
                     RippleButton {
                         id: storageTabSkillsBtn
                         objectName: "aquaStorageTabSkills"
-                        Layout.preferredHeight: 32
-                        Layout.preferredWidth: storageTabSkillsRow.implicitWidth + 24
+                        height: 32
+                        width: storageTabSkillsRow.implicitWidth + 24
                         implicitHeight: 32
-                        implicitWidth: Layout.preferredWidth
+                        implicitWidth: width
                         buttonRadius: 10
-                        colBackground: root.activeStorageTab === "skills" ? Appearance.colors.colPrimary : Appearance.colors.colLayer2
-                        colBackgroundHover: root.activeStorageTab === "skills" ? Appearance.colors.colPrimaryHover : Appearance.colors.colLayer2Hover
+                        toggled: root.activeStorageTab === "skills"
+                        colBackground: SettingsMaterialPreset.controlSurface
+                        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                        colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
+                        colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
                         onClicked: {
                             root.activeStorageTab = "skills";
                             if (AquaMind.liveModelAutoDetectAllowed)
@@ -2409,7 +2670,7 @@ ContentPage {
                                     anchors.verticalCenter: parent.verticalCenter
                                     text: "extension"
                                     iconSize: 16
-                                    color: root.activeStorageTab === "skills" ? Appearance.colors.colOnPrimary : Appearance.colors.colPrimary
+                                    color: root.activeStorageTab === "skills" ? SettingsMaterialPreset.pillSelectedTextColor : Appearance.colors.colPrimary
                                 }
                                 StyledText {
                                     anchors.verticalCenter: parent.verticalCenter
@@ -2417,7 +2678,7 @@ ContentPage {
                                     text: "Skills (" + String(Array.isArray(AquaMind.availableSkills) ? AquaMind.availableSkills.length : 0) + ")"
                                     font.pixelSize: Appearance.font.pixelSize.smaller
                                     font.weight: root.activeStorageTab === "skills" ? Font.DemiBold : Font.Normal
-                                    color: root.activeStorageTab === "skills" ? Appearance.colors.colOnPrimary : Appearance.colors.colOnLayer2
+                                    color: root.activeStorageTab === "skills" ? SettingsMaterialPreset.pillSelectedTextColor : SettingsMaterialPreset.textColor
                                 }
                             }
                         }
@@ -2427,13 +2688,16 @@ ContentPage {
                         id: storageTabMcpBtn
                         objectName: "aquaStorageTabMcp"
                         readonly property int mcpUpdateCount: Array.isArray(AquaMind.mcpServers) ? AquaMind.mcpServers.filter(s => s && s.hasUpdate === true).length : 0
-                        Layout.preferredHeight: 32
-                        Layout.preferredWidth: storageTabMcpRow.implicitWidth + 24
+                        height: 32
+                        width: storageTabMcpRow.implicitWidth + 24
                         implicitHeight: 32
-                        implicitWidth: Layout.preferredWidth
+                        implicitWidth: width
                         buttonRadius: 10
-                        colBackground: root.activeStorageTab === "mcp" ? Appearance.colors.colPrimary : Appearance.colors.colLayer2
-                        colBackgroundHover: root.activeStorageTab === "mcp" ? Appearance.colors.colPrimaryHover : Appearance.colors.colLayer2Hover
+                        toggled: root.activeStorageTab === "mcp"
+                        colBackground: SettingsMaterialPreset.controlSurface
+                        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                        colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
+                        colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
                         onClicked: {
                             root.activeStorageTab = "mcp";
                             if (AquaMind.liveModelAutoDetectAllowed)
@@ -2454,7 +2718,7 @@ ContentPage {
                                     anchors.verticalCenter: parent.verticalCenter
                                     text: "hub"
                                     iconSize: 16
-                                    color: root.activeStorageTab === "mcp" ? Appearance.colors.colOnPrimary : Appearance.colors.colPrimary
+                                    color: root.activeStorageTab === "mcp" ? SettingsMaterialPreset.pillSelectedTextColor : Appearance.colors.colPrimary
                                 }
                                 StyledText {
                                     anchors.verticalCenter: parent.verticalCenter
@@ -2462,7 +2726,7 @@ ContentPage {
                                     text: "MCP (" + String(Array.isArray(AquaMind.mcpServers) ? AquaMind.mcpServers.length : 0) + ")"
                                     font.pixelSize: Appearance.font.pixelSize.smaller
                                     font.weight: root.activeStorageTab === "mcp" ? Font.DemiBold : Font.Normal
-                                    color: root.activeStorageTab === "mcp" ? Appearance.colors.colOnPrimary : Appearance.colors.colOnLayer2
+                                    color: root.activeStorageTab === "mcp" ? SettingsMaterialPreset.pillSelectedTextColor : SettingsMaterialPreset.textColor
                                 }
                                 Rectangle {
                                     visible: storageTabMcpBtn.mcpUpdateCount > 0
@@ -2470,14 +2734,14 @@ ContentPage {
                                     implicitHeight: 16
                                     implicitWidth: mcpTabBadgeText.implicitWidth + 8
                                     radius: 8
-                                    color: root.activeStorageTab === "mcp" ? Qt.alpha(Appearance.colors.colOnPrimary, 0.22) : Qt.alpha(Appearance.colors.colPrimary, 0.22)
+                                    color: root.activeStorageTab === "mcp" ? Qt.alpha(SettingsMaterialPreset.pillSelectedTextColor, 0.18) : SettingsMaterialPreset.accentTint
                                     StyledText {
                                         id: mcpTabBadgeText
                                         anchors.centerIn: parent
                                         text: String(storageTabMcpBtn.mcpUpdateCount) + " new"
                                         font.pixelSize: Appearance.font.pixelSize.smallest - 1
                                         font.weight: Font.DemiBold
-                                        color: root.activeStorageTab === "mcp" ? Appearance.colors.colOnPrimary : Appearance.colors.colPrimary
+                                        color: root.activeStorageTab === "mcp" ? SettingsMaterialPreset.pillSelectedTextColor : Appearance.colors.colPrimary
                                     }
                                 }
                             }
@@ -2487,13 +2751,16 @@ ContentPage {
                     RippleButton {
                         id: storageTabRagBtn
                         objectName: "aquaStorageTabRag"
-                        Layout.preferredHeight: 32
-                        Layout.preferredWidth: storageTabRagRow.implicitWidth + 24
+                        height: 32
+                        width: storageTabRagRow.implicitWidth + 24
                         implicitHeight: 32
-                        implicitWidth: Layout.preferredWidth
+                        implicitWidth: width
                         buttonRadius: 10
-                        colBackground: root.activeStorageTab === "rag" ? Appearance.colors.colPrimary : Appearance.colors.colLayer2
-                        colBackgroundHover: root.activeStorageTab === "rag" ? Appearance.colors.colPrimaryHover : Appearance.colors.colLayer2Hover
+                        toggled: root.activeStorageTab === "rag"
+                        colBackground: SettingsMaterialPreset.controlSurface
+                        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                        colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
+                        colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
                         onClicked: root.activeStorageTab = "rag"
                         StyledToolTip {
                             extraVisibleCondition: storageTabRagBtn.hovered
@@ -2510,7 +2777,7 @@ ContentPage {
                                     anchors.verticalCenter: parent.verticalCenter
                                     text: "library_books"
                                     iconSize: 16
-                                    color: root.activeStorageTab === "rag" ? Appearance.colors.colOnPrimary : Appearance.colors.colPrimary
+                                    color: root.activeStorageTab === "rag" ? SettingsMaterialPreset.pillSelectedTextColor : Appearance.colors.colPrimary
                                 }
                                 StyledText {
                                     anchors.verticalCenter: parent.verticalCenter
@@ -2518,27 +2785,70 @@ ContentPage {
                                     text: "RAG / State"
                                     font.pixelSize: Appearance.font.pixelSize.smaller
                                     font.weight: root.activeStorageTab === "rag" ? Font.DemiBold : Font.Normal
-                                    color: root.activeStorageTab === "rag" ? Appearance.colors.colOnPrimary : Appearance.colors.colOnLayer2
+                                    color: root.activeStorageTab === "rag" ? SettingsMaterialPreset.pillSelectedTextColor : SettingsMaterialPreset.textColor
                                 }
                             }
                         }
                     }
 
-                    Item {
-                        Layout.fillWidth: true
+                    RippleButton {
+                        id: storageTabSchedulesBtn
+                        objectName: "aquaStorageTabSchedules"
+                        height: 32
+                        width: storageTabSchedulesRow.implicitWidth + 24
+                        implicitHeight: 32
+                        implicitWidth: width
+                        buttonRadius: 10
+                        toggled: root.activeStorageTab === "schedules"
+                        colBackground: SettingsMaterialPreset.controlSurface
+                        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                        colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
+                        colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
+                        onClicked: {
+                            root.activeStorageTab = "schedules";
+                            if (AquaMind.liveModelAutoDetectAllowed)
+                                AquaMind.refreshScheduledJobs();
+                        }
+                        StyledToolTip {
+                            extraVisibleCondition: storageTabSchedulesBtn.hovered
+                            text: "View active scheduled jobs and process watches (" + String(AquaMind.activeScheduleCount) + ")"
+                        }
+                        contentItem: Item {
+                            implicitWidth: storageTabSchedulesRow.implicitWidth
+                            implicitHeight: storageTabSchedulesRow.implicitHeight
+                            Row {
+                                id: storageTabSchedulesRow
+                                anchors.centerIn: parent
+                                spacing: 6
+                                MaterialSymbol {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "schedule"
+                                    iconSize: 16
+                                    color: root.activeStorageTab === "schedules" ? SettingsMaterialPreset.pillSelectedTextColor : Appearance.colors.colPrimary
+                                }
+                                StyledText {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: "Schedules (" + String(AquaMind.activeScheduleCount) + ")"
+                                    font.pixelSize: Appearance.font.pixelSize.smaller
+                                    font.weight: root.activeStorageTab === "schedules" ? Font.DemiBold : Font.Normal
+                                    color: root.activeStorageTab === "schedules" ? SettingsMaterialPreset.pillSelectedTextColor : SettingsMaterialPreset.textColor
+                                }
+                            }
+                        }
                     }
 
                     RippleButton {
                         id: openSkillsDirBtn
                         objectName: "aquaOpenSkillsDirButton"
                         visible: root.activeStorageTab === "skills"
-                        Layout.preferredHeight: 28
-                        Layout.preferredWidth: openSkillsDirRow.implicitWidth + 16
-                        implicitHeight: 28
-                        implicitWidth: Layout.preferredWidth
-                        buttonRadius: 9
-                        colBackground: Appearance.colors.colLayer2
-                        colBackgroundHover: Appearance.colors.colLayer2Hover
+                        height: 32
+                        width: openSkillsDirRow.implicitWidth + 16
+                        implicitHeight: 32
+                        implicitWidth: width
+                        buttonRadius: 10
+                        colBackground: SettingsMaterialPreset.controlSurface
+                        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
                         onClicked: AquaMind.openStorageFolder("skills")
                         StyledToolTip {
                             extraVisibleCondition: openSkillsDirBtn.hovered
@@ -2561,6 +2871,7 @@ ContentPage {
                                     anchors.verticalCenter: parent.verticalCenter
                                     verticalAlignment: Text.AlignVCenter
                                     text: root.embedded ? "Folder" : "Open Skills Folder"
+                                    color: SettingsMaterialPreset.textColor
                                     font.pixelSize: Appearance.font.pixelSize.smallest
                                 }
                             }
@@ -2571,13 +2882,13 @@ ContentPage {
                         id: checkMcpUpdatesBtn
                         objectName: "aquaCheckMcpUpdatesButton"
                         visible: root.activeStorageTab === "mcp"
-                        Layout.preferredHeight: 28
-                        Layout.preferredWidth: checkMcpUpdatesRow.implicitWidth + 16
-                        implicitHeight: 28
-                        implicitWidth: Layout.preferredWidth
-                        buttonRadius: 9
-                        colBackground: Appearance.colors.colLayer2
-                        colBackgroundHover: Appearance.colors.colLayer2Hover
+                        height: 32
+                        width: checkMcpUpdatesRow.implicitWidth + 16
+                        implicitHeight: 32
+                        implicitWidth: width
+                        buttonRadius: 10
+                        colBackground: SettingsMaterialPreset.controlSurface
+                        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
                         onClicked: AquaMind.checkMcpUpdates()
                         StyledToolTip {
                             extraVisibleCondition: checkMcpUpdatesBtn.hovered
@@ -2600,6 +2911,7 @@ ContentPage {
                                     anchors.verticalCenter: parent.verticalCenter
                                     verticalAlignment: Text.AlignVCenter
                                     text: root.embedded ? "Updates" : "Check Updates"
+                                    color: SettingsMaterialPreset.textColor
                                     font.pixelSize: Appearance.font.pixelSize.smallest
                                 }
                             }
@@ -2610,13 +2922,13 @@ ContentPage {
                         id: openMcpDirBtn
                         objectName: "aquaOpenMcpDirButton"
                         visible: root.activeStorageTab === "mcp"
-                        Layout.preferredHeight: 28
-                        Layout.preferredWidth: openMcpRow.implicitWidth + 16
-                        implicitHeight: 28
-                        implicitWidth: Layout.preferredWidth
-                        buttonRadius: 9
-                        colBackground: Appearance.colors.colLayer2
-                        colBackgroundHover: Appearance.colors.colLayer2Hover
+                        height: 32
+                        width: openMcpRow.implicitWidth + 16
+                        implicitHeight: 32
+                        implicitWidth: width
+                        buttonRadius: 10
+                        colBackground: SettingsMaterialPreset.controlSurface
+                        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
                         onClicked: AquaMind.openStorageFolder("mcp")
                         StyledToolTip {
                             extraVisibleCondition: openMcpDirBtn.hovered
@@ -2639,6 +2951,7 @@ ContentPage {
                                     anchors.verticalCenter: parent.verticalCenter
                                     verticalAlignment: Text.AlignVCenter
                                     text: root.embedded ? "Folder" : "Open MCP Folder"
+                                    color: SettingsMaterialPreset.textColor
                                     font.pixelSize: Appearance.font.pixelSize.smallest
                                 }
                             }
@@ -2649,13 +2962,13 @@ ContentPage {
                         id: openRagDirBtn
                         objectName: "aquaOpenRagDirButton"
                         visible: root.activeStorageTab === "rag"
-                        Layout.preferredHeight: 28
-                        Layout.preferredWidth: openRagRow.implicitWidth + 16
-                        implicitHeight: 28
-                        implicitWidth: Layout.preferredWidth
-                        buttonRadius: 9
-                        colBackground: Appearance.colors.colLayer2
-                        colBackgroundHover: Appearance.colors.colLayer2Hover
+                        height: 32
+                        width: openRagRow.implicitWidth + 16
+                        implicitHeight: 32
+                        implicitWidth: width
+                        buttonRadius: 10
+                        colBackground: SettingsMaterialPreset.controlSurface
+                        colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
                         onClicked: AquaMind.openStorageFolder("rag")
                         StyledToolTip {
                             extraVisibleCondition: openRagDirBtn.hovered
@@ -2678,6 +2991,7 @@ ContentPage {
                                     anchors.verticalCenter: parent.verticalCenter
                                     verticalAlignment: Text.AlignVCenter
                                     text: root.embedded ? "Folder" : "Open RAG / State Folder"
+                                    color: SettingsMaterialPreset.textColor
                                     font.pixelSize: Appearance.font.pixelSize.smallest
                                 }
                             }
@@ -2686,6 +3000,10 @@ ContentPage {
 
                     CompactIconButton {
                         objectName: "aquaRefreshSkillsButton"
+                        width: 32
+                        height: 32
+                        implicitWidth: 32
+                        implicitHeight: 32
                         iconName: "refresh"
                         tooltipText: "Refresh Skills, MCP servers, and storage directories"
                         onClicked: AquaMind.refreshAgentStatus()
@@ -2702,9 +3020,9 @@ ContentPage {
                     Layout.minimumWidth: 0
                     implicitHeight: skillsListColumn.implicitHeight + 20
                     radius: 12
-                    color: Appearance.colors.colLayer1
+                    color: SettingsMaterialPreset.controlSurface
                     border.width: 1
-                    border.color: Qt.alpha(Appearance.colors.colPrimary, 0.18)
+                    border.color: SettingsMaterialPreset.controlBorderColor
 
                     ColumnLayout {
                         id: skillsListColumn
@@ -2726,6 +3044,9 @@ ContentPage {
                             }
                             StyledText {
                                 objectName: "aquaSkillsSectionHeader"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideRight
                                 text: "Companion Skills (" + String(Array.isArray(AquaMind.availableSkills) ? AquaMind.availableSkills.length : 0) + ")"
                                 font.weight: Font.DemiBold
                             }
@@ -2891,8 +3212,7 @@ ContentPage {
                                                 Layout.preferredWidth: 1
                                                 Layout.minimumWidth: 0
                                                 text: String(skillCard.modelData?.description ?? "")
-                                                maximumLineCount: 1
-                                                elide: Text.ElideRight
+                                                wrapMode: Text.WordWrap
                                                 font.pixelSize: Appearance.font.pixelSize.smaller
                                                 color: Appearance.colors.colSubtext
                                             }
@@ -2924,9 +3244,9 @@ ContentPage {
                     Layout.minimumWidth: 0
                     implicitHeight: mcpListColumn.implicitHeight + 20
                     radius: 12
-                    color: Appearance.colors.colLayer1
+                    color: SettingsMaterialPreset.controlSurface
                     border.width: 1
-                    border.color: Qt.alpha(Appearance.colors.colPrimary, 0.18)
+                    border.color: SettingsMaterialPreset.controlBorderColor
 
                     ColumnLayout {
                         id: mcpListColumn
@@ -2948,6 +3268,9 @@ ContentPage {
                             }
                             StyledText {
                                 objectName: "aquaMcpSectionHeader"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideRight
                                 text: "MCP Servers (" + String(Array.isArray(AquaMind.mcpServers) ? AquaMind.mcpServers.length : 0) + ")"
                                 font.weight: Font.DemiBold
                             }
@@ -3182,8 +3505,7 @@ ContentPage {
                                                 Layout.preferredWidth: 1
                                                 Layout.minimumWidth: 0
                                                 text: String(mcpCard.modelData?.description ?? "")
-                                                maximumLineCount: 1
-                                                elide: Text.ElideRight
+                                                wrapMode: Text.WordWrap
                                                 font.pixelSize: Appearance.font.pixelSize.smaller
                                                 color: Appearance.colors.colSubtext
                                             }
@@ -3215,9 +3537,9 @@ ContentPage {
                     Layout.minimumWidth: 0
                     implicitHeight: ragListColumn.implicitHeight + 20
                     radius: 12
-                    color: Appearance.colors.colLayer1
+                    color: SettingsMaterialPreset.controlSurface
                     border.width: 1
-                    border.color: Qt.alpha(Appearance.colors.colPrimary, 0.18)
+                    border.color: SettingsMaterialPreset.controlBorderColor
 
                     readonly property var ragRowsData: {
                         const rows = [
@@ -3290,12 +3612,50 @@ ContentPage {
                             }
                             StyledText {
                                 objectName: "aquaRagSectionHeader"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideRight
                                 text: "RAG & State Storage"
                                 font.weight: Font.DemiBold
                             }
-                            Item {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
+                            RippleButton {
+                                id: buildSemanticIdxBtn
+                                objectName: "aquaBuildSemanticIndexButton"
+                                Layout.preferredHeight: 28
+                                Layout.preferredWidth: semanticIdxRow.implicitWidth + 16
+                                implicitHeight: 28
+                                implicitWidth: Layout.preferredWidth
+                                buttonRadius: 9
+                                enabled: !AquaMind.semanticBackfillBusy && AquaMind.agentToolsEnabled
+                                colBackground: SettingsMaterialPreset.cardColor
+                                colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                                onClicked: AquaMind.triggerSemanticBackfill()
+                                StyledToolTip {
+                                    extraVisibleCondition: buildSemanticIdxBtn.hovered
+                                    text: "Generate local vector embeddings for vault notes"
+                                }
+                                contentItem: Item {
+                                    implicitWidth: semanticIdxRow.implicitWidth
+                                    implicitHeight: semanticIdxRow.implicitHeight
+                                    Row {
+                                        id: semanticIdxRow
+                                        anchors.centerIn: parent
+                                        spacing: 4
+                                        MaterialSymbol {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "auto_awesome"
+                                            iconSize: 14
+                                            color: Appearance.colors.colPrimary
+                                        }
+                                        StyledText {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: AquaMind.semanticBackfillBusy ? "Indexing..." : "Build semantic index"
+                                            font.pixelSize: Appearance.font.pixelSize.smallest
+                                            color: Appearance.colors.colOnLayer2
+                                        }
+                                    }
+                                }
                             }
                             CompactToggle {
                                 objectName: "aquaAgentDocRagToggle"
@@ -3389,6 +3749,179 @@ ContentPage {
                                                 text: String(modelData.value ?? "")
                                                 font.pixelSize: Appearance.font.pixelSize.smaller
                                                 color: Appearance.colors.colSubtext
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ROW 5C-4: Scheduled Jobs & Process Watches Section
+                Rectangle {
+                    id: schedulesListSection
+                    objectName: "aquaSchedulesListSection"
+                    visible: root.activeStorageTab === "schedules"
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    Layout.minimumWidth: 0
+                    implicitHeight: schedulesListColumn.implicitHeight + 20
+                    radius: 12
+                    color: SettingsMaterialPreset.controlSurface
+                    border.width: 1
+                    border.color: SettingsMaterialPreset.controlBorderColor
+
+                    ColumnLayout {
+                        id: schedulesListColumn
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 10
+                        spacing: 8
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            Layout.minimumWidth: 0
+                            spacing: 8
+                            MaterialSymbol {
+                                text: "schedule"
+                                iconSize: 18
+                                color: Appearance.colors.colPrimary
+                            }
+                            StyledText {
+                                objectName: "aquaSchedulesSectionHeader"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideRight
+                                text: "Scheduled Jobs & Process Watches"
+                                font.weight: Font.DemiBold
+                            }
+                            RippleButton {
+                                id: refreshSchedulesBtn
+                                objectName: "aquaRefreshSchedulesButton"
+                                Layout.preferredHeight: 26
+                                Layout.preferredWidth: refreshSchedRow.implicitWidth + 14
+                                implicitHeight: 26
+                                implicitWidth: Layout.preferredWidth
+                                buttonRadius: 8
+                                colBackground: SettingsMaterialPreset.cardColor
+                                colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                                onClicked: AquaMind.refreshScheduledJobs()
+                                contentItem: Item {
+                                    implicitWidth: refreshSchedRow.implicitWidth
+                                    implicitHeight: refreshSchedRow.implicitHeight
+                                    Row {
+                                        id: refreshSchedRow
+                                        anchors.centerIn: parent
+                                        spacing: 4
+                                        MaterialSymbol {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "refresh"
+                                            iconSize: 14
+                                            color: Appearance.colors.colPrimary
+                                        }
+                                        StyledText {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: "Refresh"
+                                            font.pixelSize: Appearance.font.pixelSize.smallest
+                                            color: Appearance.colors.colOnLayer2
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        StyledText {
+                            visible: !Array.isArray(AquaMind.scheduledJobs) || AquaMind.scheduledJobs.length === 0
+                            Layout.fillWidth: true
+                            text: "No active scheduled jobs or process watches."
+                            font.pixelSize: Appearance.font.pixelSize.smaller
+                            color: Appearance.colors.colSubtext
+                        }
+
+                        ColumnLayout {
+                            visible: Array.isArray(AquaMind.scheduledJobs) && AquaMind.scheduledJobs.length > 0
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Repeater {
+                                model: Array.isArray(AquaMind.scheduledJobs) ? AquaMind.scheduledJobs : []
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    required property int index
+                                    objectName: "aquaScheduleRow-" + index
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: 38
+                                    radius: 8
+                                    color: Appearance.colors.colLayer2
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 8
+                                        spacing: 8
+                                        MaterialSymbol {
+                                            text: modelData?.kind === "process_watch" ? "visibility" : (modelData?.recurrence ? "event_repeat" : "alarm")
+                                            iconSize: 16
+                                            color: Appearance.colors.colPrimary
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            spacing: 1
+                                            StyledText {
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                elide: Text.ElideRight
+                                                text: String(modelData?.title || modelData?.prompt || modelData?.id || "Scheduled job")
+                                                font.pixelSize: Appearance.font.pixelSize.smaller
+                                                font.weight: Font.DemiBold
+                                                color: Appearance.colors.colOnLayer2
+                                            }
+                                            StyledText {
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                elide: Text.ElideRight
+                                                text: {
+                                                    if (modelData?.kind === "process_watch")
+                                                        return "Process: " + String(modelData?.watchName || (modelData?.watchPid ? ("PID " + modelData.watchPid) : ""));
+                                                    const rec = String(modelData?.recurrence ?? "");
+                                                    if (rec.length > 0)
+                                                        return rec;
+                                                    if (modelData?.dueMs)
+                                                        return new Date(Number(modelData.dueMs)).toLocaleString();
+                                                    return String(modelData?.kind ?? "once");
+                                                }
+                                                font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                                                color: Appearance.colors.colSubtext
+                                            }
+                                        }
+                                        RippleButton {
+                                            id: cancelJobBtn
+                                            objectName: "aquaScheduleCancel-" + String(modelData?.id ?? index)
+                                            Layout.preferredHeight: 24
+                                            Layout.preferredWidth: cancelJobTxt.implicitWidth + 14
+                                            implicitHeight: 24
+                                            implicitWidth: Layout.preferredWidth
+                                            buttonRadius: 7
+                                            colBackground: Appearance.colors.colLayer1
+                                            colBackgroundHover: Qt.alpha(Appearance.colors.colError, 0.18)
+                                            onClicked: AquaMind.cancelScheduledJob(String(modelData?.id ?? ""))
+                                            contentItem: Item {
+                                                implicitWidth: cancelJobTxt.implicitWidth
+                                                implicitHeight: cancelJobTxt.implicitHeight
+                                                StyledText {
+                                                    id: cancelJobTxt
+                                                    anchors.centerIn: parent
+                                                    horizontalAlignment: Text.AlignHCenter
+                                                    text: "Cancel"
+                                                    font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                                                    font.weight: Font.DemiBold
+                                                    color: Appearance.colors.colError
+                                                }
                                             }
                                         }
                                     }

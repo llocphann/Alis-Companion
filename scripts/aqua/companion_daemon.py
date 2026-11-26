@@ -27,8 +27,76 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+
+def _resolve_host_root(explicit: str = "") -> Path | None:
+    """Locate the Alis host directory that provides `scripts/ai`."""
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env_root = str(os.environ.get("ALIS_ROOT") or "").strip()
+    if env_root:
+        candidates.append(Path(env_root))
+    cand = SCRIPT_DIR.parents[1]
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    candidates.extend([
+        cand,
+        cand.parent / "Alis",
+        xdg_cfg / "quickshell" / "alis",
+        Path("/usr/local/share/quickshell/alis"),
+        Path("/usr/share/quickshell/alis"),
+    ])
+    for probe in candidates:
+        try:
+            if (probe / "scripts/ai").is_dir():
+                return probe
+        except OSError:
+            continue
+    return None
+
+
+def _ensure_host_ai_on_syspath(explicit: str = "") -> Path | None:
+    """Ensure `<alis-host>/scripts/ai` is on `sys.path` and `ALIS_ROOT` is set."""
+    host = _resolve_host_root(explicit)
+    if host is not None:
+        os.environ.setdefault("ALIS_ROOT", str(host))
+        ai_dir = str(host / "scripts/ai")
+        if ai_dir not in sys.path:
+            sys.path.insert(0, ai_dir)
+    return host
+
 DEFAULT_IDLE_SEC = 300
 MAX_REQUEST_BYTES = 98304
+
+_CORE_MTIME_FILES = (
+    "companion_daemon.py",
+    "local_mind.py",
+    "agent_runtime.py",
+    "a2ui_actions.py",
+    "a2ui_builder.py",
+    "a2ui_validator.py",
+    "desktop_control.py",
+    "screen_context.py",
+    "scheduler_store.py",
+    "cdp_client.py",
+    "mcp_client.py",
+    "native_host_bridge.py",
+)
+_DAEMON_SCRIPT_PATH = str(Path(__file__).resolve())
+
+
+def _compute_core_source_mtime() -> int:
+    newest = 0
+    for fname in _CORE_MTIME_FILES:
+        try:
+            st = (SCRIPT_DIR / fname).stat()
+            if st.st_mtime_ns > newest:
+                newest = st.st_mtime_ns
+        except OSError:
+            continue
+    return newest
+
+
+_DAEMON_SOURCE_MTIME = _compute_core_source_mtime()
 
 
 def resolve_socket_path() -> Path:
@@ -189,6 +257,10 @@ def _prewarm_modules() -> list[str]:
         "mcp_client",
         "a2ui_validator",
         "a2ui_builder",
+        "a2ui_actions",
+        "agent_tool_schemas",
+        "scheduler_store",
+        "cdp_client",
         "agent_runtime",
     ):
         try:
@@ -221,6 +293,8 @@ def _handle_daemon_op(op: str, payload: dict, sock_path: Path, prewarmed: list[s
                 "pid": os.getpid(),
                 "socket": str(sock_path),
                 "activeRequests": active_cnt,
+                "scriptPath": _DAEMON_SCRIPT_PATH,
+                "sourceMtime": _DAEMON_SOURCE_MTIME,
             },
         }
     if op == "status":
@@ -237,6 +311,8 @@ def _handle_daemon_op(op: str, payload: dict, sock_path: Path, prewarmed: list[s
                 "activeRequests": len(active_ids),
                 "activeRequestIds": active_ids,
                 "loadedModules": list(prewarmed),
+                "scriptPath": _DAEMON_SCRIPT_PATH,
+                "sourceMtime": _DAEMON_SOURCE_MTIME,
             },
         }
     if op == "cancel_request":
@@ -324,7 +400,39 @@ def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], to
             _send_obj(_handle_daemon_op(daemon_op, parsed, sock_path, prewarmed))
             return
 
-        import local_mind
+        exp_mtime = parsed.get("_expectedSourceMtime")
+        if exp_mtime is not None:
+            try:
+                if int(exp_mtime) != _DAEMON_SOURCE_MTIME:
+                    _send_obj({
+                        "type": "result",
+                        "payload": {
+                            "ok": False,
+                            "error": {
+                                "code": "daemon_version_mismatch",
+                                "message": "Daemon source version is stale and must restart.",
+                            },
+                        },
+                    })
+                    return
+            except (TypeError, ValueError):
+                pass
+
+        _ensure_host_ai_on_syspath(str(parsed.get("_hostRoot") or ""))
+        try:
+            import local_mind
+        except Exception as exc:
+            _send_obj({
+                "type": "result",
+                "payload": {
+                    "ok": False,
+                    "error": {
+                        "code": "daemon_import_error",
+                        "message": f"{type(exc).__name__}: {str(exc)[:140]}",
+                    },
+                },
+            })
+            return
 
         with _ACTIVE_REQUESTS_LOCK:
             _TOTAL_REQUESTS += 1
@@ -408,11 +516,13 @@ def run_daemon(
     sock_path: Path | None = None,
     idle_sec: int | None = None,
     parent_pid: int | None = None,
+    host_root: str | None = None,
 ) -> int:
     """Start the Unix-domain companion daemon and block until idle or shutdown."""
     global _DAEMON_START_TIME
     _SHUTDOWN_EVENT.clear()
     _install_signal_handlers()
+    _ensure_host_ai_on_syspath(str(host_root or ""))
     _DAEMON_START_TIME = time.monotonic()
     eff_parent_pid = parent_pid
     if eff_parent_pid is None:
@@ -520,7 +630,16 @@ def is_daemon_running(sock_path: Path | None = None, timeout: float = 0.4) -> bo
         return False
     try:
         resp = _raw_socket_call({"daemonOp": "ping"}, target, timeout=timeout)
-        return bool(isinstance(resp, dict) and resp.get("ok") and (resp.get("result") or {}).get("alive"))
+        if not (isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("result"), dict)):
+            return False
+        res = resp["result"]
+        if not res.get("alive"):
+            return False
+        if res.get("scriptPath") and str(res.get("scriptPath")) != _DAEMON_SCRIPT_PATH:
+            return False
+        if res.get("sourceMtime") is not None and int(res.get("sourceMtime")) != _compute_core_source_mtime():
+            return False
+        return True
     except Exception:
         return False
 
@@ -559,7 +678,11 @@ def cancel_daemon_request(request_id: str = "", reason: str = "cancelled_by_user
         return None
 
 
-def ensure_daemon_running(sock_path: Path | None = None, timeout: float = 5.0) -> bool:
+def ensure_daemon_running(
+    sock_path: Path | None = None,
+    timeout: float = 5.0,
+    host_root: str | None = None,
+) -> bool:
     target = Path(sock_path) if sock_path else resolve_socket_path()
     if is_daemon_running(target):
         return True
@@ -570,9 +693,15 @@ def ensure_daemon_running(sock_path: Path | None = None, timeout: float = 5.0) -
         try:
             if is_daemon_running(target):
                 return True
+            if target.exists():
+                shutdown_daemon(target, timeout=1.0)
             env = dict(os.environ)
             env["ALIS_COMPANION_DAEMON_SOCK"] = str(target)
             spawn_cmd = [sys.executable, str(Path(__file__).resolve()), "--daemon"]
+            resolved_host = _resolve_host_root(str(host_root or ""))
+            if resolved_host is not None:
+                env["ALIS_ROOT"] = str(resolved_host)
+                spawn_cmd.extend(["--host-root", str(resolved_host)])
             parent_pid_env = str(env.get("ALIS_PARENT_PID") or "").strip()
             if parent_pid_env.isdigit() and int(parent_pid_env) > 1:
                 spawn_cmd.extend(["--parent-pid", parent_pid_env])
@@ -595,34 +724,16 @@ def ensure_daemon_running(sock_path: Path | None = None, timeout: float = 5.0) -
     return False
 
 
-def call_via_daemon(
-    payload: dict,
-    sock_path: Path | None = None,
-    *,
-    auto_start: bool = True,
-    timeout: float = 240.0,
-    on_stderr: Callable[[str], None] | None = None,
-    on_stdout: Callable[[str], None] | None = None,
+def _exchange_daemon_request(
+    raw: bytes,
+    target: Path,
+    timeout: float,
+    on_stderr: Callable[[str], None] | None,
+    on_stdout: Callable[[str], None] | None,
 ) -> dict:
-    """Send a companion dispatch payload through the Unix-socket daemon and stream events."""
-    target = Path(sock_path) if sock_path else resolve_socket_path()
-    if auto_start and not is_daemon_running(target):
-        if not ensure_daemon_running(target):
-            raise RuntimeError("daemon_unavailable")
-
-    wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-    raw = wire.encode("utf-8")
-    if len(raw) > MAX_REQUEST_BYTES:
-        return {"ok": False, "error": {"code": "request_too_large", "message": "Companion request exceeded the limit"}}
-
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
-        try:
-            s.connect(str(target))
-        except (ConnectionRefusedError, FileNotFoundError):
-            raise
-        except OSError as exc:
-            raise RuntimeError("daemon_unavailable") from exc
+        s.connect(str(target))
         s.sendall(raw)
         reader = s.makefile("r", encoding="utf-8", errors="replace")
         for line in reader:
@@ -654,11 +765,61 @@ def call_via_daemon(
     raise RuntimeError("daemon_eof")
 
 
+def call_via_daemon(
+    payload: dict,
+    sock_path: Path | None = None,
+    *,
+    auto_start: bool = True,
+    timeout: float = 240.0,
+    on_stderr: Callable[[str], None] | None = None,
+    on_stdout: Callable[[str], None] | None = None,
+) -> dict:
+    """Send a companion dispatch payload through the Unix-socket daemon and stream events."""
+    target = Path(sock_path) if sock_path else resolve_socket_path()
+    req_payload = dict(payload) if isinstance(payload, dict) else {}
+    req_payload.setdefault("_expectedSourceMtime", _compute_core_source_mtime())
+    wire = json.dumps(req_payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    raw = wire.encode("utf-8")
+    if len(raw) > MAX_REQUEST_BYTES:
+        return {"ok": False, "error": {"code": "request_too_large", "message": "Companion request exceeded the limit"}}
+
+    host_arg = str(req_payload.get("_hostRoot") or "").strip() or None
+    for attempt in range(2):
+        try:
+            resp = _exchange_daemon_request(raw, target, timeout, on_stderr, on_stdout)
+            err_code = str(((resp.get("error") or {}).get("code") or "")) if isinstance(resp, dict) else ""
+            if err_code in ("daemon_version_mismatch", "daemon_import_error") and auto_start and attempt == 0:
+                shutdown_daemon(target, timeout=1.0)
+                if ensure_daemon_running(target, host_root=host_arg):
+                    continue
+            return resp
+        except RuntimeError as exc:
+            if str(exc) == "daemon_eof":
+                if auto_start and attempt == 0:
+                    shutdown_daemon(target, timeout=1.0)
+                    if ensure_daemon_running(target, host_root=host_arg):
+                        continue
+                raise RuntimeError("daemon_unavailable") from exc
+            raise
+        except (ConnectionRefusedError, FileNotFoundError):
+            if auto_start and attempt == 0:
+                if ensure_daemon_running(target, host_root=host_arg):
+                    continue
+            raise
+        except OSError as exc:
+            if auto_start and attempt == 0:
+                if ensure_daemon_running(target, host_root=host_arg):
+                    continue
+            raise RuntimeError("daemon_unavailable") from exc
+    raise RuntimeError("daemon_unavailable")
+
+
 def run_daemon_cli(argv: list[str] | None = None) -> int:
     args = list(argv if argv is not None else sys.argv[1:])
     idle_sec: int | None = None
     sock_path: Path | None = None
     parent_pid: int | None = None
+    host_root: str | None = None
     if "--idle-sec" in args:
         idx = args.index("--idle-sec")
         if idx + 1 < len(args):
@@ -677,7 +838,12 @@ def run_daemon_cli(argv: list[str] | None = None) -> int:
                 parent_pid = int(args[idx + 1])
             except ValueError:
                 pass
-    return run_daemon(sock_path=sock_path, idle_sec=idle_sec, parent_pid=parent_pid)
+    if "--host-root" in args:
+        idx = args.index("--host-root")
+        if idx + 1 < len(args) and args[idx + 1]:
+            host_root = str(args[idx + 1])
+    _ensure_host_ai_on_syspath(str(host_root or ""))
+    return run_daemon(sock_path=sock_path, idle_sec=idle_sec, parent_pid=parent_pid, host_root=host_root)
 
 
 if __name__ == "__main__":
