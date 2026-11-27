@@ -3653,13 +3653,23 @@ Singleton {
         } catch (e) {}
         try {
             const lm = (typeof LocalMusic !== "undefined" && LocalMusic) ? LocalMusic : null;
+            const ai = (typeof AlisIntergration !== "undefined" && AlisIntergration) ? AlisIntergration : null;
             const mp = (typeof MprisController !== "undefined" && MprisController) ? MprisController : null;
             const au = (typeof Audio !== "undefined" && Audio) ? Audio : null;
             if (lm || mp || au) {
                 const actP = mp?.activePlayer ?? null;
+                const lmPluginInstalled = Boolean(ai?.isPluginInstalled?.("local_music"));
+                const lmPluginEnabled = Boolean(ai?.localMusicEnabled);
+                const lmPluginReady = Boolean(lm?.pluginReady);
                 snap.music = {
-                    available: Boolean(lm?.available),
-                    playing: Boolean(lm?.playing || actP?.isPlaying),
+                    pluginInstalled: lmPluginInstalled,
+                    pluginEnabled: lmPluginEnabled,
+                    pluginReady: lmPluginReady,
+                    available: Boolean(lmPluginEnabled && lm?.available),
+                    status: !lmPluginEnabled
+                        ? (lmPluginInstalled ? "plugin_disabled" : "plugin_not_installed")
+                        : (lm?.available ? "ready" : (!lmPluginReady ? "plugin_not_loaded" : "mpd_disconnected")),
+                    playing: Boolean((lmPluginEnabled && lm?.playing) || actP?.isPlaying),
                     currentTitle: String(lm?.currentTitle ?? ""),
                     currentArtist: String(lm?.currentArtist ?? ""),
                     currentAlbum: String(lm?.currentAlbum ?? ""),
@@ -3943,6 +3953,71 @@ Singleton {
             pulse.nexusVaultReady = true;
         return pulse;
     }
+    property var _pendingLocalMusicActions: []
+
+    function _runLocalMusicAction(act, tgt, val): void {
+        if (typeof LocalMusic === "undefined" || !LocalMusic || !LocalMusic.available)
+            return;
+        if (act === "music_toggle" && typeof LocalMusic?.togglePlaying === "function") {
+            LocalMusic.togglePlaying();
+        } else if (act === "music_next" && typeof LocalMusic?.next === "function") {
+            LocalMusic.next();
+        } else if (act === "music_prev" && typeof LocalMusic?.previous === "function") {
+            LocalMusic.previous();
+        } else if (act === "music_shuffle" && typeof LocalMusic?.toggleShuffle === "function") {
+            LocalMusic.toggleShuffle();
+        } else if (act === "music_stop" && typeof LocalMusic?.stop === "function") {
+            LocalMusic.stop();
+        } else if (act === "music_play_query") {
+            const tracks = Array.isArray(LocalMusic.libraryTracks) ? LocalMusic.libraryTracks : [];
+            const qFold = (tgt || val).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").trim();
+            if (qFold && tracks.length > 0) {
+                let bestIdx = -1;
+                let bestScore = 0;
+                const words = qFold.split(/\s+/).filter(w => w.length >= 2);
+                for (let ti = 0; ti < tracks.length; ++ti) {
+                    const tr = tracks[ti];
+                    const hay = (String(tr?.title ?? "") + " " + String(tr?.artist ?? "") + " " + String(tr?.album ?? "") + " " + String(tr?.path ?? "")).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d");
+                    let sc = hay.includes(qFold) ? 10 : 0;
+                    for (let wi = 0; wi < words.length; ++wi) {
+                        if (hay.includes(words[wi]))
+                            sc += 2;
+                    }
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestIdx = ti;
+                    }
+                }
+                if (bestIdx >= 0 && typeof LocalMusic.playLibrary === "function")
+                    LocalMusic.playLibrary(bestIdx);
+            }
+        }
+    }
+
+    function _flushPendingLocalMusicActions(): void {
+        if (!Array.isArray(root._pendingLocalMusicActions) || root._pendingLocalMusicActions.length === 0)
+            return;
+        if (typeof LocalMusic === "undefined" || !LocalMusic || !LocalMusic.available)
+            return;
+        const stillPending = [];
+        const queue = root._pendingLocalMusicActions.slice();
+        root._pendingLocalMusicActions = [];
+        for (let i = 0; i < queue.length; ++i) {
+            const entry = queue[i];
+            if (entry.act === "music_play_query") {
+                const tracks = Array.isArray(LocalMusic.libraryTracks) ? LocalMusic.libraryTracks : [];
+                if (tracks.length === 0 && Boolean(LocalMusic.scanning)) {
+                    stillPending.push(entry);
+                    continue;
+                }
+            }
+            root._runLocalMusicAction(entry.act, entry.tgt, entry.val);
+        }
+        root._pendingLocalMusicActions = stillPending;
+        if (stillPending.length === 0)
+            _pendingLocalMusicActionTimer.stop();
+    }
+
     function executeClientActions(actions): void {
         if (!Array.isArray(actions))
             return;
@@ -3956,38 +4031,27 @@ Singleton {
             try {
                 if (act === "weather_refresh" && typeof Weather !== "undefined" && typeof Weather?.forceRefresh === "function") {
                     Weather.forceRefresh();
-                } else if (act === "music_toggle" && typeof LocalMusic !== "undefined" && typeof LocalMusic?.togglePlaying === "function") {
-                    LocalMusic.togglePlaying();
-                } else if (act === "music_next" && typeof LocalMusic !== "undefined" && typeof LocalMusic?.next === "function") {
-                    LocalMusic.next();
-                } else if (act === "music_prev" && typeof LocalMusic !== "undefined" && typeof LocalMusic?.previous === "function") {
-                    LocalMusic.previous();
-                } else if (act === "music_shuffle" && typeof LocalMusic !== "undefined" && typeof LocalMusic?.toggleShuffle === "function") {
-                    LocalMusic.toggleShuffle();
-                } else if (act === "music_stop" && typeof LocalMusic !== "undefined" && typeof LocalMusic?.stop === "function") {
-                    LocalMusic.stop();
-                } else if (act === "music_play_query" && typeof LocalMusic !== "undefined" && LocalMusic) {
-                    const tracks = Array.isArray(LocalMusic.libraryTracks) ? LocalMusic.libraryTracks : [];
-                    const qFold = (tgt || val).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").trim();
-                    if (qFold && tracks.length > 0) {
-                        let bestIdx = -1;
-                        let bestScore = 0;
-                        const words = qFold.split(/\s+/).filter(w => w.length >= 2);
-                        for (let ti = 0; ti < tracks.length; ++ti) {
-                            const tr = tracks[ti];
-                            const hay = (String(tr?.title ?? "") + " " + String(tr?.artist ?? "") + " " + String(tr?.album ?? "") + " " + String(tr?.path ?? "")).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d");
-                            let sc = hay.includes(qFold) ? 10 : 0;
-                            for (let wi = 0; wi < words.length; ++wi) {
-                                if (hay.includes(words[wi]))
-                                    sc += 2;
-                            }
-                            if (sc > bestScore) {
-                                bestScore = sc;
-                                bestIdx = ti;
-                            }
+                } else if ((act === "music_toggle" || act === "music_next" || act === "music_prev" || act === "music_shuffle" || act === "music_stop" || act === "music_play_query")
+                        && typeof LocalMusic !== "undefined" && LocalMusic) {
+                    const localMusicPluginEnabled = typeof AlisIntergration === "undefined" || Boolean(AlisIntergration?.localMusicEnabled);
+                    if (!localMusicPluginEnabled) {
+                        console.info("[AquaMind] Skipping", act, "- Local Music plugin is not installed or enabled");
+                    } else {
+                        if (typeof AlisIntergration !== "undefined" && typeof AlisIntergration?.demandLocalMusic === "function")
+                            AlisIntergration.demandLocalMusic();
+                        const needsLibrary = act === "music_play_query";
+                        const hasLibrary = Array.isArray(LocalMusic.libraryTracks) && LocalMusic.libraryTracks.length > 0;
+                        const readyNow = Boolean(LocalMusic.available) && (!needsLibrary || hasLibrary || !Boolean(LocalMusic.scanning));
+                        if (readyNow) {
+                            root._runLocalMusicAction(act, tgt, val);
+                        } else if (!Boolean(LocalMusic.pluginReady) || Boolean(LocalMusic.scanning)) {
+                            const nextQueue = (Array.isArray(root._pendingLocalMusicActions) ? root._pendingLocalMusicActions : []).concat([{ act: act, tgt: tgt, val: val }]);
+                            root._pendingLocalMusicActions = nextQueue.slice(-8);
+                            _pendingLocalMusicActionTimer.restart();
+                            console.info("[AquaMind] Queued", act, "while Local Music plugin worker loads/connects");
+                        } else {
+                            console.info("[AquaMind] Skipping", act, "- Local Music MPD backend is disconnected");
                         }
-                        if (bestIdx >= 0 && typeof LocalMusic.playLibrary === "function")
-                            LocalMusic.playLibrary(bestIdx);
                     }
                 } else if ((act === "pomodoro_toggle" || act === "pomodoro_start" || act === "pomodoro_pause") && typeof TimerService !== "undefined" && TimerService) {
                     const wantStart = act === "pomodoro_start";
@@ -8854,6 +8918,37 @@ Singleton {
             }
             if (!root.showMascotRemark(alertMsg, "alert"))
                 root.say(alertMsg, "scheduler");
+        }
+    }
+
+    Timer {
+        id: _pendingLocalMusicActionTimer
+        interval: 6000
+        repeat: false
+        onTriggered: {
+            if (Array.isArray(root._pendingLocalMusicActions) && root._pendingLocalMusicActions.length > 0) {
+                console.info("[AquaMind] Dropping", root._pendingLocalMusicActions.length, "queued Local Music action(s) - MPD backend did not connect in time");
+                root._pendingLocalMusicActions = [];
+            }
+        }
+    }
+
+    Connections {
+        target: (Array.isArray(root._pendingLocalMusicActions) && root._pendingLocalMusicActions.length > 0 && typeof LocalMusic !== "undefined") ? LocalMusic : null
+        ignoreUnknownSignals: true
+        function onAvailableChanged(): void { root._flushPendingLocalMusicActions(); }
+        function onLibraryTracksChanged(): void { root._flushPendingLocalMusicActions(); }
+        function onScanningChanged(): void { root._flushPendingLocalMusicActions(); }
+    }
+
+    Connections {
+        target: (Array.isArray(root._pendingLocalMusicActions) && root._pendingLocalMusicActions.length > 0 && typeof AlisIntergration !== "undefined") ? AlisIntergration : null
+        ignoreUnknownSignals: true
+        function onLocalMusicEnabledChanged(): void {
+            if (!AlisIntergration?.localMusicEnabled) {
+                root._pendingLocalMusicActions = [];
+                _pendingLocalMusicActionTimer.stop();
+            }
         }
     }
 }

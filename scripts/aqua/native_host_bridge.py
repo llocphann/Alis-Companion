@@ -58,7 +58,7 @@ def _candidate_host_roots(host_root: Path | None = None) -> list[Path]:
 
 
 def find_native_binary(binary_name: str, host_root: Path | None = None) -> str | None:
-    """Locate an executable Alis Rust binary (`alis-native`, `alis-inputd`, `alis-theme`, `alis-mpdd`)."""
+    """Locate an executable Alis Rust binary (`alis-native`, `alis-inputd`, `alis-theme`) or user plugin binary."""
     override_dir = os.environ.get("ALIS_NATIVE_BIN_DIR", "").strip()
     if override_dir:
         cand = Path(override_dir) / binary_name
@@ -81,6 +81,12 @@ def find_native_binary(binary_name: str, host_root: Path | None = None) -> str |
             cand = root / rel / binary_name
             if cand.is_file() and os.access(cand, os.X_OK):
                 return str(cand)
+
+    xdg_bin = os.environ.get("XDG_BIN_HOME", "").strip()
+    local_bin = Path(xdg_bin).expanduser() if xdg_bin else (Path.home() / ".local/bin")
+    local_cand = local_bin / binary_name
+    if local_cand.is_file() and os.access(local_cand, os.X_OK):
+        return str(local_cand)
 
     found = shutil.which(binary_name)
     if found:

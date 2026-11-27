@@ -743,11 +743,15 @@ ShellRoot {
             }
             const pulse = CompServices.AquaMind.buildCompactMachinePulse(snap);
             if (!root.require(pulse && pulse.nexusVaultReady === true, "pulse missing nexusVaultReady")) return;
+            const expectedMusicStatus = !AlisIntergration.localMusicEnabled
+                ? (AlisIntergration.isPluginInstalled("local_music") ? "plugin_disabled" : "plugin_not_installed")
+                : (LocalMusic.available ? "ready" : (!LocalMusic.pluginReady ? "plugin_not_loaded" : "mpd_disconnected"));
+            if (!root.require(snap.music.status === expectedMusicStatus, "snap.music.status mismatch: expected " + expectedMusicStatus + " got " + JSON.stringify(snap.music))) return;
 
             for (const p of ["thời tiết hôm nay thế nào?", "tìm ghi chú trong nexus", "/weather", "/nexus overview"]) {
                 if (!root.require(CompServices.AquaMind.shouldRouteToAgentTurn(p, true) === true, "shouldRouteToAgentTurn false for: " + p)) return;
             }
-            CompServices.AquaMind.executeClientActions([]);
+            CompServices.AquaMind.executeClientActions([{ action: "music_toggle" }]);
 
             if (!root.require(cfgPage.activeSection === "ai", "CompanionConfig section sanity")) return;
             root.done = true;
@@ -798,12 +802,180 @@ ShellRoot {
     print("[PASS] 8. Silent offscreen qs QML contract (AquaMind.qml + CompanionConfig.qml, 0 warnings)")
 
 
+def test_9_local_music_lazy_async_queue_qml(tmp_path: Path) -> None:
+    """Verify AquaMind distinguishes plugin_not_loaded vs mpd_disconnected and queues cold-async music actions."""
+    qml_tmp = tmp_path / "qml_local_music_async"
+    qml_tmp.mkdir(parents=True, exist_ok=True)
+    vault_dir = qml_tmp / "Vault"
+    vault_dir.mkdir(parents=True, exist_ok=True)
+    env, _, xdg_state, _ = make_isolated_env(qml_tmp, vault_dir)
+    seed_vault_and_cache(vault_dir, xdg_state)
+
+    shell = qml_tmp / "shell"
+    shell.mkdir(parents=True, exist_ok=True)
+    for name in ("modules", "scripts", "defaults", "translations", "assets", "sdata", "qmldir", "optional"):
+        if (HOST / name).exists():
+            (shell / name).symlink_to(HOST / name)
+    for src in HOST.glob("*.qml"):
+        if src.name != "shell.qml":
+            (shell / src.name).symlink_to(src)
+    # Build a thin services overlay so we can control AlisIntergration & LocalMusic lazy-load transitions
+    services_dir = shell / "services"
+    services_dir.mkdir(parents=True, exist_ok=True)
+    for src in (HOST / "services").iterdir():
+        if src.name not in ("AlisIntergration.qml", "LocalMusic.qml"):
+            (services_dir / src.name).symlink_to(src)
+    (services_dir / "LocalMusic.qml").write_text((HOST / "services/LocalMusic.qml").read_text(encoding="utf-8"), encoding="utf-8")
+    (services_dir / "AlisIntergration.qml").write_text(
+        """pragma Singleton
+import QtQuick
+QtObject {
+    property bool available: true
+    property bool initialProbeDone: true
+    property bool localMusicEnabled: true
+    property var localMusic: null
+    property var session: null
+    property var nexus: null
+    property bool nexusEnabled: false
+    property var spacedRepetition: null
+    property var exercisesTracker: null
+    property int demandCalls: 0
+    function isPluginInstalled(id) { return id === "local_music"; }
+    function demandLocalMusic() { demandCalls += 1; }
+}
+""",
+        encoding="utf-8",
+    )
+    (shell / "comp_root").symlink_to(ROOT)
+
+    qml_src = """
+import QtQuick
+import Quickshell
+import qs.modules.common
+import qs.services
+import "comp_root/services" as CompServices
+
+ShellRoot {
+    id: root
+    property int ticks: 0
+    property bool done: false
+    QtObject {
+        id: fakeLm
+        property bool available: false
+        property bool mpdConnected: false
+        property bool scanning: true
+        property string error: ""
+        property var libraryTracks: []
+        property int toggleCalls: 0
+        property int playedIdx: -1
+        function togglePlaying() { toggleCalls += 1; }
+        function playLibrary(idx) { playedIdx = idx; }
+    }
+    function fail(msg) {
+        if (done) return false;
+        done = true;
+        console.error("AQUA_LM_ASYNC_FAIL:" + msg);
+        Qt.exit(1);
+        return false;
+    }
+    Timer {
+        interval: 40
+        running: true
+        repeat: true
+        onTriggered: {
+            if (root.done) return;
+            if (!Config.ready) {
+                if (++root.ticks > 100) root.fail("Config.ready timeout");
+                return;
+            }
+            // Step 1: local_music enabled, worker NOT yet loaded -> status must be plugin_not_loaded
+            const snap1 = CompServices.AquaMind.buildLocalMachineSnapshot();
+            if (snap1.music.status !== "plugin_not_loaded" || snap1.music.pluginReady !== false)
+                return root.fail("expected plugin_not_loaded before load, got " + JSON.stringify(snap1.music));
+
+            // Step 2: invoke music_toggle + music_play_query while worker is cold/lazy
+            CompServices.AquaMind.executeClientActions([
+                { action: "music_toggle", target: "", value: "" },
+                { action: "music_play_query", target: "Moon River", value: "" }
+            ]);
+            if (AlisIntergration.demandCalls < 1)
+                return root.fail("demandLocalMusic() was not called");
+            if (fakeLm.toggleCalls !== 0 || fakeLm.playedIdx !== -1)
+                return root.fail("actions ran before backend connected");
+
+            // Step 3: async worker mounts and MPD connects (still scanning library)
+            AlisIntergration.localMusic = fakeLm;
+            fakeLm.mpdConnected = true;
+            fakeLm.available = true;
+            if (fakeLm.toggleCalls !== 1)
+                return root.fail("queued music_toggle did not flush on available=true (got " + fakeLm.toggleCalls + ")");
+            if (fakeLm.playedIdx !== -1)
+                return root.fail("music_play_query ran before libraryTracks loaded while scanning=true");
+
+            // Step 4: library scan completes -> queued music_play_query flushes and plays matching track
+            fakeLm.libraryTracks = [
+                { title: "Sunrise", artist: "A", album: "X", path: "/music/sunrise.flac" },
+                { title: "Moon River", artist: "B", album: "Y", path: "/music/moon.flac" }
+            ];
+            fakeLm.scanning = false;
+            if (fakeLm.playedIdx !== 1)
+                return root.fail("queued music_play_query did not flush after library scan (got " + fakeLm.playedIdx + ")");
+
+            // Step 5: MPD disconnects while worker stays loaded -> status must report mpd_disconnected
+            fakeLm.available = false;
+            fakeLm.mpdConnected = false;
+            const snap2 = CompServices.AquaMind.buildLocalMachineSnapshot();
+            if (snap2.music.status !== "mpd_disconnected" || snap2.music.pluginReady !== true)
+                return root.fail("expected mpd_disconnected when loaded+disconnected, got " + JSON.stringify(snap2.music));
+
+            root.done = true;
+            console.log("AQUA_LM_ASYNC_PASS");
+            Qt.quit();
+        }
+    }
+}
+"""
+    (shell / "shell.qml").write_text(qml_src, encoding="utf-8")
+    env.update({
+        "QT_QPA_PLATFORM": "offscreen",
+        "QT_NO_XDG_DESKTOP_PORTAL": "1",
+        "QT_QPA_PLATFORMTHEME": "generic",
+        "NIRI_SOCKET": str(qml_tmp / "no-niri.sock"),
+        "ALIS_COMPANION_FIXTURE_ENV": "1",
+    })
+    log = qml_tmp / "qs-lm.log"
+    with log.open("w", encoding="utf-8") as stream:
+        proc = subprocess.Popen(
+            ["dbus-run-session", "--", "qs", "--path", str(shell / "shell.qml"), "--no-color"],
+            env=env,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            code = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=5)
+            raise AssertionError(f"qs timed out:\n{log.read_text(encoding='utf-8', errors='replace')[-6000:]}")
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    assert code == 0 and "AQUA_LM_ASYNC_PASS" in text, text[-8000:]
+    for err in ("ReferenceError:", "TypeError:", "Binding loop", "Failed to load configuration", "AQUA_LM_ASYNC_FAIL"):
+        assert err not in text, text[-8000:]
+    print("[PASS] 9. Silent offscreen qs AquaMind lazy-load LocalMusic status + async action queue flush")
+
+
 def main() -> None:
     only_qml = "--qml-only" in sys.argv
     with tempfile.TemporaryDirectory(prefix="alis-companion-local-nexus-rag-") as tmp:
         tmp_path = Path(tmp)
         if only_qml:
             test_8_silent_offscreen_qml(tmp_path)
+            test_9_local_music_lazy_async_queue_qml(tmp_path)
             return
         env, vault_dir, _ = test_1_migration_and_storage_split(tmp_path)
         test_2_standalone_fallback(tmp_path)
@@ -813,6 +985,7 @@ def main() -> None:
         test_6_confirmation_gated_write_actions(env, vault_dir)
         test_7_react_tools_and_thinking_router(env, vault_dir)
         test_8_silent_offscreen_qml(tmp_path)
+        test_9_local_music_lazy_async_queue_qml(tmp_path)
     print("ALL_AQUA_LOCAL_NEXUS_RAG_TESTS_PASS")
 
 
