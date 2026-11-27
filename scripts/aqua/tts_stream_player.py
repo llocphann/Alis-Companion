@@ -35,6 +35,10 @@ def _cleanup_child() -> None:
                 proc.kill()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                pass
 
 
 def _handle_signal(_signum: int, _frame) -> None:
@@ -138,7 +142,18 @@ def _play_file(path: Path, play_bin: str, ffplay_bin: str, mpv_bin: str = "") ->
         proc.wait(timeout=45.0)
     except Exception:
         if proc.poll() is None:
-            proc.terminate()
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    pass
     finally:
         if _ACTIVE_CHILD is proc:
             _ACTIVE_CHILD = None

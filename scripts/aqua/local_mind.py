@@ -19,6 +19,12 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime
 
+_LOCAL_AQUA_DIR = str(Path(__file__).resolve().parent)
+if _LOCAL_AQUA_DIR not in sys.path:
+    sys.path.insert(0, _LOCAL_AQUA_DIR)
+
+import lmstudio_watchdog as _lms_wd
+
 
 def _ensure_lmstudio_runtime_temp() -> None:
     try:
@@ -30,129 +36,19 @@ def _ensure_lmstudio_runtime_temp() -> None:
 
 
 def _get_system_and_gpu_memory_mb() -> tuple[int, int]:
-    mem_avail_mb = 16384
-    gtt_free_mb = 16384
-    try:
-        meminfo = Path('/proc/meminfo').read_text(encoding='utf-8', errors='replace')
-        for line in meminfo.splitlines():
-            if line.startswith('MemAvailable:'):
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    mem_avail_mb = int(parts[1]) // 1024
-                break
-    except OSError:
-        pass
-    try:
-        drm_root = Path('/sys/class/drm')
-        if drm_root.is_dir():
-            for card_dir in drm_root.iterdir():
-                if not card_dir.name.startswith('card') or '-' in card_dir.name:
-                    continue
-                dev_dir = card_dir / 'device'
-                gtt_tot_f = dev_dir / 'mem_info_gtt_total'
-                gtt_used_f = dev_dir / 'mem_info_gtt_used'
-                if gtt_tot_f.is_file() and gtt_used_f.is_file():
-                    gtt_tot = int(gtt_tot_f.read_text(encoding='utf-8').strip() or '0')
-                    gtt_used = int(gtt_used_f.read_text(encoding='utf-8').strip() or '0')
-                    if gtt_tot > 0:
-                        gtt_free_mb = max(0, (gtt_tot - gtt_used) // (1024 * 1024))
-                        break
-    except (OSError, ValueError):
-        pass
-    return mem_avail_mb, gtt_free_mb
+    return _lms_wd.get_system_and_gpu_memory_mb()
 
 
 def _find_lmstudio_worker_pids() -> tuple[list[int], list[int]]:
-    llama_pids: list[int] = []
-    gdb_pids: list[int] = []
-    uid = os.getuid()
-    proc_root = Path('/proc')
-    if not proc_root.is_dir():
-        return llama_pids, gdb_pids
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-            comm = (entry / 'comm').read_text(encoding='utf-8', errors='replace').strip().lower()
-            if 'llama' in comm:
-                llama_pids.append(int(entry.name))
-            elif comm == 'gdb':
-                cmdline = (entry / 'cmdline').read_bytes().decode('utf-8', errors='replace').lower()
-                if 'llama' in cmdline or 'lmstudio' in cmdline:
-                    gdb_pids.append(int(entry.name))
-        except OSError:
-            continue
-    return llama_pids, gdb_pids
+    return _lms_wd.find_lmstudio_worker_pids()
 
 
 def _kill_runaway_lmstudio_workers(only_gdb: bool = False) -> None:
-    import signal
-    llama_pids, gdb_pids = _find_lmstudio_worker_pids()
-    targets = gdb_pids if only_gdb else (gdb_pids + llama_pids)
-    for pid in targets:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    _lms_wd.kill_runaway_lmstudio_workers(only_gdb=only_gdb, finder=_find_lmstudio_worker_pids)
 
 
 def _check_lmstudio_log_recent_fit_or_oom_error(since_ts: float = 0.0) -> str:
-    import time
-    try:
-        logs_root = Path.home() / '.lmstudio' / 'server-logs'
-        if not logs_root.is_dir():
-            return ''
-        newest_log: Path | None = None
-        newest_mtime = 0.0
-        for sub in logs_root.iterdir():
-            if not sub.is_dir():
-                continue
-            for lf in sub.glob('*.log'):
-                try:
-                    mt = lf.stat().st_mtime
-                    if mt > newest_mtime:
-                        newest_mtime = mt
-                        newest_log = lf
-                except OSError:
-                    continue
-        now_s = time.time()
-        if newest_log is None or newest_mtime < max(since_ts, now_s - 45.0):
-            return ''
-        with newest_log.open('rb') as fh:
-            fh.seek(0, os.SEEK_END)
-            fsize = fh.tell()
-            fh.seek(max(0, fsize - 24576), os.SEEK_SET)
-            tail = fh.read().decode('utf-8', errors='replace')
-        last_loaded_idx = tail.rfind('llama_server: model loaded')
-        active_slice = tail[last_loaded_idx:] if last_loaded_idx >= 0 else tail
-        if since_ts > 0.0:
-            kept_lines: list[str] = []
-            has_any_ts = bool(re.search(r'\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]', active_slice))
-            keep_current = not has_any_ts
-            for line in active_slice.splitlines():
-                m_ts = re.search(r'\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]', line)
-                if m_ts:
-                    try:
-                        line_ts = time.mktime(time.strptime(m_ts.group(1), '%Y-%m-%d %H:%M:%S'))
-                        keep_current = line_ts >= (since_ts - 2.0)
-                    except ValueError:
-                        keep_current = True
-                if keep_current:
-                    kept_lines.append(line)
-            active_slice = '\n'.join(kept_lines)
-        if 'common_fit_params: failed to fit params to free device memory' in active_slice:
-            return 'gpu_fit_failed'
-        if (
-            'Not enough memory for command submission' in active_slice
-            or 'DeviceLostError' in active_slice
-            or 'failed to allocate buffer' in active_slice
-        ):
-            return 'gpu_oom'
-    except OSError:
-        pass
-    return ''
+    return _lms_wd.check_lmstudio_log_recent_fit_or_oom_error(since_ts=since_ts, include_load_cancelled=False)
 
 
 _LAST_LMSTUDIO_LOADED_MODEL: str = ''
@@ -174,30 +70,18 @@ def _lmstudio_protection_message(lang: str = 'en') -> str:
 
 
 def _start_lmstudio_gtt_watchdog():
-    import threading
-    import time
-    stop_event = threading.Event()
-    start_ts = time.time()
-
-    def _watch():
+    def _mark_oom() -> None:
         global _LAST_LMSTUDIO_ERROR
-        while not stop_event.wait(0.15):
-            _kill_runaway_lmstudio_workers(only_gdb=True)
-            mem_avail_mb, gtt_free_mb = _get_system_and_gpu_memory_mb()
-            log_err = _check_lmstudio_log_recent_fit_or_oom_error(since_ts=start_ts - 1.0)
-            if (
-                gtt_free_mb < 450
-                or mem_avail_mb < 512
-                or log_err == 'gpu_oom'
-                or (log_err == 'gpu_fit_failed' and gtt_free_mb < 900)
-            ):
-                _LAST_LMSTUDIO_ERROR = 'gpu_oom'
-                _kill_runaway_lmstudio_workers(only_gdb=False)
-                break
+        _LAST_LMSTUDIO_ERROR = 'gpu_oom'
 
-    t = threading.Thread(target=_watch, daemon=True)
-    t.start()
-    return stop_event
+    return _lms_wd.start_lmstudio_gtt_watchdog(
+        kill_fn=_kill_runaway_lmstudio_workers,
+        mem_fn=_get_system_and_gpu_memory_mb,
+        log_fn=_check_lmstudio_log_recent_fit_or_oom_error,
+        on_oom=_mark_oom,
+        poll_interval=1.0,
+        initial_delay=0.15,
+    )
 
 
 def _auto_load_lmstudio_model_safe(
@@ -2392,10 +2276,48 @@ if __name__=='__main__':
                 if hr_idx+1<len(argv_list) and argv_list[hr_idx+1]:
                     parsed_req.setdefault('_hostRoot', argv_list[hr_idx+1])
             parsed_req.setdefault('_hostRoot', str(HOST))
-            if not os.environ.get('ALIS_PARENT_PID'):
-                ppid=os.getppid()
-                if ppid and ppid>1:
-                    os.environ['ALIS_PARENT_PID']=str(ppid)
+            def _lm_pid_alive(pid: int) -> bool:
+                if pid <= 1 or pid == os.getpid():
+                    return False
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+                except OSError:
+                    return False
+                try:
+                    st_raw = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+                    rp = st_raw.rfind(')')
+                    if rp >= 0 and st_raw[rp + 1:].lstrip().split(' ', 1)[0] == 'Z':
+                        return False
+                except OSError:
+                    pass
+                return True
+
+            raw_parent_env = str(os.environ.get('ALIS_PARENT_PID') or '').strip()
+            has_live_parent = raw_parent_env.isdigit() and _lm_pid_alive(int(raw_parent_env))
+            if not has_live_parent:
+                ppid = os.getppid()
+                if ppid and ppid > 1:
+                    # Defense in depth: if invoked via an ephemeral daemon_call.py shim without
+                    # a valid live ALIS_PARENT_PID, climb one hop to the long-lived parent (e.g. qs).
+                    try:
+                        pcmd = Path(f'/proc/{ppid}/cmdline').read_bytes().decode('utf-8', errors='replace')
+                        if 'daemon_call.py' in pcmd:
+                            for st_line in Path(f'/proc/{ppid}/status').read_text(encoding='utf-8', errors='replace').splitlines():
+                                if st_line.startswith('PPid:'):
+                                    gp = st_line.split(':', 1)[1].strip()
+                                    if gp.isdigit() and _lm_pid_alive(int(gp)):
+                                        ppid = int(gp)
+                                    break
+                    except OSError:
+                        pass
+                if _lm_pid_alive(ppid):
+                    os.environ['ALIS_PARENT_PID'] = str(ppid)
+                else:
+                    os.environ.pop('ALIS_PARENT_PID', None)
             import companion_daemon
             _prev_sigterm=_sig.getsignal(_sig.SIGTERM)
             _prev_sigint=_sig.getsignal(_sig.SIGINT)

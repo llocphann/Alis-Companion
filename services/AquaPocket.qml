@@ -22,8 +22,19 @@ Singleton {
     property string notice: ""
     property var pending: null
     property int epoch: 0
-    readonly property bool canSelect: permitted && !busy && !draining
+    property bool _live: true
+    readonly property bool canSelect: _live && permitted && !busy && !draining
     signal filesSwallowed(int count)
+
+    Component.onDestruction: {
+        root._live = false
+        deadline.stop()
+        workerFlushTimer.stop()
+        if (worker.running) {
+            root.draining = true
+            worker.running = false
+        }
+    }
 
     function isPinned(p): bool {
         return Boolean(root.pinnedPaths && root.pinnedPaths[String(p ?? "")])
@@ -94,6 +105,7 @@ Singleton {
     }
     function clear(confirmed): bool {return confirmed===true && dispatch("clear",{confirmed:true})}
     function completed(raw, code, serial): void {
+        if (!root._live) return
         const job=pending
         if (!permitted || !job || job.epoch!==serial || serial!==epoch) return
         pending=null;busy=false;deadline.stop()
@@ -149,6 +161,7 @@ Singleton {
             }
         }
         onStarted: {
+            if (!root._live) { running = false; return }
             startObserved = true; serial = root.pending?.epoch ?? -1
             worker._exited = false
             worker._exitCode = 0
@@ -158,9 +171,9 @@ Singleton {
             if (!root.permitted || !root.pending) { running = false; return }
             write(JSON.stringify(root.pending.request) + "\n"); deadline.restart()
         }
-        onRunningChanged: if (!running && !startObserved && root.pending) root.completed("", -1, root.pending.epoch)
+        onRunningChanged: if (root._live && !running && !startObserved && root.pending) root.completed("", -1, root.pending.epoch)
         onExited: (code, status) => {
-            if (root.draining) {
+            if (!root._live || root.draining) {
                 root.draining = false
                 worker._finalized = true
                 workerFlushTimer.stop()

@@ -1,10 +1,140 @@
 """Bubblewrap-isolated subprocess runner with process-group reaping and distinct exit states."""
 import os
 from pathlib import Path
+import selectors
 import shutil
 import signal
 import subprocess
 import time
+
+MAX_CAPTURE_BYTES = 256 * 1024
+
+
+def _pg_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _kill_and_reap(proc: subprocess.Popen, *, sigterm_first: bool = True) -> None:
+    pgid = proc.pid
+    if sigterm_first and (proc.poll() is None or _pg_alive(pgid)):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            # Direct child already exited, give surviving grandchildren a brief grace period.
+            grace_end = time.monotonic() + 0.2
+            while _pg_alive(pgid) and time.monotonic() < grace_end:
+                time.sleep(0.02)
+    if proc.poll() is None or _pg_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _communicate_capped(
+    proc: subprocess.Popen,
+    timeout: float,
+    max_bytes: int = MAX_CAPTURE_BYTES,
+) -> tuple[bytes, bytes, bool, bool]:
+    """Read stdout/stderr up to `max_bytes` total with a strict wall-clock `timeout`.
+
+    Kills the child's process group if either the deadline expires or captured output
+    exceeds `max_bytes`, and guarantees pipes are closed and the child is reaped.
+    """
+    out_buf = bytearray()
+    err_buf = bytearray()
+    timed_out = False
+    output_capped = False
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    sel = selectors.DefaultSelector()
+    try:
+        for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
+            if stream is not None:
+                try:
+                    os.set_blocking(stream.fileno(), False)
+                except OSError:
+                    pass
+                sel.register(stream, selectors.EVENT_READ, tag)
+
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = sel.select(timeout=min(0.2, remaining))
+            if not events:
+                continue
+            for key, _mask in events:
+                stream = key.fileobj
+                tag = key.data
+                try:
+                    chunk = os.read(stream.fileno(), 8192)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    sel.unregister(stream)
+                    continue
+                total_len = len(out_buf) + len(err_buf)
+                room = max(0, max_bytes - total_len)
+                if room > 0:
+                    target = out_buf if tag == "out" else err_buf
+                    target.extend(chunk[:room])
+                if len(chunk) > room:
+                    output_capped = True
+                    break
+            if output_capped:
+                break
+
+        if timed_out or output_capped:
+            _kill_and_reap(proc, sigterm_first=True)
+        else:
+            rem = max(0.1, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_and_reap(proc, sigterm_first=True)
+    finally:
+        for key in list(sel.get_map().values()):
+            try:
+                sel.unregister(key.fileobj)
+            except Exception:
+                pass
+        sel.close()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            _kill_and_reap(proc, sigterm_first=False)
+
+    return bytes(out_buf), bytes(err_buf), timed_out, output_capped
 
 
 class SandboxError(Exception):
@@ -136,34 +266,15 @@ def run_sandboxed(
         env=safe_env,
         start_new_session=True,
     )
-    timed_out = False
-    try:
-        out_bytes, err_bytes = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            out_bytes, err_bytes = proc.communicate(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            out_bytes, err_bytes = proc.communicate()
-    finally:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            proc.wait(timeout=1)
+    out_bytes, err_bytes, timed_out, output_capped = _communicate_capped(proc, timeout, MAX_CAPTURE_BYTES)
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     stdout_text = (out_bytes or b"").decode("utf-8", errors="replace")
     stderr_text = (err_bytes or b"").decode("utf-8", errors="replace")
+    if output_capped:
+        cap_notice = "(output exceeded 256 KiB cap; process group terminated)"
+        stderr_head = stderr_text[: 8000 - len(cap_notice) - 1].rstrip()
+        stderr_text = (stderr_head + "\n" + cap_notice).strip() if stderr_head else cap_notice
     combined = (stdout_text + ("\n" + stderr_text if stderr_text.strip() else "")).strip()
     lines = [ln.strip()[:220] for ln in combined.splitlines() if ln.strip()][:200]
 
@@ -237,34 +348,15 @@ def run_user_command(
         env=env,
         start_new_session=True,
     )
-    timed_out = False
-    try:
-        out_bytes, err_bytes = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            out_bytes, err_bytes = proc.communicate(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            out_bytes, err_bytes = proc.communicate()
-    finally:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            proc.wait(timeout=1)
+    out_bytes, err_bytes, timed_out, output_capped = _communicate_capped(proc, timeout, MAX_CAPTURE_BYTES)
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     stdout_text = (out_bytes or b"").decode("utf-8", errors="replace")
     stderr_text = (err_bytes or b"").decode("utf-8", errors="replace")
+    if output_capped:
+        cap_notice = "(output exceeded 256 KiB cap; process group terminated)"
+        stderr_head = stderr_text[: 8000 - len(cap_notice) - 1].rstrip()
+        stderr_text = (stderr_head + "\n" + cap_notice).strip() if stderr_head else cap_notice
     combined = (stdout_text + ("\n" + stderr_text if stderr_text.strip() else "")).strip()
     lines = [ln.strip()[:220] for ln in combined.splitlines() if ln.strip()][:200]
 

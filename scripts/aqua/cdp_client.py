@@ -129,9 +129,28 @@ def _resolve_ws_url(ws_url: str = "", port: int | None = None, timeout: float = 
     raise CdpError("cdp_unavailable", "CDP targets did not expose a loopback webSocketDebuggerUrl.")
 
 
-def _recv_exact(sock: socket.socket, buf: bytearray, n: int) -> bytes:
+def _apply_deadline(sock: socket.socket, deadline: float | None, context: str = "CDP read") -> None:
+    if deadline is None:
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CdpError("cdp_timeout", f"{context} timed out.")
+    sock.settimeout(max(0.05, remaining))
+
+
+def _recv_exact(
+    sock: socket.socket,
+    buf: bytearray,
+    n: int,
+    deadline: float | None = None,
+    context: str = "CDP read",
+) -> bytes:
     while len(buf) < n:
-        chunk = sock.recv(max(4096, n - len(buf)))
+        _apply_deadline(sock, deadline, context)
+        try:
+            chunk = sock.recv(max(4096, n - len(buf)))
+        except (TimeoutError, socket.timeout) as exc:
+            raise CdpError("cdp_timeout", f"{context} timed out.") from exc
         if not chunk:
             raise CdpError("cdp_eof", "CDP WebSocket connection closed unexpectedly.")
         buf.extend(chunk)
@@ -157,33 +176,45 @@ def _send_ws_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
     sock.sendall(bytes(hdr) + masked)
 
 
-def _recv_ws_frame(sock: socket.socket, buf: bytearray) -> tuple[bool, int, bytes]:
-    b0, b1 = _recv_exact(sock, buf, 2)
+def _recv_ws_frame(
+    sock: socket.socket,
+    buf: bytearray,
+    deadline: float | None = None,
+    context: str = "CDP read",
+) -> tuple[bool, int, bytes]:
+    b0, b1 = _recv_exact(sock, buf, 2, deadline=deadline, context=context)
     fin = bool(b0 & 0x80)
     opcode = b0 & 0x0F
     is_masked = bool(b1 & 0x80)
     length = b1 & 0x7F
     if length == 126:
-        length = struct.unpack("!H", _recv_exact(sock, buf, 2))[0]
+        length = struct.unpack("!H", _recv_exact(sock, buf, 2, deadline=deadline, context=context))[0]
     elif length == 127:
-        length = struct.unpack("!Q", _recv_exact(sock, buf, 8))[0]
+        length = struct.unpack("!Q", _recv_exact(sock, buf, 8, deadline=deadline, context=context))[0]
     if length > 4 * 1024 * 1024:
         raise CdpError("cdp_frame_too_large", "Refusing CDP frame exceeding 4 MiB.")
-    mask_key = _recv_exact(sock, buf, 4) if is_masked else b""
-    payload = _recv_exact(sock, buf, length)
+    mask_key = _recv_exact(sock, buf, 4, deadline=deadline, context=context) if is_masked else b""
+    payload = _recv_exact(sock, buf, length, deadline=deadline, context=context)
     if is_masked:
         payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
     return fin, opcode, payload
 
 
-def _recv_ws_message(sock: socket.socket, buf: bytearray) -> tuple[int, bytes]:
+def _recv_ws_message(
+    sock: socket.socket,
+    buf: bytearray,
+    deadline: float | None = None,
+    context: str = "CDP read",
+) -> tuple[int, bytes]:
     chunks: list[bytes] = []
     msg_opcode = -1
     while True:
-        fin, opcode, payload = _recv_ws_frame(sock, buf)
+        _apply_deadline(sock, deadline, context)
+        fin, opcode, payload = _recv_ws_frame(sock, buf, deadline=deadline, context=context)
         if opcode == 0x8:  # Close
             raise CdpError("cdp_closed", "CDP WebSocket closed by peer.")
         if opcode == 0x9:  # Ping -> Pong
+            _apply_deadline(sock, deadline, context)
             _send_ws_frame(sock, 0xA, payload[:125])
             continue
         if opcode == 0xA:  # Pong
@@ -211,9 +242,20 @@ def cdp_send_command(
     key_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
     expected_accept = base64.b64encode(hashlib.sha1((key_b64 + _WS_MAGIC).encode("ascii")).digest()).decode("ascii")
 
-    sock = socket.create_connection((host, port), timeout=timeout)
+    eff_timeout = max(0.2, float(timeout or 4.0))
+    deadline = time.monotonic() + eff_timeout
     try:
-        sock.settimeout(timeout)
+        sock = socket.create_connection((host, port), timeout=eff_timeout)
+    except (TimeoutError, socket.timeout) as exc:
+        raise CdpError("cdp_timeout", f"CDP connect timed out after {eff_timeout:.1f}s.") from exc
+    try:
+        def _refresh_timeout() -> None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CdpError("cdp_timeout", f"CDP command '{method}' timed out after {eff_timeout:.1f}s.")
+            sock.settimeout(max(0.05, remaining))
+
+        _refresh_timeout()
         req_lines = [
             f"GET {path} HTTP/1.1",
             f"Host: {host}:{port}",
@@ -229,7 +271,11 @@ def cdp_send_command(
         buf = bytearray()
         hdr_end = -1
         while hdr_end == -1:
-            chunk = sock.recv(4096)
+            _refresh_timeout()
+            try:
+                chunk = sock.recv(4096)
+            except (TimeoutError, socket.timeout) as exc:
+                raise CdpError("cdp_timeout", f"CDP handshake timed out after {eff_timeout:.1f}s.") from exc
             if not chunk:
                 raise CdpError("cdp_handshake_failed", "EOF during CDP WebSocket handshake.")
             buf.extend(chunk)
@@ -250,13 +296,23 @@ def cdp_send_command(
         if headers.get("sec-websocket-accept", "").strip() != expected_accept:
             raise CdpError("cdp_handshake_failed", "Invalid Sec-WebSocket-Accept from CDP endpoint.")
 
+        _refresh_timeout()
         req_payload = json.dumps(
             {"id": msg_id, "method": str(method), "params": params if isinstance(params, dict) else {}}
         ).encode("utf-8")
         _send_ws_frame(sock, 0x1, req_payload)
 
         while True:
-            _op, frame_bytes = _recv_ws_message(sock, buf)
+            _refresh_timeout()
+            try:
+                _op, frame_bytes = _recv_ws_message(
+                    sock,
+                    buf,
+                    deadline=deadline,
+                    context=f"CDP command '{method}' ({eff_timeout:.1f}s)",
+                )
+            except (TimeoutError, socket.timeout) as exc:
+                raise CdpError("cdp_timeout", f"CDP command '{method}' timed out after {eff_timeout:.1f}s.") from exc
             try:
                 msg = json.loads(frame_bytes.decode("utf-8", errors="replace"))
             except ValueError:
@@ -269,6 +325,7 @@ def cdp_send_command(
                 return res if isinstance(res, dict) else {"value": res}
     finally:
         try:
+            sock.settimeout(0.2)
             _send_ws_frame(sock, 0x8, b"")
         except Exception:
             pass

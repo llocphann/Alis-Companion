@@ -1855,6 +1855,18 @@ Singleton {
         return shortName + " · " + modeTag;
     }
     property var history: []
+    readonly property int maxInMemoryHistory: 300
+    readonly property int maxExpandedHistory: 2000
+    function _capHistory(entries: var, allowExpanded: bool): var {
+        if (!Array.isArray(entries))
+            return [];
+        const limit = allowExpanded ? root.maxExpandedHistory : root.maxInMemoryHistory;
+        if (entries.length <= limit)
+            return entries;
+        if (!allowExpanded)
+            root.historyHasMore = true;
+        return entries.slice(-limit);
+    }
     property bool historyLoaded: false
     property bool historyHasMore: false
     property bool historyLoadingOlder: false
@@ -2616,7 +2628,7 @@ Singleton {
                     stopReason: "cancelled",
                     model: String(cancelledJob.request?.model || model)
                 };
-                history = finalized.concat([interruptedAssistant]).slice(-2000);
+                history = root._capHistory(finalized.concat([interruptedAssistant]), false);
                 _enqueueCancelledPrefixSave({
                     action: "history_append_cancelled",
                     clientKey: key,
@@ -3430,13 +3442,13 @@ Singleton {
         toolNotice = "";
         errorMessage = "";
         if (userPrompt.trim().length > 0) {
-            history = history.concat([
+            history = root._capHistory(history.concat([
                 {
                     id: 0,
                     role: "user",
                     content: userPrompt.trim()
                 }
-            ]).slice(-2000);
+            ]), false);
             historyLoaded = true;
         }
         agentFileWorker.cancelled = false;
@@ -4081,7 +4093,7 @@ Singleton {
             } : {}, turnFiles.length > 0 ? {
                 files: turnFiles.map(f => f.path)
             } : {});
-            history = history.concat([userEntry]).slice(-2000);
+            history = root._capHistory(history.concat([userEntry]), false);
             historyLoaded = true;
         }
         const plannerEvents = (typeof Events !== "undefined" && Events.ready && Array.isArray(Events.list)) ? Events.list.slice(0, 24).map(e => ({
@@ -4940,7 +4952,7 @@ Singleton {
                 activeClarification = localClar;
                 const bulletLines = localClar.options.map(o => (o.number + ". **" + o.label + (o.recommended ? " (Recommended)" : "") + "**" + (o.description ? (" — " + o.description) : ""))).join("\n");
                 const clarText = localClar.question + "\n\n" + bulletLines;
-                history = history.concat([
+                history = root._capHistory(history.concat([
                     {
                         id: 0,
                         role: "user",
@@ -4951,7 +4963,7 @@ Singleton {
                         role: "assistant",
                         content: clarText
                     }
-                ]).slice(-2000);
+                ]), false);
                 historyLoaded = true;
                 say(clarText, "ai");
                 touchConversation();
@@ -5255,7 +5267,7 @@ Singleton {
         } : {}, currentFiles.length > 0 ? {
             files: currentFiles.map(f => f.path)
         } : {});
-        history = history.concat([userHistoryEntry]).slice(-2000);
+        history = root._capHistory(history.concat([userHistoryEntry]), false);
         historyLoaded = true;
         touchConversation();
         return true;
@@ -5418,7 +5430,7 @@ Singleton {
             } : {}, turnUiSurface ? {
                 uiSurface: turnUiSurface
             } : {});
-            history = history.concat([assistantEntry]).slice(-2000);
+            history = root._capHistory(history.concat([assistantEntry]), false);
             const extractedClar = (turnUiSurface && A2ui.isInteractiveSurface(turnUiSurface)) ? null : root.extractClarificationFromReply(value, job.request.prompt);
             root.activeClarification = extractedClar;
         }
@@ -5867,16 +5879,22 @@ Singleton {
             if (Number(job.request.beforeId ?? 0) > 0) {
                 const existing = new Set(history.map(entry => Number(entry?.id ?? 0)).filter(id => id > 0));
                 const older = incoming.filter(entry => !existing.has(Number(entry?.id ?? 0)));
-                history = older.concat(history).slice(-2000);
-                historyHasMore = result.hasMore === true;
+                const combined = older.concat(history);
+                const hardCap = root.maxExpandedHistory || 2000;
+                const droppedCount = Math.max(0, combined.length - hardCap);
+                history = droppedCount > 0 ? combined.slice(droppedCount) : combined;
+                const actualPrepended = Math.max(0, older.length - droppedCount);
+                historyHasMore = result.hasMore === true || droppedCount > 0;
                 historyLoaded = true;
                 historyLoadingOlder = false;
-                if (older.length)
-                    historyPrepended(older.length);
+                if (actualPrepended > 0)
+                    historyPrepended(actualPrepended);
             } else {
                 const inflight = history.filter(entry => entry?.pending === true);
-                history = incoming.concat(inflight).slice(-2000);
-                historyHasMore = result.hasMore === true;
+                const cap = root.maxInMemoryHistory || 300;
+                const merged = incoming.concat(inflight);
+                history = merged.slice(-cap);
+                historyHasMore = result.hasMore === true || merged.length > cap;
                 historyLoaded = true;
                 historyLoadingOlder = false;
             }
@@ -6055,8 +6073,11 @@ Singleton {
         }
     }
     onConversationOpenChanged: {
-        if (conversationOpen)
+        if (conversationOpen) {
             root._ensureBootInitialized();
+        } else if (!root.sidebarChatOpen && Array.isArray(root.history) && root.history.length > root.maxInMemoryHistory) {
+            root.history = root._capHistory(root.history, false);
+        }
     }
     Timer {
         id: _deferredBootProbeTimer
@@ -6484,13 +6505,13 @@ Singleton {
                     root.editorStatusMessage = errMsg;
                 root.toolNotice = errMsg;
                 root.errorMessage = errMsg;
-                root.history = root.history.concat([
+                root.history = root._capHistory(root.history.concat([
                     {
                         id: 0,
                         role: "assistant",
                         content: errMsg
                     }
-                ]).slice(-2000);
+                ]), false);
                 root.say(errMsg, "built-in");
                 return;
             }
@@ -6567,7 +6588,7 @@ Singleton {
                 }, qmlDeleteSurface ? {
                     uiSurface: qmlDeleteSurface
                 } : {});
-                root.history = root.history.concat([fileEntry]).slice(-2000);
+                root.history = root._capHistory(root.history.concat([fileEntry]), false);
                 root.say(replyText, "built-in");
             }
             if (root.hostVisible)
@@ -6652,13 +6673,13 @@ Singleton {
                 root.pendingConfirmId = "";
                 root.pendingAgentClarification = false;
                 root.pendingSudoPassword = false;
-                root.history = root.history.concat([
+                root.history = root._capHistory(root.history.concat([
                     {
                         id: 0,
                         role: "assistant",
                         content: errMsg
                     }
-                ]).slice(-2000);
+                ]), false);
                 root.say(errMsg, "built-in");
                 return;
             }
@@ -6838,7 +6859,7 @@ Singleton {
             } : {}, turnUiSurface ? {
                 uiSurface: turnUiSurface
             } : {});
-            root.history = root.history.concat([assistantTurnEntry]).slice(-2000);
+            root.history = root._capHistory(root.history.concat([assistantTurnEntry]), false);
             root.say(replyText, "ai");
             const shouldSpeak = Boolean((isVoiceTurn || root.voiceTtsEnabled) && replyText);
             if (shouldSpeak) {
@@ -6943,8 +6964,9 @@ Singleton {
                         interrupted: entry?.interrupted === true,
                         stopReason: typeof entry?.stopReason === "string" ? entry.stopReason : (entry?.interrupted === true ? "cancelled" : "")
                     }));
-                    root.history = normalizedMsgs.concat(inflight).slice(-2000);
-                    root.historyHasMore = res.hasMore === true;
+                    const mergedMsgs = normalizedMsgs.concat(inflight);
+                    root.history = root._capHistory(mergedMsgs, false);
+                    root.historyHasMore = res.hasMore === true || mergedMsgs.length > root.maxInMemoryHistory;
                     root.historyLoaded = true;
                     root.historyLoadingOlder = false;
                 }
@@ -8824,11 +8846,11 @@ Singleton {
             root.refreshScheduledJobs();
             if (root.conversationOpen) {
                 const lines = res.fired.map(j => "- **⏰ " + String(j?.title ?? j?.id ?? "Reminder") + "**" + (j?.prompt ? (" — " + String(j.prompt)) : "")).join("\n");
-                root.history = root.history.concat([{
+                root.history = root._capHistory(root.history.concat([{
                     id: 0,
                     role: "assistant",
                     content: lines || ("⏰ " + alertMsg)
-                }]).slice(-2000);
+                }]), false);
             }
             if (!root.showMascotRemark(alertMsg, "alert"))
                 root.say(alertMsg, "scheduler");

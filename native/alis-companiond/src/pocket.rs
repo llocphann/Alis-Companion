@@ -694,6 +694,70 @@ fn rows(db: Option<&SqliteDb>) -> Result<Vec<Value>, PocketError> {
     Ok(result)
 }
 
+fn insert_pocket_item(
+    db: &SqliteDb,
+    item: &FileMeta,
+    source_str: &str,
+    now: i64,
+) -> Result<(), PocketError> {
+    let c_path = CString::new(item.path.as_str()).map_err(|_| PocketError("invalid_file_url"))?;
+    let c_name = CString::new(item.name.as_str()).map_err(|_| PocketError("invalid_file_url"))?;
+    let c_src = CString::new(source_str).map_err(|_| PocketError("invalid_request"))?;
+    let c_sql = CString::new(
+        "INSERT INTO items(path,name,size,modified_ms,created_ms,source) \
+         VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET \
+         name=excluded.name,size=excluded.size,modified_ms=excluded.modified_ms",
+    )
+    .map_err(|_| PocketError("store_unavailable"))?;
+    let mut stmt: *mut c_void = ptr::null_mut();
+    let rc = unsafe {
+        sqlite3_prepare_v2(
+            db.ptr,
+            c_sql.as_ptr(),
+            -1,
+            &mut stmt,
+            ptr::null_mut(),
+        )
+    };
+    if rc != SQLITE_OK || stmt.is_null() {
+        return Err(PocketError("store_unavailable"));
+    }
+    unsafe {
+        sqlite3_bind_text(
+            stmt,
+            1,
+            c_path.as_ptr(),
+            item.path.len() as c_int,
+            SQLITE_TRANSIENT,
+        );
+        sqlite3_bind_text(
+            stmt,
+            2,
+            c_name.as_ptr(),
+            item.name.len() as c_int,
+            SQLITE_TRANSIENT,
+        );
+        sqlite3_bind_int64(stmt, 3, item.size);
+        sqlite3_bind_int64(stmt, 4, item.modified_ms);
+        sqlite3_bind_int64(stmt, 5, now);
+        sqlite3_bind_text(
+            stmt,
+            6,
+            c_src.as_ptr(),
+            source_str.len() as c_int,
+            SQLITE_TRANSIENT,
+        );
+    }
+    let step_rc = unsafe { sqlite3_step(stmt) };
+    unsafe {
+        sqlite3_finalize(stmt);
+    }
+    if step_rc != SQLITE_DONE {
+        return Err(PocketError("store_unavailable"));
+    }
+    Ok(())
+}
+
 pub fn dispatch(request: &Value) -> Result<Value, PocketError> {
     let Some(obj) = request.as_object() else {
         return Err(PocketError("explicit_consent_required"));
@@ -788,62 +852,8 @@ pub fn dispatch(request: &Value) -> Result<Value, PocketError> {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                let c_sql = CString::new(
-                    "INSERT INTO items(path,name,size,modified_ms,created_ms,source) \
-                     VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET \
-                     name=excluded.name,size=excluded.size,modified_ms=excluded.modified_ms",
-                )
-                .unwrap();
                 for item in &selection {
-                    let mut stmt: *mut c_void = ptr::null_mut();
-                    let rc = unsafe {
-                        sqlite3_prepare_v2(
-                            db.ptr,
-                            c_sql.as_ptr(),
-                            -1,
-                            &mut stmt,
-                            ptr::null_mut(),
-                        )
-                    };
-                    if rc != SQLITE_OK || stmt.is_null() {
-                        return Err(PocketError("store_unavailable"));
-                    }
-                    let c_path = CString::new(item.path.as_str()).unwrap();
-                    let c_name = CString::new(item.name.as_str()).unwrap();
-                    let c_src = CString::new(source_str).unwrap();
-                    unsafe {
-                        sqlite3_bind_text(
-                            stmt,
-                            1,
-                            c_path.as_ptr(),
-                            item.path.len() as c_int,
-                            SQLITE_TRANSIENT,
-                        );
-                        sqlite3_bind_text(
-                            stmt,
-                            2,
-                            c_name.as_ptr(),
-                            item.name.len() as c_int,
-                            SQLITE_TRANSIENT,
-                        );
-                        sqlite3_bind_int64(stmt, 3, item.size);
-                        sqlite3_bind_int64(stmt, 4, item.modified_ms);
-                        sqlite3_bind_int64(stmt, 5, now);
-                        sqlite3_bind_text(
-                            stmt,
-                            6,
-                            c_src.as_ptr(),
-                            source_str.len() as c_int,
-                            SQLITE_TRANSIENT,
-                        );
-                    }
-                    let step_rc = unsafe { sqlite3_step(stmt) };
-                    unsafe {
-                        sqlite3_finalize(stmt);
-                    }
-                    if step_rc != SQLITE_DONE {
-                        return Err(PocketError("store_unavailable"));
-                    }
+                    insert_pocket_item(db, item, source_str, now)?;
                     changed += 1;
                 }
             } else if action == "remove" {
@@ -991,5 +1001,64 @@ mod tests {
             dispatch(&json!({"version": 1, "consent": true, "action": "unknown"})).unwrap_err(),
             PocketError("invalid_request")
         );
+    }
+
+    #[test]
+    fn rejects_interior_nul_bytes_without_panicking() {
+        let tmp = std::env::temp_dir().join(format!(
+            "alis-pocket-nul-test-{}.sqlite3",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let db = SqliteDb::open(&tmp).expect("open temp sqlite db");
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS items(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                modified_ms INTEGER NOT NULL,
+                created_ms INTEGER NOT NULL,
+                source TEXT NOT NULL
+            )",
+        )
+        .expect("create items table");
+
+        let bad_path = FileMeta {
+            path: "/tmp/evil\0name.txt".into(),
+            name: "ok.txt".into(),
+            size: 12,
+            modified_ms: 1000,
+        };
+        assert_eq!(
+            insert_pocket_item(&db, &bad_path, "picker", 2000).unwrap_err(),
+            PocketError("invalid_file_url")
+        );
+
+        let bad_name = FileMeta {
+            path: "/tmp/ok.txt".into(),
+            name: "bad\0name.txt".into(),
+            size: 12,
+            modified_ms: 1000,
+        };
+        assert_eq!(
+            insert_pocket_item(&db, &bad_name, "picker", 2000).unwrap_err(),
+            PocketError("invalid_file_url")
+        );
+
+        let ok_item = FileMeta {
+            path: "/tmp/ok.txt".into(),
+            name: "ok.txt".into(),
+            size: 12,
+            modified_ms: 1000,
+        };
+        assert_eq!(
+            insert_pocket_item(&db, &ok_item, "pick\0er", 2000).unwrap_err(),
+            PocketError("invalid_request")
+        );
+        assert!(insert_pocket_item(&db, &ok_item, "picker", 2000).is_ok());
+
+        drop(db);
+        let _ = fs::remove_file(&tmp);
     }
 }

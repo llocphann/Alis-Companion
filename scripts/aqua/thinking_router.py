@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -387,11 +388,23 @@ def _ensure_daemon_and_query(prompt: str) -> dict[str, float] | None:
             have_lock = False
 
         if have_lock and not _is_daemon_alive(sock_path):
+            spawn_env = dict(os.environ)
+            spawn_cmd = [str(p["venv_py"]), str(Path(__file__).resolve()), "--daemon"]
+            raw_parent = str(spawn_env.get("ALIS_PARENT_PID") or "").strip()
+            if raw_parent.isdigit():
+                cand_pid = int(raw_parent)
+                if cand_pid > 1 and cand_pid != os.getpid() and _router_parent_alive(cand_pid):
+                    spawn_cmd.extend(["--parent-pid", str(cand_pid)])
+                else:
+                    spawn_env.pop("ALIS_PARENT_PID", None)
+            elif raw_parent:
+                spawn_env.pop("ALIS_PARENT_PID", None)
             subprocess.Popen(
-                [str(p["venv_py"]), str(Path(__file__).resolve()), "--daemon"],
+                spawn_cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=spawn_env,
                 start_new_session=True,
                 close_fds=True,
             )
@@ -882,6 +895,48 @@ def apply_effort_to_payload(
     return payload_obj
 
 
+_MAX_DAEMON_REQUEST_BYTES = 65536
+
+
+def _verify_router_peer_uid(conn: socket.socket) -> bool:
+    if hasattr(socket, "SO_PEERCRED"):
+        try:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            _pid, uid, _gid = struct.unpack("iII", creds)
+            return int(uid) == os.getuid()
+        except Exception:
+            return False
+    return True
+
+
+def _read_router_line(
+    conn: socket.socket,
+    max_bytes: int = _MAX_DAEMON_REQUEST_BYTES,
+    timeout: float = 2.0,
+) -> bytes:
+    buf = bytearray()
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    while len(buf) <= max_bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request_timeout")
+        try:
+            conn.settimeout(max(0.05, remaining))
+        except OSError:
+            pass
+        chunk = conn.recv(min(4096, max_bytes - len(buf) + 1))
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl >= 0:
+            buf.extend(chunk[: nl + 1])
+            break
+        buf.extend(chunk)
+    if len(buf) > max_bytes:
+        raise ValueError("request_too_large")
+    return bytes(buf)
+
+
 def _stop_daemon() -> bool:
     p = _paths()
     sock_path = p["socket"]
@@ -892,7 +947,8 @@ def _stop_daemon() -> bool:
                 s.settimeout(0.5)
                 s.connect(str(sock_path))
                 s.sendall(b'{"action":"shutdown"}\n')
-                s.makefile("r", encoding="utf-8").readline()
+                with s.makefile("r", encoding="utf-8") as reader:
+                    reader.readline()
                 stopped = True
         except Exception:
             pass
@@ -908,13 +964,20 @@ def _router_parent_alive(parent_pid: int | None) -> bool:
         return True
     try:
         os.kill(parent_pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+    try:
+        stat_txt = Path(f"/proc/{parent_pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = stat_txt.rfind(")")
+        if rp >= 0 and stat_txt[rp + 1 :].lstrip().split(" ", 1)[0] == "Z":
+            return False
+    except OSError:
+        pass
+    return True
 
 
 def _run_daemon(parent_pid: int | None = None) -> int:
@@ -924,6 +987,10 @@ def _run_daemon(parent_pid: int | None = None) -> int:
         raw_parent = str(os.environ.get("ALIS_PARENT_PID") or "").strip()
         if raw_parent.isdigit():
             eff_parent_pid = int(raw_parent)
+    if eff_parent_pid is not None and eff_parent_pid == os.getpid():
+        eff_parent_pid = None
+    if eff_parent_pid is not None and eff_parent_pid > 1:
+        os.environ["ALIS_PARENT_PID"] = str(eff_parent_pid)
     shutdown_flag = {"stop": False}
 
     def _handle_stop(_signum: int, _frame) -> None:
@@ -945,11 +1012,19 @@ def _run_daemon(parent_pid: int | None = None) -> int:
     except Exception:
         return 1
 
-    sock_path.unlink(missing_ok=True)
+    try:
+        sock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bound_ino: int | None = None
     try:
         srv.bind(str(sock_path))
         os.chmod(sock_path, 0o600)
+        try:
+            bound_ino = sock_path.stat().st_ino
+        except OSError:
+            bound_ino = None
         srv.listen(16)
         srv.settimeout(2.0)
         last_active = time.monotonic()
@@ -969,8 +1044,15 @@ def _run_daemon(parent_pid: int | None = None) -> int:
             last_active = time.monotonic()
             with conn:
                 conn.settimeout(2.0)
+                if not _verify_router_peer_uid(conn):
+                    try:
+                        conn.sendall(b'{"ok":false,"error":"unauthorized_peer"}\n')
+                    except OSError:
+                        pass
+                    continue
                 try:
-                    raw_line = conn.makefile("r", encoding="utf-8").readline()
+                    raw_bytes = _read_router_line(conn, _MAX_DAEMON_REQUEST_BYTES)
+                    raw_line = raw_bytes.decode("utf-8", errors="replace").strip()
                     if not raw_line:
                         continue
                     req = json.loads(raw_line)
@@ -995,7 +1077,12 @@ def _run_daemon(parent_pid: int | None = None) -> int:
             srv.close()
         except OSError:
             pass
-        sock_path.unlink(missing_ok=True)
+        if bound_ino is not None:
+            try:
+                if sock_path.stat().st_ino == bound_ino:
+                    sock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return 0
 
 

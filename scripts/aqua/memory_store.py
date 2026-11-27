@@ -34,6 +34,7 @@ def connect(create=True):
     target = path()
     if not create and not target.exists() and not target.is_symlink():
         return None
+    db = None
     try:
         parent = target.parent
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -52,22 +53,18 @@ def connect(create=True):
         db.execute("PRAGMA busy_timeout=1500")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, DB_VERSION):
-            db.close()
             raise MemoryError("unknown_schema_version")
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if tables - {"memories"}:
-            db.close()
             raise MemoryError("unknown_schema_version")
         if "memories" in tables and [r[1] for r in db.execute("PRAGMA table_info(memories)")] != [
                 "id", "scope", "text", "source", "created_ms", "expires_ms"]:
-            db.close()
             raise MemoryError("unknown_schema_version")
         for suffix in ("-wal", "-shm"):
             sidecar = Path(str(target)+suffix)
             if sidecar.exists() or sidecar.is_symlink():
                 info = sidecar.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-                    db.close()
                     raise MemoryError("unsafe_database_file")
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA secure_delete=ON")
@@ -84,9 +81,26 @@ def connect(create=True):
         db.commit()
         return db
     except MemoryError:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
         raise
     except (OSError, sqlite3.Error) as exc:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
         raise MemoryError("memory_open_failed") from exc
+    except BaseException:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        raise
 
 
 def validated(text, scope, consent, expires_ms, now_ms):

@@ -23,6 +23,7 @@ _CORE_MTIME_FILES = (
     "companion_daemon.py",
     "local_mind.py",
     "agent_runtime.py",
+    "lmstudio_watchdog.py",
     "a2ui_actions.py",
     "a2ui_builder.py",
     "a2ui_validator.py",
@@ -59,12 +60,53 @@ def _compute_core_source_mtime() -> int:
     return newest
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 1 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = stat_txt.rfind(")")
+        if rp >= 0:
+            state = stat_txt[rp + 1 :].lstrip().split(" ", 1)[0]
+            if state == "Z":
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def _resolve_live_parent_pid(env: dict[str, str]) -> int | None:
+    raw = str(env.get("ALIS_PARENT_PID") or "").strip()
+    if raw.isdigit():
+        candidate = int(raw)
+        if _pid_is_alive(candidate):
+            return candidate
+    ppid = os.getppid()
+    if _pid_is_alive(ppid):
+        return ppid
+    return None
+
+
 def _fallback_to_local_mind(raw_stdin: bytes, argv: list[str]) -> int:
     cmd = [sys.executable, str(SCRIPT_DIR / "local_mind.py")]
     if "--use-daemon" not in argv:
         cmd.append("--use-daemon")
     cmd.extend(argv)
-    proc = subprocess.run(cmd, input=raw_stdin, check=False)
+    env = dict(os.environ)
+    live_parent = _resolve_live_parent_pid(env)
+    if live_parent is not None:
+        env["ALIS_PARENT_PID"] = str(live_parent)
+    else:
+        env.pop("ALIS_PARENT_PID", None)
+    proc = subprocess.run(cmd, input=raw_stdin, env=env, check=False)
     return int(proc.returncode)
 
 

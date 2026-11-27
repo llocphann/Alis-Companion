@@ -1,6 +1,7 @@
 """Self-learning trajectory store and ShareGPT/ChatML JSONL fine-tuning dataset exporter for Alis-Companion."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -94,7 +95,7 @@ def _collect_history_trajectories() -> list[dict]:
         db_path = history_store.path()
         if not db_path.is_file():
             return pairs
-        with sqlite3.connect(str(db_path), timeout=3.0) as conn:
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=3.0)) as conn:
             rows = conn.execute(
                 """SELECT tm.thread_id, m.role, m.content
                    FROM thread_messages tm
@@ -144,7 +145,7 @@ def _collect_run_store_trajectories(
         db_path = run_store._db_path()
         if not db_path.is_file():
             return trajectories
-        with sqlite3.connect(str(db_path), timeout=3.0) as conn:
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=3.0)) as conn:
             conn.row_factory = sqlite3.Row
             run_rows = conn.execute(
                 """SELECT run_id, status, goal, checkpoint_json

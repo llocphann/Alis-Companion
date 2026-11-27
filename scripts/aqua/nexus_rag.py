@@ -80,7 +80,11 @@ def _fold_ascii(text: str) -> str:
 
 def _load_alis_config() -> dict:
     cfg_home = _xdg_config_home()
-    for rel in (Path("alis/config.json"), Path("quickshell/alis/config.json")):
+    for rel in (
+        Path("alis/config.json"),
+        Path("quickshell/alis/config.json"),
+        Path("illogical-impulse/config.json"),
+    ):
         cand = cfg_home / rel
         if cand.is_file():
             try:

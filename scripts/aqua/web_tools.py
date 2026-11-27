@@ -23,6 +23,7 @@ import select
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1845,6 +1846,12 @@ def _run_browser_opener(cmd: list[str], env: dict[str, str], wait_sec: float = 1
         rc = proc.wait(timeout=0.05)
     except subprocess.TimeoutExpired:
         rc = 0
+        def _reap_opener(child: subprocess.Popen) -> None:
+            try:
+                child.wait()
+            except Exception:
+                pass
+        threading.Thread(target=_reap_opener, args=(proc,), daemon=True, name="browser-opener-reap").start()
     err_text = b"".join(err_chunks).decode("utf-8", errors="replace").lower()
     if rc != 0:
         return False

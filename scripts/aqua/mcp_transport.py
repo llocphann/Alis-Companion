@@ -302,6 +302,10 @@ class _StdioSession:
                         proc.kill()
                     except Exception:
                         pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
         try:
             if proc.stdout:
                 proc.stdout.close()
@@ -315,13 +319,28 @@ _HTTP_SESSION_IDS: dict[tuple[str, str], str] = {}
 _IDLE_TTL_SEC = 120.0
 
 
-def _evict_idle_locked() -> None:
+def _pop_idle_locked() -> list[_StdioSession]:
     now = time.monotonic()
     stale = [k for k, sess in _STDIO_POOL.items() if not sess.is_alive() or (now - sess.last_used) > _IDLE_TTL_SEC]
+    popped: list[_StdioSession] = []
     for k in stale:
         sess = _STDIO_POOL.pop(k, None)
         if sess is not None:
-            sess.close()
+            popped.append(sess)
+    return popped
+
+
+def _evict_idle_locked() -> None:
+    for sess in _pop_idle_locked():
+        sess.close()
+
+
+def evict_idle_sessions() -> int:
+    with _POOL_LOCK:
+        stale_sessions = _pop_idle_locked()
+    for sess in stale_sessions:
+        sess.close()
+    return len(stale_sessions)
 
 
 def close_all_sessions() -> None:

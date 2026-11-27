@@ -366,6 +366,7 @@ def _ensure_schema_and_migrate(db: sqlite3.Connection) -> bool:
 
 def _connect() -> sqlite3.Connection:
     target = path()
+    db: sqlite3.Connection | None = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         parent = target.parent.stat()
@@ -387,9 +388,26 @@ def _connect() -> sqlite3.Connection:
             db.commit()
         return db
     except HistoryError:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
         raise
     except (OSError, sqlite3.Error) as exc:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
         raise HistoryError("history_open_failed") from exc
+    except BaseException:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        raise
 
 
 def _resolve_active_thread_id(db: sqlite3.Connection, requested: str | None = None) -> str:

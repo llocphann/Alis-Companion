@@ -71,6 +71,7 @@ _CORE_MTIME_FILES = (
     "companion_daemon.py",
     "local_mind.py",
     "agent_runtime.py",
+    "lmstudio_watchdog.py",
     "a2ui_actions.py",
     "a2ui_builder.py",
     "a2ui_validator.py",
@@ -492,13 +493,20 @@ def _parent_alive(parent_pid: int | None) -> bool:
         return True
     try:
         os.kill(parent_pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+    try:
+        stat_txt = Path(f"/proc/{parent_pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = stat_txt.rfind(")")
+        if rp >= 0 and stat_txt[rp + 1 :].lstrip().split(" ", 1)[0] == "Z":
+            return False
+    except OSError:
+        pass
+    return True
 
 
 def _install_signal_handlers() -> None:
@@ -529,6 +537,10 @@ def run_daemon(
         raw_parent = str(os.environ.get("ALIS_PARENT_PID") or "").strip()
         if raw_parent.isdigit():
             eff_parent_pid = int(raw_parent)
+    if eff_parent_pid is not None and eff_parent_pid == os.getpid():
+        eff_parent_pid = None
+    if eff_parent_pid is not None and eff_parent_pid > 1:
+        os.environ["ALIS_PARENT_PID"] = str(eff_parent_pid)
     target_sock = Path(sock_path) if sock_path else resolve_socket_path()
     target_sock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     eff_idle = max(
@@ -545,6 +557,7 @@ def run_daemon(
         pass
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bound_ino: int | None = None
     last_active = time.monotonic()
     active_lock = threading.Lock()
     workers: list[threading.Thread] = []
@@ -557,6 +570,10 @@ def run_daemon(
     try:
         srv.bind(str(target_sock))
         os.chmod(target_sock, 0o600)
+        try:
+            bound_ino = target_sock.stat().st_ino
+        except OSError:
+            bound_ino = None
         srv.listen(32)
         srv.settimeout(min(1.0, max(0.1, eff_idle / 3.0)))
 
@@ -573,6 +590,13 @@ def run_daemon(
                 workers = [w for w in workers if w.is_alive()]
                 workers.append(t)
             except TimeoutError:
+                workers = [w for w in workers if w.is_alive()]
+                try:
+                    import mcp_transport
+
+                    mcp_transport.evict_idle_sessions()
+                except Exception:
+                    pass
                 if not _parent_alive(eff_parent_pid):
                     break
                 with _ACTIVE_REQUESTS_LOCK:
@@ -588,13 +612,21 @@ def run_daemon(
             if w.is_alive():
                 w.join(timeout=1.5)
         try:
+            import mcp_transport
+
+            mcp_transport.close_all_sessions()
+        except Exception:
+            pass
+        try:
             srv.close()
         except OSError:
             pass
-        try:
-            target_sock.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if bound_ino is not None:
+            try:
+                if target_sock.stat().st_ino == bound_ino:
+                    target_sock.unlink(missing_ok=True)
+            except OSError:
+                pass
     return 0
 
 
@@ -604,8 +636,8 @@ def _raw_socket_call(payload: dict, sock_path: Path, timeout: float = 2.0) -> di
         s.settimeout(timeout)
         s.connect(str(sock_path))
         s.sendall(line.encode("utf-8"))
-        reader = s.makefile("r", encoding="utf-8", errors="replace")
-        resp_line = reader.readline()
+        with s.makefile("r", encoding="utf-8", errors="replace") as reader:
+            resp_line = reader.readline()
         if not resp_line:
             return None
         return json.loads(resp_line)
@@ -703,8 +735,14 @@ def ensure_daemon_running(
                 env["ALIS_ROOT"] = str(resolved_host)
                 spawn_cmd.extend(["--host-root", str(resolved_host)])
             parent_pid_env = str(env.get("ALIS_PARENT_PID") or "").strip()
-            if parent_pid_env.isdigit() and int(parent_pid_env) > 1:
-                spawn_cmd.extend(["--parent-pid", parent_pid_env])
+            if parent_pid_env.isdigit():
+                cand_pid = int(parent_pid_env)
+                if cand_pid > 1 and cand_pid != os.getpid() and _parent_alive(cand_pid):
+                    spawn_cmd.extend(["--parent-pid", str(cand_pid)])
+                else:
+                    env.pop("ALIS_PARENT_PID", None)
+            elif parent_pid_env:
+                env.pop("ALIS_PARENT_PID", None)
             subprocess.Popen(
                 spawn_cmd,
                 stdin=subprocess.DEVNULL,

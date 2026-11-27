@@ -16,9 +16,43 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from sandbox_runner import run_user_command
+
+
+def _reap_detached_proc(
+    proc: subprocess.Popen | None,
+    *,
+    cleanup_dir: Path | None = None,
+    cleanup_pid_file: Path | None = None,
+    expected_pid: int = 0,
+) -> None:
+    """Reap a detached child process on a daemon thread so companion_daemon never accumulates zombies."""
+    if proc is None:
+        return
+
+    def _waiter() -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        finally:
+            if cleanup_dir is not None and cleanup_dir.name.startswith("tts_run_"):
+                try:
+                    shutil.rmtree(cleanup_dir, ignore_errors=True)
+                except OSError:
+                    pass
+            if cleanup_pid_file is not None and expected_pid > 0 and cleanup_pid_file.is_file():
+                try:
+                    pdata = json.loads(cleanup_pid_file.read_text(encoding="utf-8"))
+                    if isinstance(pdata, dict) and int(pdata.get("pid") or 0) == expected_pid:
+                        cleanup_pid_file.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
+
+    threading.Thread(target=_waiter, daemon=True, name="detached-proc-reap").start()
 
 
 class DesktopControlError(Exception):
@@ -590,12 +624,12 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
         cand_path = Path(tgt).expanduser()
         if tgt.startswith(("http://", "https://", "file://")) or cand_path.exists():
             opener = shutil.which("xdg-open") or "/usr/bin/xdg-open"
-            subprocess.Popen(
+            _reap_detached_proc(subprocess.Popen(
                 [opener, str(cand_path if cand_path.exists() else tgt)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-            )
+            ))
             return {
                 "action": "launch_app",
                 "status": "completed",
@@ -604,12 +638,12 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
             }
         bin_path = shutil.which(parts[0])
         if bin_path:
-            subprocess.Popen(
+            _reap_detached_proc(subprocess.Popen(
                 [bin_path] + parts[1:],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-            )
+            ))
             return {
                 "action": "launch_app",
                 "status": "completed",
@@ -618,12 +652,12 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
             }
         gtk_launch = shutil.which("gtk-launch")
         if gtk_launch:
-            subprocess.Popen(
+            _reap_detached_proc(subprocess.Popen(
                 [gtk_launch, parts[0]],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-            )
+            ))
             return {
                 "action": "launch_app",
                 "status": "completed",
@@ -781,6 +815,7 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
 
         wl_copy = _resolve_safe_session_binary("wl-copy")
         if wl_copy and os.environ.get("WAYLAND_DISPLAY"):
+            proc: subprocess.Popen | None = None
             try:
                 proc = subprocess.Popen(
                     [wl_copy],
@@ -799,8 +834,34 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
                         "summary": f"Copied {len(val)} character(s) to clipboard.",
                         "lines": [val[:180]],
                     }
+            except subprocess.TimeoutExpired:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        pass
             except Exception:
-                pass
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        pass
+            finally:
+                if proc is not None:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
         ok_clip, clip_detail = native_host_bridge.clipboard_copy(val)
         if ok_clip:
             return {
@@ -1239,6 +1300,8 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
                         )
                         time.sleep(0.15)
                         if proc.poll() is None or proc.returncode == 0:
+                            if proc.poll() is None:
+                                _reap_detached_proc(proc)
                             return {
                                 "ok": True,
                                 "action": "session_power",
@@ -1528,13 +1591,13 @@ def open_in_default_editor(target_path: str | Path) -> dict:
     simulated = _is_test_or_isolated_env(target)
     if not simulated:
         try:
-            subprocess.Popen(
+            _reap_detached_proc(subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-            )
+            ))
         except OSError as exc:
             raise DesktopControlError("editor_launch_failed", f"Failed to launch default editor ({label}): {exc}") from exc
     return {
@@ -1590,13 +1653,13 @@ def open_storage_directory(kind: str, companion_root: Path | None = None, custom
         else:
             xdg_bin = shutil.which("xdg-open") or "/usr/bin/xdg-open"
             try:
-                subprocess.Popen(
+                _reap_detached_proc(subprocess.Popen(
                     [xdg_bin, str(target)],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
-                )
+                ))
             except OSError as exc:
                 raise DesktopControlError("open_folder_failed", f"Failed to open storage path: {exc}") from exc
 
@@ -2188,6 +2251,10 @@ def voice_stt(
                     except Exception:
                         try:
                             rec_proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            rec_proc.wait(timeout=1.0)
                         except Exception:
                             pass
             except OSError:
@@ -2992,6 +3059,8 @@ def voice_tts(
     if use_offline_only:
         off_ok, off_backend = _synthesize_offline_tts_wav(clean_txt, out_wav, is_mocked=is_mocked)
         if not off_ok:
+            if run_dir is not None:
+                shutil.rmtree(run_dir, ignore_errors=True)
             return {
                 "action": "voice_tts",
                 "status": "tts_offline_unavailable",
@@ -3047,6 +3116,18 @@ def voice_tts(
         if wait and spawned_proc is not None:
             try:
                 spawned_proc.wait(timeout=60.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(spawned_proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        spawned_proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    spawned_proc.wait(timeout=1.5)
+                except Exception:
+                    pass
             except Exception:
                 pass
             finally:
@@ -3054,6 +3135,17 @@ def voice_tts(
                     _tts_pid_file().unlink(missing_ok=True)
                 except OSError:
                     pass
+                if run_dir is not None:
+                    shutil.rmtree(run_dir, ignore_errors=True)
+        elif spawned_proc is not None:
+            _reap_detached_proc(
+                spawned_proc,
+                cleanup_dir=run_dir,
+                cleanup_pid_file=_tts_pid_file(),
+                expected_pid=spawned_pid,
+            )
+        elif run_dir is not None:
+            shutil.rmtree(run_dir, ignore_errors=True)
         return {
             "action": "voice_tts",
             "status": "completed",
@@ -3092,6 +3184,8 @@ def voice_tts(
         synth_ok = _synthesize_edge_chunk(chunks[0], out_mp3, neural_voice, edge_rate, edge_cli)
 
     if not synth_ok:
+        if run_dir is not None:
+            shutil.rmtree(run_dir, ignore_errors=True)
         return {
             "action": "voice_tts",
             "status": "tts_unavailable",
@@ -3130,6 +3224,7 @@ def voice_tts(
 
     spawned_pid = 0
     spawned_proc: subprocess.Popen | None = None
+    used_stream_player = False
     try:
         chunk_target_dir = run_dir or out_wav.parent
         if len(chunks) >= 2:
@@ -3163,6 +3258,7 @@ def voice_tts(
             )
             spawned_proc = proc
             spawned_pid = proc.pid
+            used_stream_player = True
         elif first_audio.suffix.lower() == ".wav" and play_bin:
             proc = subprocess.Popen(
                 [play_bin, str(first_audio)],
@@ -3205,6 +3301,18 @@ def voice_tts(
     if wait and spawned_proc is not None:
         try:
             spawned_proc.wait(timeout=60.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(spawned_proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    spawned_proc.kill()
+                except Exception:
+                    pass
+            try:
+                spawned_proc.wait(timeout=1.5)
+            except Exception:
+                pass
         except Exception:
             pass
         finally:
@@ -3212,6 +3320,17 @@ def voice_tts(
                 _tts_pid_file().unlink(missing_ok=True)
             except OSError:
                 pass
+            if run_dir is not None:
+                shutil.rmtree(run_dir, ignore_errors=True)
+    elif spawned_proc is not None:
+        _reap_detached_proc(
+            spawned_proc,
+            cleanup_dir=(None if used_stream_player else run_dir),
+            cleanup_pid_file=(None if used_stream_player else _tts_pid_file()),
+            expected_pid=spawned_pid,
+        )
+    elif run_dir is not None:
+        shutil.rmtree(run_dir, ignore_errors=True)
 
     return {
         "action": "voice_tts",

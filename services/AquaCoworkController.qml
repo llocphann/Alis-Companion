@@ -115,7 +115,6 @@ Item {
                 }
             } else {
                 const idleSteadyLoop = v.phase === "loop" && !blending && !settling
-                    && root.powerProfile !== "performance"
                     && ((root.lastActivityMs > 0 && (now - root.lastActivityMs) >= 15000) || root.quietSettled)
                 const targetInterval = idleSteadyLoop ? 250 : (v.phase === "loop" ? 50 : 33)
                 if (tick.interval !== targetInterval) tick.interval = targetInterval

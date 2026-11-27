@@ -47,8 +47,9 @@ Item {
     property real sway: 0
     property real shimmer: 0
     property real orbitPhase: 0
-    readonly property int orbitStep: Math.floor((((orbitPhase % 1) + 1) % 1) * 720)
-    readonly property real orbitAngle: orbitStep * (Math.PI * 2 / 720)
+    readonly property int _orbitSteps: root.effectiveNearbyInteraction ? 360 : 180
+    readonly property int orbitStep: Math.floor((((orbitPhase % 1) + 1) % 1) * _orbitSteps)
+    readonly property real orbitAngle: orbitStep * (Math.PI * 2 / _orbitSteps)
     property real thinkingDriftPhase: 0
     readonly property real thinkingOrbitAngle: thinkingDriftPhase * Math.PI * 2
     readonly property real effectiveOrbitAngle: orbitAngle + thinkingOrbitAngle
@@ -118,6 +119,10 @@ Item {
     readonly property real modelYawRadians: modelYaw * Math.PI / 180
     readonly property real modelPitchRadians: modelPitch * Math.PI / 180
     readonly property real modelRollRadians: modelRoll * Math.PI / 180
+    // Small ambient/cowork downward glances (<=7°) still tilt faceOverlay via
+    // poseRotation while keeping the 76x76 droplet shader on its analytic fast
+    // path instead of 32-40 step 3D raymarching every frame.
+    readonly property real materialPitchRadians: (!gait.active && !root.dragging && !root.traveling && Math.abs(modelPitch) <= 7.0) ? 0 : modelPitchRadians
     // Shader uniforms below are identical across repeated limb/droplet
     // delegates. Construct each shared QVector4D once per input revision.
     readonly property vector4d materialRenderingUniform: Qt.vector4d(qualityLevel, translucency, 0, 0)
@@ -425,7 +430,7 @@ Item {
                     Math.max(root.pulse,root.tapPulse*.65) + root.hoverAmount*.16 + (root.thinkingBlend > 0.001 ? root.thinkingBlend * ((root.thinkingStage === "tool" ? 0.36 : 0.26) + root.thinkingWave * 0.56) : 0), root.effectsEnabled ? 1 : 0)
                 property vector4d optics: Qt.vector4d(root.modelYawRadians, root.octopus ? 4 : 0, 0, 0)
                 property vector4d rendering: root.materialRenderingUniform
-                property vector4d pose:Qt.vector4d(root.modelPitchRadians,root.modelRollRadians,root.poseScaleX-1,root.poseScaleY-1)
+                property vector4d pose:Qt.vector4d(root.materialPitchRadians,root.modelRollRadians,root.poseScaleX-1,root.poseScaleY-1)
                 fragmentShader: Qt.resolvedUrl("WaterDropletMaterial.frag.qsb")
             }
             // Decorative droplets fit the enclosing host; the body hitbox stays 76x92.
@@ -435,11 +440,26 @@ Item {
                 Item {
                     id: floatingDroplet
                     required property int index
-                    readonly property var orbitPt: root.bubbleOrbitPoint(index, 0)
-                    readonly property real depth: orbitPt.depth
-                    readonly property real thinkPulse: orbitPt.wavePulse
-                    x: orbitPt.x - width / 2
-                    y: orbitPt.y - height / 2
+                    readonly property real _blend: Math.max(0, Math.min(1, root.thinkingBlend))
+                    readonly property real _idlePhase: Expressions.bubblePhase[index] ?? 0
+                    readonly property real _harmonicPhase: (index / Math.max(1, root.bubbleCount)) * Math.PI * 2
+                    readonly property real _phaseDelta: Math.atan2(Math.sin(_harmonicPhase - _idlePhase), Math.cos(_harmonicPhase - _idlePhase))
+                    readonly property real _blendedPhase: _idlePhase + _phaseDelta * _blend
+                    readonly property real _angle: root.bubble2DMode ? _blendedPhase : (root.effectiveOrbitAngle + _blendedPhase)
+                    readonly property real _oc: Math.cos(_angle)
+                    readonly property real _os: Math.sin(_angle)
+                    readonly property real thinkPulse: _blend > 0.001
+                        ? (0.5 + 0.5 * Math.sin(root.thinkingPhase * Math.PI * 2 - index * (Math.PI * 2 / Math.max(1, root.bubbleCount))))
+                        : 0
+                    readonly property real _rx: _blend > 0.001 ? (47 - _blend * 0.8 + (thinkPulse - 0.5) * 2.2 * _blend) : 47
+                    readonly property real _idleY: 4.14 - 37 * _os
+                    readonly property real _thinkY: (root.octopus ? 13.0 : 8.5) + (thinkPulse - 0.5) * 6.5 - 36.5 * _os
+                    readonly property real _localX: _rx * _oc
+                    readonly property real _localY: _blend > 0.001 ? (_idleY + (_thinkY - _idleY) * _blend) : _idleY
+                    readonly property real _localZ: root.bubble2DMode ? 0 : (25 + _blend * 2.5) * _os
+                    readonly property real depth: root.bubble2DMode ? 1 : root.projectZ(_localX, _localY, _localZ)
+                    x: (root.bubble2DMode ? (38 + _localX * 0.92) : (38 + root.projectX(_localX, _localY, _localZ))) - width / 2
+                    y: (root.bubble2DMode ? (46.14 - _localY * 0.92) : (46.14 - root.projectY(_localX, _localY, _localZ))) - height / 2
                     z: root.bubble2DMode ? 1 : (depth < 0 ? -1 : 2)
                     opacity: root.bubble2DMode ? 0.9 : (depth < 0 ? (0.78 + root.thinkingBlend * 0.10) : 1)
                     width: Expressions.dropletSize[index]; height: width
@@ -883,12 +903,28 @@ Item {
         NumberAnimation { to: 1; duration: 2800; easing.type: Easing.InOutSine }
         NumberAnimation { to: 0; duration: 4300; easing.type: Easing.InOutSine }
     }
-    NumberAnimation on orbitPhase {
-        running: root.motionEnabled && root.visible && root.bubblesEnabled && !root.bubble2DMode
-            && !(root.powerSaverActive && !root.effectiveNearbyInteraction)
-        paused: running && (!root._windowVisible || root.motionAmount <= 0.001
-            || (root.powerProfile !== "performance" && !root.effectiveNearbyInteraction))
-        from: 0; to: 1; duration: curves.clips.orbit.duration
-        loops: Animation.Infinite
+    readonly property bool _orbitEligible: root.motionEnabled && root.visible && root.bubblesEnabled
+        && !root.bubble2DMode && root._windowVisible && root.motionAmount > 0.001
+    // Full vsync smoothness while interacting/thinking; when idle in performance
+    // profile, step via a low-frequency Timer instead of waking Qt's 60 Hz
+    // animation loop on every frame.
+    FrameAnimation {
+        id: orbitInteractiveAnim
+        running: root._orbitEligible && root.effectiveNearbyInteraction
+        onTriggered: {
+            const dur = Math.max(1000, curves.clips.orbit.duration || 24000)
+            const dtMs = Math.max(16, Math.min(100, frameTime * 1000))
+            root.orbitPhase = (root.orbitPhase + dtMs / dur) % 1
+        }
+    }
+    Timer {
+        id: orbitIdlePerformanceTimer
+        interval: 180
+        repeat: true
+        running: root._orbitEligible && !root.effectiveNearbyInteraction && root.powerProfile === "performance"
+        onTriggered: {
+            const dur = Math.max(1000, curves.clips.orbit.duration || 24000)
+            root.orbitPhase = (root.orbitPhase + interval / dur) % 1
+        }
     }
 }
