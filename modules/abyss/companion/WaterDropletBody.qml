@@ -63,12 +63,60 @@ Item {
     readonly property var curves: Motion.forCharacter(character)
     readonly property var headCenter: octopus ? project(0,OctoRig.geometry.headOffset,0) : ({x:0,y:0,z:0,scale:1})
     readonly property real headSize: OctoRig.geometry.headSize
+    property bool _wardrobeReady: false
+    readonly property var _wardrobeTierMeta: {
+        const ids = [root.equippedAccessory, root.equippedClothes, root.equippedAura, root.equippedEffect, root.equippedBehavior]
+        let bestRank = 0
+        let bestItem = null
+        let bestColorRank = 0
+        let bestColors = null
+        for (let i = 0; i < ids.length; ++i) {
+            const raw = String(ids[i] ?? "")
+            if (!raw || raw === "none") continue
+            const it = WardrobeCatalog.byId(raw)
+            if (!it) continue
+            const r = WardrobeCatalog.tierRank(it.tier)
+            if (r > bestRank) {
+                bestRank = r
+                bestItem = it
+            }
+            const cols = it.visual && Array.isArray(it.visual.colors) && it.visual.colors.length >= 2 ? it.visual.colors : null
+            if (cols && r >= bestColorRank) {
+                bestColorRank = r
+                bestColors = cols
+            }
+        }
+        let resolvedColors = bestColors
+        if (!resolvedColors && bestItem && bestRank >= 2) {
+            const tInfo = WardrobeCatalog.tierInfo(bestItem.tier)
+            const tierHex = (tInfo && tInfo.color) ? String(tInfo.color) : "#a78bfa"
+            resolvedColors = [tierHex, Qt.lighter(Qt.color(tierHex), 1.28).toString(), "#fef08a"]
+        }
+        return ({
+            rank: bestRank,
+            tier: bestItem ? String(bestItem.tier || "common") : "none",
+            item: bestItem,
+            colors: resolvedColors ? WardrobeAnchors.normalizeColors(resolvedColors, [root.accentColor, Qt.lighter(root.accentColor, 1.3), "#fef08a"]) : null
+        })
+    }
+    readonly property int highestWardrobeTierRank: _wardrobeTierMeta.rank
+    readonly property bool _auraAlreadyMythic: root.auraActive && WardrobeCatalog.itemTierRank(root.equippedAura) >= 6
+    readonly property color _infusedAccentBase: {
+        if (!root.effectsEnabled || root.highestWardrobeTierRank < 5 || !root._wardrobeTierMeta.colors)
+            return accentColor
+        const cols = root._wardrobeTierMeta.colors
+        if (root.highestWardrobeTierRank >= 6) {
+            const mythicTint = root.mixColor(Qt.color(cols[0]), Qt.color(cols[1]), 0.35)
+            return root.mixColor(accentColor, mythicTint, 0.36)
+        }
+        return root.mixColor(accentColor, Qt.color(cols[0]), 0.24)
+    }
     property string expression: "idle"
     property color accentColor: AbyssStyle.accent
     property real hoverAmount: hovered ? 1 : 0
-    readonly property color liquidAccent: ColorUtils.colorWithLightness(accentColor,
-        Math.min(.82,accentColor.hslLightness+hoverAmount*.035+tapPulse*.018))
-    readonly property color reflectionColor: ColorUtils.colorWithLightness(accentColor, 0.85+hoverAmount*.04)
+    readonly property color liquidAccent: ColorUtils.colorWithLightness(_infusedAccentBase,
+        Math.min(.82, _infusedAccentBase.hslLightness + hoverAmount * .035 + tapPulse * .018))
+    readonly property color reflectionColor: ColorUtils.colorWithLightness(_infusedAccentBase, 0.85 + hoverAmount * .04)
     property real energy: 0.45
     property real gazeX: 0
     property real gazeY: 0
@@ -274,18 +322,36 @@ Item {
     signal settingsRequested()
     property int _effectTriggerSeq: 0
     property string _effectBurstOverride: ""
-    function _playEffectBurst(burstOverride = ""): void {
+    property int _effectTierRankOverride: 0
+    property var _effectPaletteOverride: null
+    function _playEffectBurst(burstOverride = "", tierRankOv = 0, paletteOv = null): void {
         if (!effectsEnabled || !motionEnabled) return
         _effectBurstOverride = String(burstOverride || "")
+        _effectTierRankOverride = Math.max(0, Number(tierRankOv) || 0)
+        _effectPaletteOverride = paletteOv || null
         _effectTriggerSeq = _effectTriggerSeq + 1
     }
+    function _maybePlayEquipFlourish(itemId): void {
+        if (!root._wardrobeReady || !root.visible || !root.effectsEnabled || !root.motionEnabled) return
+        const it = WardrobeCatalog.byId(itemId)
+        if (!it) return
+        const r = WardrobeCatalog.tierRank(it.tier)
+        if (r < 5) return
+        const cols = it.visual && Array.isArray(it.visual.colors) ? it.visual.colors : null
+        _playEffectBurst(r >= 6 ? "stars" : "sparkles", r, cols)
+        if (root.effectsEnabled) shineBurst.restart()
+    }
+    onEquippedAccessoryChanged: _maybePlayEquipFlourish(equippedAccessory)
+    onEquippedClothesChanged: _maybePlayEquipFlourish(equippedClothes)
+    onEquippedAuraChanged: _maybePlayEquipFlourish(equippedAura)
+    onEquippedEffectChanged: _maybePlayEquipFlourish(equippedEffect)
     onActionSeqChanged: if (actionSeq > _lastActionSeq) { _lastActionSeq = actionSeq; actionPlayer.play(actionId) }
     onTrickSeqChanged: if (trickSeq > _lastTrickSeq) { _lastTrickSeq = trickSeq; triggerTrick(trickKind) }
     readonly property bool rewardCelebrating: wardrobeEffect.playing
     property int _lastCelebrationSeq: 0
     onCelebrationSeqChanged: if (celebrationSeq > _lastCelebrationSeq) {
         _lastCelebrationSeq = celebrationSeq
-        _playEffectBurst(celebrationKind || "confetti")
+        _playEffectBurst(celebrationKind || "confetti", Math.max(root.highestWardrobeTierRank, 1), null)
     }
     function triggerTrick(kind = ""): void {
         const key = String(kind || Cast.meta(root.character).signatureTrick)
@@ -298,7 +364,12 @@ Item {
         const prevCel = root.celebrationSeq
         petted(root.character)
         if (root.celebrationSeq === prevCel) {
-            _playEffectBurst("heart")
+            if (root.highestWardrobeTierRank >= 4 && root._wardrobeTierMeta.colors) {
+                const burstKind = root.highestWardrobeTierRank >= 6 ? "stars" : (root.highestWardrobeTierRank >= 5 ? "sparkles" : "heart")
+                _playEffectBurst(burstKind, root.highestWardrobeTierRank, root._wardrobeTierMeta.colors)
+            } else {
+                _playEffectBurst("heart")
+            }
         }
         if (!motionEnabled) return
         tapX=Math.max(8,Math.min(width-8,px)); tapY=Math.max(12,Math.min(height-12,py))
@@ -475,7 +546,10 @@ Item {
     onFramePresentedChanged: if (root.framePresented) root._requestOrbitalBubbleUpdate()
     on_WindowVisibleChanged: if (root._windowVisible) root._requestOrbitalBubbleUpdate()
     onVisibleChanged: if (root.visible) root._requestOrbitalBubbleUpdate()
-    Component.onCompleted: root._requestOrbitalBubbleUpdate()
+    Component.onCompleted: {
+        root._requestOrbitalBubbleUpdate()
+        Qt.callLater(() => { root._wardrobeReady = true })
+    }
     ShaderEffect {
         id: orbitalBubbleMaster
         objectName: "aquaOrbitalBubbleMaster"
@@ -513,6 +587,89 @@ Item {
             objectName: "aquaWaterLimbs"
             model: 0
             Item {}
+        }
+        Loader {
+            id: mythicArcanaSigilLoader
+            objectName: "aquaMythicArcanaSigilLoader"
+            active: root.highestWardrobeTierRank >= 6 && root.effectsEnabled && !root.powerSaverActive && root.qualityLevel > 0 && !root._auraAlreadyMythic
+            y: torso.y
+            width: root.width; height: root.height
+            z: -11
+            sourceComponent: Item {
+                anchors.fill: parent
+                readonly property var cols: root._wardrobeTierMeta.colors || [root.liquidAccent, Qt.lighter(root.liquidAccent, 1.35), "#fef08a"]
+                readonly property real p: (root.orbitPhase * 2.0 + root.shimmer * 0.5) % 1
+                readonly property color cA: root.mixColor(Qt.color(cols[0]), Qt.color(cols[1]), 0.5 + 0.5 * Math.sin(p * Math.PI * 2))
+                readonly property color cB: Qt.color(cols[2])
+                Shape {
+                    objectName: "aquaMythicArcanaSigilOuter"
+                    x: 38 - width * 0.5
+                    y: 44 - height * 0.5
+                    width: 90; height: 90
+                    transformOrigin: Item.Center
+                    rotation: -p * 360
+                    opacity: 0.44 + 0.22 * Math.sin(p * Math.PI * 4) + root.hoverAmount * 0.14
+                    antialiasing: true; preferredRendererType: Shape.CurveRenderer
+                    ShapePath {
+                        fillColor: "transparent"
+                        strokeColor: cA
+                        strokeWidth: 1.15
+                        strokeStyle: ShapePath.DashLine
+                        dashPattern: [5, 5]
+                        startX: 4; startY: 45
+                        PathArc { x: 86; y: 45; radiusX: 41; radiusY: 41 }
+                        PathArc { x: 4; y: 45; radiusX: 41; radiusY: 41 }
+                    }
+                    ShapePath {
+                        strokeWidth: 0
+                        fillColor: cB
+                        startX: 45; startY: 0.5
+                        PathLine { x: 48.5; y: 4.5 }
+                        PathLine { x: 45; y: 8.5 }
+                        PathLine { x: 41.5; y: 4.5 }
+                        PathLine { x: 45; y: 0.5 }
+                        PathMove { x: 89.5; y: 45 }
+                        PathLine { x: 85.5; y: 48.5 }
+                        PathLine { x: 81.5; y: 45 }
+                        PathLine { x: 85.5; y: 41.5 }
+                        PathLine { x: 89.5; y: 45 }
+                        PathMove { x: 45; y: 89.5 }
+                        PathLine { x: 48.5; y: 85.5 }
+                        PathLine { x: 45; y: 81.5 }
+                        PathLine { x: 41.5; y: 85.5 }
+                        PathLine { x: 45; y: 89.5 }
+                        PathMove { x: 0.5; y: 45 }
+                        PathLine { x: 4.5; y: 48.5 }
+                        PathLine { x: 8.5; y: 45 }
+                        PathLine { x: 4.5; y: 41.5 }
+                        PathLine { x: 0.5; y: 45 }
+                    }
+                }
+                Shape {
+                    objectName: "aquaMythicArcanaSigilInner"
+                    x: 38 - width * 0.5
+                    y: 44 - height * 0.5
+                    width: 74; height: 74
+                    transformOrigin: Item.Center
+                    rotation: p * 240
+                    opacity: 0.36 + 0.18 * Math.cos(p * Math.PI * 2) + root.tapPulse * 0.25
+                    antialiasing: true; preferredRendererType: Shape.CurveRenderer
+                    ShapePath {
+                        fillColor: "transparent"
+                        strokeColor: Qt.alpha(cB, 0.85)
+                        strokeWidth: 1.0
+                        joinStyle: ShapePath.RoundJoin
+                        startX: 37; startY: 7
+                        PathLine { x: 63; y: 52 }
+                        PathLine { x: 11; y: 52 }
+                        PathLine { x: 37; y: 7 }
+                        PathMove { x: 37; y: 67 }
+                        PathLine { x: 63; y: 22 }
+                        PathLine { x: 11; y: 22 }
+                        PathLine { x: 37; y: 67 }
+                    }
+                }
+            }
         }
         Loader {
             id: rewardAuraLoader
@@ -637,6 +794,8 @@ Item {
                 itemId: root.equippedEffect
                 triggerSeq: root._effectTriggerSeq
                 burstOverride: root._effectBurstOverride
+                tierRankOverride: root._effectTierRankOverride
+                paletteOverride: root._effectPaletteOverride
                 visualOverride: root.effectVisualOverride
             }
             // Rounded vector fallback only for the software renderer or a shader

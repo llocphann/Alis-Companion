@@ -13,6 +13,9 @@ Item {
     property var visualOverride: null
     property string renderLayer: "front" // "back" | "front"
 
+    readonly property var catalogItem: Catalog.byId(itemId)
+    readonly property string itemTier: catalogItem ? String(catalogItem.tier || "common") : "common"
+    readonly property int tierRank: Math.max(1, Catalog.tierRank(itemTier) || 1)
     readonly property var visual: visualOverride ? visualOverride : Anchors.resolveCatalogVisual(Catalog, "clothes", itemId)
     readonly property string tpl: visual ? String(visual.template || "") : ""
     readonly property bool isBackOnly: tpl === "cape" || tpl === "wings"
@@ -27,13 +30,36 @@ Item {
     readonly property color c1: colors[1]
     readonly property color c2: colors[2]
     readonly property string pattern: String(visual?.pattern || "solid")
-    readonly property bool hasSparkle: Boolean(visual?.sparkle)
+    readonly property bool hasSparkle: tierRank >= 2 && (Boolean(visual?.sparkle) || tierRank >= 2)
 
     readonly property string character: String(body?.character || "aqua")
     readonly property var anchor: Anchors.anchorFor(character)
     readonly property bool motionEnabled: body?.motionEnabled ?? true
     readonly property bool effectsEnabled: body?.effectsEnabled ?? true
+    readonly property bool powerSaver: body?.powerSaverActive ?? false
     readonly property real shimmer: body?.shimmer ?? 0
+    readonly property real orbitPhase: body?.orbitPhase ?? 0
+    readonly property real hoverAmount: body?.hoverAmount ?? 0
+    readonly property real tapPulse: body?.tapPulse ?? 0
+    readonly property real thinkingBlend: body?.thinkingBlend ?? 0
+    readonly property color thinkingTint: body?.thinkingBubbleColor ?? c2
+    function _mixCol(a: color, b: color, t: real): color {
+        const w = Math.max(0, Math.min(1, t))
+        return Qt.rgba(a.r + (b.r - a.r) * w, a.g + (b.g - a.g) * w, a.b + (b.b - a.b) * w, a.a + (b.a - a.a) * w)
+    }
+    readonly property color tierAccentColor: {
+        if (tierRank >= 6 && effectsEnabled) {
+            const p = (orbitPhase * 3.0 + shimmer) * Math.PI * 2
+            const u = 0.5 + 0.5 * Math.sin(p)
+            return _mixCol(_mixCol(c2, c1, u), c0, 0.30 * (0.5 + 0.5 * Math.cos(p * 0.8)))
+        }
+        if (tierRank >= 4 && thinkingBlend > 0.01 && effectsEnabled) {
+            return _mixCol(c2, thinkingTint, thinkingBlend * 0.58)
+        }
+        return c2
+    }
+    readonly property real tierScaleBoost: (tierRank >= 2 && motionEnabled) ? (1.0 + hoverAmount * 0.035 + tapPulse * 0.065) : 1.0
+    readonly property real tierSwayDeg: (tierRank >= 3 && motionEnabled) ? Math.sin(shimmer * Math.PI * 2 + 0.4) * (tierRank >= 5 ? 2.6 : 1.5) : 0
 
     readonly property var neckPt: Anchors.projectPoint(body, anchor.neck)
     readonly property var bellyPt: Anchors.projectPoint(body, anchor.belly)
@@ -109,7 +135,8 @@ PathLine { x: cPat.cx; y: cPat.cy - 2.4 }
         x: root.backPt.x - width * 0.5
         y: root.backPt.y - height * 0.5
         width: 84; height: 64
-        scale: root.anchor.back.scale
+        scale: root.anchor.back.scale * root.tierScaleBoost
+        rotation: root.tierSwayDeg * 0.6
 
         // 1. Cape (billowing behind shoulders)
         Shape {
@@ -220,7 +247,8 @@ PathLine { x: 56; y: 12 }
         width: root.nw + 14
         height: 24
         transformOrigin: Item.Top
-        scale: root.anchor.neck.scale
+        scale: root.anchor.neck.scale * root.tierScaleBoost
+        rotation: root.tierSwayDeg * 0.75
 
         // Cape front clasps & cord
         Shape {
@@ -505,7 +533,7 @@ PathLine { x: neckHost.width * 0.5; y: 11.5 }
         width: root.bw + 12
         height: root.bh + 8
         transformOrigin: Item.Center
-        scale: root.anchor.belly.scale
+        scale: root.anchor.belly.scale * root.tierScaleBoost
 
         // 15. Vest
         Shape {
@@ -782,30 +810,37 @@ PathQuad { x: bellyHost.width - 7.5; y: bellyHost.height - 5.5; controlX: bellyH
         }
     }
 
-    // ==================== SPARKLE GLEAMS ====================
+    // ==================== TIER-SCALED SPARKLE GLEAMS & ESSENCE MOTES ====================
     Repeater {
-        model: (root.layerActive && root.renderLayer === "front" && root.hasSparkle && root.effectsEnabled) ? 3 : 0
+        model: (root.layerActive && root.renderLayer === "front" && root.tierRank >= 2 && root.effectsEnabled)
+            ? (root.powerSaver ? Math.min(2, root.tierRank) : (root.tierRank >= 6 ? 5 : root.tierRank >= 4 ? 4 : root.tierRank >= 3 ? 3 : 2))
+            : 0
         Shape {
             id: clothGleam
             required property int index
+            readonly property real ang: (root.tierRank >= 3 && root.motionEnabled)
+                ? ((root.orbitPhase * 1.8 + index / Math.max(1, root.tierRank >= 4 ? 4 : 3)) * Math.PI * 2 + 0.9)
+                : (index * 2.0 + 1.0)
             readonly property real pulse: root.motionEnabled ? (0.45 + 0.55 * Math.sin(root.shimmer * Math.PI * 4 + index * 2.0 + 1.0)) : 0.85
-            x: root.bellyPt.x - 16 + index * 16 - 3
-            y: root.neckPt.y + (index % 2) * 8 - 3
-            width: 6; height: 6
-            opacity: pulse
-            scale: 0.65 + pulse * 0.45
+            x: root.bellyPt.x + (root.tierRank >= 3 ? Math.cos(ang) * (18 + (root.tierRank >= 6 ? 4 : 0)) : (-14 + index * 28)) - width * 0.5
+            y: root.neckPt.y + (root.tierRank >= 3 ? (4 + Math.sin(ang) * 7) : ((index % 2) * 8)) - height * 0.5
+            width: root.tierRank >= 6 ? 7.6 : 6.4
+            height: width
+            opacity: Math.min(1.0, pulse * (root.tierRank === 2 ? (0.56 + root.hoverAmount * 0.35 + root.tapPulse * 0.42) : (0.78 + root.hoverAmount * 0.22 + root.tapPulse * 0.28)))
+            scale: 0.65 + pulse * 0.45 + root.tapPulse * 0.20
+            rotation: root.tierRank >= 6 && root.motionEnabled ? (root.orbitPhase * 360 * (index % 2 === 0 ? -1 : 1)) : 0
             antialiasing: true; preferredRendererType: Shape.CurveRenderer
             ShapePath {
-                strokeWidth: 0; fillColor: clothGleam.index % 2 === 0 ? "#fffbeb" : root.c2
-                startX: 3; startY: 0.3
-                PathLine { x: 3.7; y: 2.3 }
-PathLine { x: 5.7; y: 3 }
-                PathLine { x: 3.7; y: 3.7 }
-PathLine { x: 3; y: 5.7 }
-                PathLine { x: 2.3; y: 3.7 }
-PathLine { x: 0.3; y: 3 }
-                PathLine { x: 2.3; y: 2.3 }
-PathLine { x: 3; y: 0.3 }
+                strokeWidth: 0; fillColor: clothGleam.index % 2 === 0 ? "#fffbeb" : root.tierAccentColor
+                startX: clothGleam.width * 0.5; startY: 0.3
+                PathLine { x: clothGleam.width * 0.61; y: clothGleam.height * 0.39 }
+                PathLine { x: clothGleam.width - 0.3; y: clothGleam.height * 0.5 }
+                PathLine { x: clothGleam.width * 0.61; y: clothGleam.height * 0.61 }
+                PathLine { x: clothGleam.width * 0.5; y: clothGleam.height - 0.3 }
+                PathLine { x: clothGleam.width * 0.39; y: clothGleam.height * 0.61 }
+                PathLine { x: 0.3; y: clothGleam.height * 0.5 }
+                PathLine { x: clothGleam.width * 0.39; y: clothGleam.height * 0.39 }
+                PathLine { x: clothGleam.width * 0.5; y: 0.3 }
             }
         }
     }

@@ -173,6 +173,36 @@ Singleton {
         return "none"
     }
 
+    function highestEquippedWardrobeMeta(): var {
+        const slots = [
+            { cat: "accessory", id: root.equippedAccessory },
+            { cat: "clothes", id: root.equippedClothes },
+            { cat: "aura", id: root.equippedAura },
+            { cat: "effect", id: root.equippedEffect },
+            { cat: "behavior", id: root.equippedBehavior }
+        ]
+        let bestRank = 0
+        let best = null
+        for (let i = 0; i < slots.length; ++i) {
+            const raw = String(slots[i].id ?? "")
+            if (!raw || raw === "none") continue
+            const it = WardrobeCatalog.byId(raw)
+            if (!it) continue
+            const r = WardrobeCatalog.tierRank(it.tier)
+            if (r > bestRank) {
+                bestRank = r
+                best = it
+            }
+        }
+        return ({
+            rank: bestRank,
+            tier: best ? String(best.tier || "common") : "",
+            itemId: best ? String(best.id || "") : "",
+            itemName: best ? String(best.name || "") : "",
+            category: best ? String(best.category || "") : ""
+        })
+    }
+
     function isOwned(id): bool {
         const resolved = WardrobeCatalog.resolveId(id)
         return Boolean(resolved && root._ownedSet[resolved])

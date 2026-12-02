@@ -15,6 +15,9 @@ Item {
     property var visualOverride: null
     property string renderLayer: "head"
 
+    readonly property var catalogItem: Catalog.byId(itemId)
+    readonly property string itemTier: catalogItem ? String(catalogItem.tier || "common") : "common"
+    readonly property int tierRank: Math.max(1, Catalog.tierRank(itemTier) || 1)
     readonly property var visual: visualOverride ? visualOverride : Anchors.resolveCatalogVisual(Catalog, "accessory", itemId)
     readonly property string tpl: visual ? String(visual.template || "") : ""
     readonly property bool isFaceItem: Anchors.isFaceAccessory(tpl)
@@ -29,14 +32,41 @@ Item {
     readonly property color c1: colors[1]
     readonly property color c2: colors[2]
     readonly property string pattern: String(visual?.pattern || "solid")
-    readonly property bool hasSparkle: Boolean(visual?.sparkle)
+    readonly property bool hasSparkle: tierRank >= 2
     readonly property real itemScale: Math.max(0.65, Math.min(1.45, Number(visual?.scale ?? 1.0)))
 
     readonly property string character: String(body?.character || "aqua")
     readonly property var anchor: Anchors.anchorFor(character)
     readonly property bool motionEnabled: body?.motionEnabled ?? true
     readonly property bool effectsEnabled: body?.effectsEnabled ?? true
+    readonly property bool powerSaver: body?.powerSaverActive ?? false
     readonly property real shimmer: body?.shimmer ?? 0
+    readonly property real orbitPhase: body?.orbitPhase ?? 0
+    readonly property real hoverAmount: body?.hoverAmount ?? 0
+    readonly property real tapPulse: body?.tapPulse ?? 0
+    readonly property real thinkingBlend: body?.thinkingBlend ?? 0
+    readonly property color thinkingTint: body?.thinkingBubbleColor ?? c2
+    function _mixCol(a: color, b: color, t: real): color {
+        const w = Math.max(0, Math.min(1, t))
+        return Qt.rgba(a.r + (b.r - a.r) * w, a.g + (b.g - a.g) * w, a.b + (b.b - a.b) * w, a.a + (b.a - a.a) * w)
+    }
+    // Tier 6 (Mythic) prismatic accent cycling; Tier 4+ (Epic+) thinking resonance tint
+    readonly property color tierAccentColor: {
+        if (tierRank >= 6 && effectsEnabled) {
+            const p = (orbitPhase * 3.0 + shimmer) * Math.PI * 2
+            const u = 0.5 + 0.5 * Math.sin(p)
+            const v = 0.5 + 0.5 * Math.cos(p * 0.7)
+            return _mixCol(_mixCol(c2, c1, u), c0, v * 0.35)
+        }
+        if (tierRank >= 4 && thinkingBlend > 0.01 && effectsEnabled) {
+            return _mixCol(c2, thinkingTint, thinkingBlend * 0.60)
+        }
+        return c2
+    }
+    // Tier 2+: reactive hover/tap bounce; Tier 3+: gentle living secondary sway & float
+    readonly property real tierScaleBoost: (tierRank >= 2 && motionEnabled) ? (1.0 + hoverAmount * 0.045 + tapPulse * 0.085) : 1.0
+    readonly property real tierSwayDeg: (tierRank >= 3 && motionEnabled) ? Math.sin(shimmer * Math.PI * 2) * (tierRank >= 5 ? 3.2 : 2.0) : 0
+    readonly property real tierFloatY: (tierRank >= 3 && motionEnabled) ? Math.sin(shimmer * Math.PI * 2 + 0.7) * (tierRank >= 5 ? -1.4 : -0.8) : 0
 
     // Projected 3D head/ear/clip/halo anchor positions inside torso pixel space.
     readonly property var crownPt: Anchors.projectPoint(body, anchor.crown)
@@ -123,12 +153,12 @@ Item {
         id: crownHost
         visible: root.activeVisual && !root.isFaceItem && !["tiara", "headband", "beanie", "cap", "flower_crown", "cat_ears", "bunny_ears", "horns", "halo", "headphones", "hairclip", "bow"].includes(root.tpl)
         x: root.crownPt.x - width * 0.5
-        y: root.crownPt.y - height + 4.5
+        y: root.crownPt.y - height + 4.5 + root.tierFloatY
         width: 44
         height: 28
         transformOrigin: Item.Bottom
-        scale: root.anchor.crown.scale * root.itemScale
-        rotation: root.anchor.crown.tilt
+        scale: root.anchor.crown.scale * root.itemScale * root.tierScaleBoost
+        rotation: root.anchor.crown.tilt + root.tierSwayDeg
 
         // 1. Crown
         Shape {
@@ -488,11 +518,12 @@ Item {
         visible: root.activeVisual && ["tiara", "headband", "beanie", "cap", "flower_crown", "cat_ears", "bunny_ears", "horns"].includes(root.tpl)
         readonly property real bw: root.anchor.brow.width
         x: root.browPt.x - width * 0.5
-        y: root.browPt.y - height * 0.65
+        y: root.browPt.y - height * 0.65 + root.tierFloatY * 0.6
         width: bw + 12
         height: 26
         transformOrigin: Item.Bottom
-        scale: root.anchor.brow.scale * root.itemScale
+        scale: root.anchor.brow.scale * root.itemScale * root.tierScaleBoost
+        rotation: root.tierSwayDeg * 0.65
 
         // 2. Tiara (perched on forehead band cleanly clear of spouts and dorsal fins)
         Shape {
@@ -851,7 +882,7 @@ PathLine { x: 10; y: 9.5 }
         visible: root.activeVisual && root.isFaceItem
         anchors.fill: parent
         transformOrigin: Item.Center
-        scale: root.itemScale
+        scale: root.itemScale * (1.0 + (root.tierScaleBoost - 1.0) * 0.55)
 
         // 25. Glasses (clear cute round frames)
         Shape {
@@ -1104,34 +1135,73 @@ PathLine { x: 30; y: 4.5 }
         }
     }
 
-    // ==================== SPARKLE GLEAMS ====================
+    // ==================== TIER 4+ THINKING RESONANCE / TIER 5+ CREST HALO ====================
+    Shape {
+        id: accTierHalo
+        objectName: "wardrobeAccessoryTierHalo"
+        visible: root.activeVisual && root.effectsEnabled && !root.powerSaver && !root.isFaceItem
+            && (root.tierRank >= 5 || (root.tierRank >= 4 && root.thinkingBlend > 0.02))
+        readonly property real haloPulse: root.motionEnabled ? (0.5 + 0.5 * Math.sin((root.shimmer + root.orbitPhase) * Math.PI * 2)) : 0.7
+        x: root.crownPt.x - width * 0.5
+        y: root.crownPt.y - 16 + root.tierFloatY - height * 0.5
+        width: root.tierRank >= 6 ? 46 : 36
+        height: root.tierRank >= 6 ? 16 : 12
+        opacity: (root.tierRank >= 5 ? (0.34 + 0.30 * haloPulse) : (root.thinkingBlend * 0.65))
+            * (1.0 + root.hoverAmount * 0.25 + root.tapPulse * 0.35)
+        antialiasing: true
+        preferredRendererType: Shape.CurveRenderer
+        ShapePath {
+            fillColor: "transparent"
+            strokeColor: root.tierAccentColor
+            strokeWidth: root.tierRank >= 6 ? 1.5 : 1.1
+            startX: 2; startY: accTierHalo.height * 0.5
+            PathArc { x: accTierHalo.width - 2; y: accTierHalo.height * 0.5; radiusX: (accTierHalo.width - 4) * 0.5; radiusY: (accTierHalo.height - 2) * 0.5 }
+            PathArc { x: 2; y: accTierHalo.height * 0.5; radiusX: (accTierHalo.width - 4) * 0.5; radiusY: (accTierHalo.height - 2) * 0.5 }
+        }
+    }
+
+    // ==================== TIER-SCALED SPARKLE GLEAMS & ESSENCE MOTES ====================
+    // Tier 1 (Common): 0 gleams (clean skin variant only)
+    // Tier 2 (Uncommon): 2 hover-reactive gleams
+    // Tier 3 (Rare): 3 drifting essence motes
+    // Tier 4-5 (Epic/Legendary): 4-5 resonance motes; Tier 6 (Mythic): 5 prismatic star runes
     Repeater {
-        model: (root.activeVisual && root.hasSparkle && root.effectsEnabled) ? 3 : 0
+        model: (root.activeVisual && root.tierRank >= 2 && root.effectsEnabled)
+            ? (root.powerSaver ? Math.min(2, root.tierRank) : (root.tierRank >= 6 ? 5 : root.tierRank >= 4 ? 4 : root.tierRank >= 3 ? 3 : 2))
+            : 0
         Shape {
             id: sparkleGleam
             required property int index
+            readonly property real ang: (root.tierRank >= 3 && root.motionEnabled)
+                ? ((root.orbitPhase * 2.0 + index / Math.max(1, root.tierRank >= 4 ? 4 : 3)) * Math.PI * 2)
+                : (index * 2.1)
             readonly property var pt: root.isFaceItem
-                ? ({ x: 18 + index * 20, y: root.eyeY - 10 + (index % 2) * 14 })
+                ? ({ x: 18 + (index % 3) * 20, y: root.eyeY - 10 + (index % 2) * 14 })
                 : (root.tpl === "hairclip" || root.tpl === "bow"
-                    ? ({ x: root.clipPt.x - 6 + index * 6, y: root.clipPt.y - 6 + (index % 2) * 8 })
-                    : ({ x: root.crownPt.x - 14 + index * 14, y: root.crownPt.y - 16 + (index % 2) * 8 }))
+                    ? ({ x: root.clipPt.x - 6 + (index % 3) * 6 + (root.tierRank >= 3 ? Math.cos(ang) * 4 : 0),
+                         y: root.clipPt.y - 6 + (index % 2) * 8 + (root.tierRank >= 3 ? Math.sin(ang) * 3 : 0) })
+                    : ({ x: root.crownPt.x + (root.tierRank >= 3 ? Math.cos(ang) * (16 + (root.tierRank >= 6 ? 5 : 0)) : (-12 + index * 24)),
+                         y: root.crownPt.y - 14 + root.tierFloatY + (root.tierRank >= 3 ? Math.sin(ang) * 6 : (index % 2) * 6) }))
             readonly property real pulse: root.motionEnabled ? (0.45 + 0.55 * Math.sin(root.shimmer * Math.PI * 4 + index * 2.1)) : 0.85
-            x: pt.x - 3.5; y: pt.y - 3.5
-            width: 7; height: 7
-            opacity: pulse
-            scale: 0.65 + pulse * 0.45
+            x: pt.x - width * 0.5; y: pt.y - height * 0.5
+            width: root.tierRank >= 6 ? 8.5 : (root.tierRank >= 5 ? 7.8 : 7.0)
+            height: width
+            opacity: Math.min(1.0, pulse * (root.tierRank === 2 ? (0.58 + root.hoverAmount * 0.35 + root.tapPulse * 0.42) : (0.78 + root.hoverAmount * 0.22 + root.tapPulse * 0.28)))
+            scale: 0.65 + pulse * 0.45 + root.tapPulse * 0.22
+            rotation: root.tierRank >= 6 && root.motionEnabled ? (root.orbitPhase * 360 * (index % 2 === 0 ? 1 : -1)) : 0
             antialiasing: true; preferredRendererType: Shape.CurveRenderer
             ShapePath {
-                strokeWidth: 0; fillColor: sparkleGleam.index % 2 === 0 ? "#fffbeb" : root.c2
-                startX: 3.5; startY: 0.4
-                PathLine { x: 4.3; y: 2.7 }
-PathLine { x: 6.6; y: 3.5 }
-                PathLine { x: 4.3; y: 4.3 }
-PathLine { x: 3.5; y: 6.6 }
-                PathLine { x: 2.7; y: 4.3 }
-PathLine { x: 0.4; y: 3.5 }
-                PathLine { x: 2.7; y: 2.7 }
-PathLine { x: 3.5; y: 0.4 }
+                strokeWidth: 0
+                fillColor: sparkleGleam.index % 2 === 0 ? "#fffbeb" : root.tierAccentColor
+                startX: sparkleGleam.width * 0.5; startY: 0.4
+                PathLine { x: sparkleGleam.width * 0.61; y: sparkleGleam.height * 0.39 }
+                PathLine { x: sparkleGleam.width - 0.4; y: sparkleGleam.height * 0.5 }
+                PathLine { x: sparkleGleam.width * 0.61; y: sparkleGleam.height * 0.61 }
+                PathLine { x: sparkleGleam.width * 0.5; y: sparkleGleam.height - 0.4 }
+                PathLine { x: sparkleGleam.width * 0.39; y: sparkleGleam.height * 0.61 }
+                PathLine { x: 0.4; y: sparkleGleam.height * 0.5 }
+                PathLine { x: sparkleGleam.width * 0.39; y: sparkleGleam.height * 0.39 }
+                PathLine { x: sparkleGleam.width * 0.5; y: 0.4 }
             }
         }
     }

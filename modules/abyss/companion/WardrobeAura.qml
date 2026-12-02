@@ -13,6 +13,9 @@ Item {
     property var visualOverride: null
     property string renderLayer: "back" // "back" | "front"
 
+    readonly property var catalogItem: Catalog.byId(itemId)
+    readonly property string itemTier: catalogItem ? String(catalogItem.tier || "common") : "common"
+    readonly property int tierRank: Math.max(1, Catalog.tierRank(itemTier) || 1)
     readonly property var visual: visualOverride ? visualOverride : Anchors.resolveCatalogVisual(Catalog, "aura", itemId)
     readonly property string particleKind: visual ? String(visual.particle || "") : ""
     readonly property string motionKind: visual ? String(visual.motion || "orbit") : "orbit"
@@ -26,6 +29,27 @@ Item {
     readonly property color c0: colors[0]
     readonly property color c1: colors[1]
     readonly property color c2: colors[2]
+    readonly property real hoverAmount: body?.hoverAmount ?? 0
+    readonly property real tapPulse: body?.tapPulse ?? 0
+    readonly property real thinkingBlend: body?.thinkingBlend ?? 0
+    readonly property color thinkingTint: body?.thinkingBubbleColor ?? c0
+    function _mixCol(a: color, b: color, t: real): color {
+        const w = Math.max(0, Math.min(1, t))
+        return Qt.rgba(a.r + (b.r - a.r) * w, a.g + (b.g - a.g) * w, a.b + (b.b - a.b) * w, a.a + (b.a - a.a) * w)
+    }
+    readonly property color dynamicC0: {
+        let base = c0
+        if (tierRank >= 6) {
+            const u = 0.5 + 0.5 * Math.sin(phase * Math.PI * 4)
+            base = _mixCol(c0, c1, u * 0.65)
+        }
+        if (tierRank >= 4 && thinkingBlend > 0.01) {
+            base = _mixCol(base, thinkingTint, thinkingBlend * 0.45)
+        }
+        return base
+    }
+    readonly property color dynamicC1: tierRank >= 6 ? _mixCol(c1, c2, 0.5 + 0.5 * Math.cos(phase * Math.PI * 4)) : c1
+    readonly property real tierReactiveBoost: tierRank >= 2 ? (1.0 + hoverAmount * 0.18 + tapPulse * 0.28) : 1.0
 
     readonly property int rawCount: Math.max(4, Math.min(14, Math.round(Number(visual?.count ?? 8))))
     readonly property bool powerSaver: body?.powerSaverActive ?? false
@@ -52,7 +76,7 @@ Item {
         y: root.anchor.auraY - height * 0.5
         width: 84 + root.glowAmount * 14
         height: width
-        opacity: root.blend * (0.28 + root.glowAmount * 0.36) * (0.85 + 0.15 * Math.sin(root.phase * Math.PI * 2))
+        opacity: Math.min(1.0, root.blend * (0.28 + root.glowAmount * 0.36) * (0.85 + 0.15 * Math.sin(root.phase * Math.PI * 2)) * root.tierReactiveBoost)
         antialiasing: true
         preferredRendererType: Shape.CurveRenderer
         ShapePath {
@@ -60,8 +84,8 @@ Item {
             fillGradient: RadialGradient {
                 centerX: auraGlowShape.width * 0.5; centerY: auraGlowShape.height * 0.5; centerRadius: auraGlowShape.width * 0.5
                 focalX: centerX; focalY: centerY
-                GradientStop { position: 0.0; color: Qt.alpha(root.c0, 0.45) }
-                GradientStop { position: 0.55; color: Qt.alpha(root.c1, 0.22) }
+                GradientStop { position: 0.0; color: Qt.alpha(root.dynamicC0, root.tierRank >= 5 ? 0.55 : 0.45) }
+                GradientStop { position: 0.55; color: Qt.alpha(root.dynamicC1, root.tierRank >= 5 ? 0.28 : 0.22) }
                 GradientStop { position: 1.0; color: "transparent" }
             }
             startX: 0; startY: auraGlowShape.height * 0.5
@@ -70,27 +94,120 @@ Item {
         }
     }
 
-    // Pulse / Halo ring accent when motion is pulse or halo_ring
+    // Pulse / Halo ring accent (motion pulse/halo_ring OR Tier 3+ Rare harmonic halo)
     Shape {
         id: auraRingShape
         objectName: "wardrobeAuraRingShape"
-        visible: root.activeVisual && root.isBack && (root.motionKind === "pulse" || root.motionKind === "halo_ring")
+        visible: root.activeVisual && root.isBack && (root.motionKind === "pulse" || root.motionKind === "halo_ring" || (root.tierRank >= 3 && !root.powerSaver))
         readonly property real ringPulse: 0.5 + 0.5 * Math.sin(root.phase * Math.PI * 2)
         x: 38 - width * 0.5
         y: (root.motionKind === "halo_ring" ? (46.14 - root.anchor.crown.y - 4) : root.anchor.auraY) - height * 0.5
         width: root.motionKind === "halo_ring" ? 56 : 68
         height: root.motionKind === "halo_ring" ? 16 : 68
         transformOrigin: Item.Center
-        scale: root.motionKind === "pulse" ? ((62 + ringPulse * 12) / 68) : 1.0
-        opacity: root.blend * (0.30 + 0.35 * ringPulse)
+        scale: (root.motionKind === "pulse" || root.tierRank >= 3) ? ((62 + ringPulse * 12) / 68) : 1.0
+        opacity: Math.min(1.0, root.blend * (root.motionKind === "pulse" || root.motionKind === "halo_ring" ? (0.30 + 0.35 * ringPulse) : (0.18 + 0.22 * ringPulse)) * root.tierReactiveBoost)
         antialiasing: true; preferredRendererType: Shape.CurveRenderer
         ShapePath {
             fillColor: "transparent"
-            strokeColor: root.c0
-            strokeWidth: root.motionKind === "halo_ring" ? 1.8 : 1.5
+            strokeColor: root.dynamicC0
+            strokeWidth: root.motionKind === "halo_ring" ? 1.8 : (root.tierRank >= 5 ? 1.7 : 1.35)
             startX: 0; startY: auraRingShape.height * 0.5
             PathArc { x: auraRingShape.width; y: auraRingShape.height * 0.5; radiusX: auraRingShape.width * 0.5; radiusY: auraRingShape.height * 0.5 }
             PathArc { x: 0; y: auraRingShape.height * 0.5; radiusX: auraRingShape.width * 0.5; radiusY: auraRingShape.height * 0.5 }
+        }
+    }
+
+    // Tier 4+ (Epic+) Dual Counter-Orbiting Filaments & Tier 5+ (Legendary+) Rotating Filigree Crest
+    Shape {
+        id: auraTierCrestShape
+        objectName: "wardrobeAuraTierCrestShape"
+        visible: root.activeVisual && root.isBack && root.tierRank >= 4 && !root.powerSaver && root.qualityLevel > 0
+        x: 38 - width * 0.5
+        y: root.anchor.auraY - height * 0.5
+        width: root.tierRank >= 6 ? 86 : 76
+        height: width
+        transformOrigin: Item.Center
+        rotation: root.phase * (root.tierRank >= 6 ? 360 : 180)
+        opacity: Math.min(1.0, root.blend * (root.tierRank >= 6 ? 0.62 : (root.tierRank >= 5 ? 0.48 : 0.34)) * root.tierReactiveBoost)
+        antialiasing: true
+        preferredRendererType: Shape.CurveRenderer
+        // Epic+ twin orbital arc filaments
+        ShapePath {
+            fillColor: "transparent"
+            strokeColor: root.dynamicC1
+            strokeWidth: root.tierRank >= 6 ? 1.5 : 1.15
+            capStyle: ShapePath.RoundCap
+            startX: auraTierCrestShape.width * 0.14; startY: auraTierCrestShape.height * 0.5
+            PathArc { x: auraTierCrestShape.width * 0.5; y: auraTierCrestShape.height * 0.14; radiusX: auraTierCrestShape.width * 0.36; radiusY: auraTierCrestShape.height * 0.36 }
+            PathMove { x: auraTierCrestShape.width * 0.86; y: auraTierCrestShape.height * 0.5 }
+            PathArc { x: auraTierCrestShape.width * 0.5; y: auraTierCrestShape.height * 0.86; radiusX: auraTierCrestShape.width * 0.36; radiusY: auraTierCrestShape.height * 0.36 }
+        }
+        // Legendary+ 6-point sacred star filigree
+        ShapePath {
+            fillColor: "transparent"
+            strokeColor: root.tierRank >= 5 ? Qt.alpha(root.dynamicC0, 0.78) : "transparent"
+            strokeWidth: 1.05
+            joinStyle: ShapePath.RoundJoin
+            startX: auraTierCrestShape.width * 0.5; startY: auraTierCrestShape.height * 0.12
+            PathLine { x: auraTierCrestShape.width * 0.83; y: auraTierCrestShape.height * 0.69 }
+            PathLine { x: auraTierCrestShape.width * 0.17; y: auraTierCrestShape.height * 0.69 }
+            PathLine { x: auraTierCrestShape.width * 0.5; y: auraTierCrestShape.height * 0.12 }
+            PathMove { x: auraTierCrestShape.width * 0.5; y: auraTierCrestShape.height * 0.88 }
+            PathLine { x: auraTierCrestShape.width * 0.83; y: auraTierCrestShape.height * 0.31 }
+            PathLine { x: auraTierCrestShape.width * 0.17; y: auraTierCrestShape.height * 0.31 }
+            PathLine { x: auraTierCrestShape.width * 0.5; y: auraTierCrestShape.height * 0.88 }
+        }
+    }
+
+    // Tier 6 (Mythic) Counter-Rotating Outer Astral Sigil & Cardinal Runic Diamonds
+    Shape {
+        id: auraMythicOuterSigil
+        objectName: "wardrobeAuraMythicSigil"
+        visible: root.activeVisual && root.isBack && root.tierRank >= 6 && !root.powerSaver && root.qualityLevel > 0
+        x: 38 - width * 0.5
+        y: root.anchor.auraY - height * 0.5
+        width: 92
+        height: 92
+        transformOrigin: Item.Center
+        rotation: -root.phase * 240
+        opacity: Math.min(1.0, root.blend * (0.48 + 0.24 * Math.sin(root.phase * Math.PI * 4)) * root.tierReactiveBoost)
+        antialiasing: true
+        preferredRendererType: Shape.CurveRenderer
+        ShapePath {
+            fillColor: "transparent"
+            strokeColor: root.dynamicC1
+            strokeWidth: 1.1
+            strokeStyle: ShapePath.DashLine
+            dashPattern: [5, 5]
+            startX: 4; startY: 46
+            PathArc { x: 88; y: 46; radiusX: 42; radiusY: 42 }
+            PathArc { x: 4; y: 46; radiusX: 42; radiusY: 42 }
+        }
+        ShapePath {
+            strokeWidth: 0
+            fillColor: root.c2
+            // Top, right, bottom, left cardinal diamond runes
+            startX: 46; startY: 0.5
+            PathLine { x: 49.5; y: 4.5 }
+            PathLine { x: 46; y: 8.5 }
+            PathLine { x: 42.5; y: 4.5 }
+            PathLine { x: 46; y: 0.5 }
+            PathMove { x: 91.5; y: 46 }
+            PathLine { x: 87.5; y: 49.5 }
+            PathLine { x: 83.5; y: 46 }
+            PathLine { x: 87.5; y: 42.5 }
+            PathLine { x: 91.5; y: 46 }
+            PathMove { x: 46; y: 91.5 }
+            PathLine { x: 49.5; y: 87.5 }
+            PathLine { x: 46; y: 83.5 }
+            PathLine { x: 42.5; y: 87.5 }
+            PathLine { x: 46; y: 91.5 }
+            PathMove { x: 0.5; y: 46 }
+            PathLine { x: 4.5; y: 49.5 }
+            PathLine { x: 8.5; y: 46 }
+            PathLine { x: 4.5; y: 42.5 }
+            PathLine { x: 0.5; y: 46 }
         }
     }
 

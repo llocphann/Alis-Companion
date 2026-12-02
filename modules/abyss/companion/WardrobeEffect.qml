@@ -13,6 +13,8 @@ Item {
     property int triggerSeq: 0
     property string burstOverride: ""
     property var visualOverride: null
+    property int tierRankOverride: 0
+    property var paletteOverride: null
     property real originX: 38
     property real originY: 46
 
@@ -22,6 +24,14 @@ Item {
     property bool _boostLevelUp: false
 
     readonly property bool effectsEnabled: (body?.effectsEnabled ?? true) && (body?.motionEnabled ?? true)
+    readonly property var resolvedCatalogItem: {
+        if (burstOverride !== "" && burstOverride !== "heart" && burstOverride !== "confetti" && burstOverride !== "levelup") {
+            const byOv = Catalog.byId(burstOverride)
+            if (byOv) return byOv
+        }
+        return Catalog.byId(itemId)
+    }
+    readonly property int tierRank: Math.max(1, tierRankOverride > 0 ? tierRankOverride : (resolvedCatalogItem ? (Catalog.tierRank(resolvedCatalogItem.tier) || 1) : 1))
     readonly property var resolvedVisual: {
         if (visualOverride) return visualOverride
         if (burstOverride !== "" && burstOverride !== "heart" && burstOverride !== "confetti" && burstOverride !== "levelup") {
@@ -32,12 +42,13 @@ Item {
         return Anchors.resolveCatalogVisual(Catalog, "effect", burstOverride || "hearts")
     }
     readonly property string burstKind: resolvedVisual ? String(resolvedVisual.burst || "hearts") : "hearts"
-    readonly property bool hasRing: Boolean(resolvedVisual?.ring) || _boostLevelUp
+    readonly property bool hasRing: Boolean(resolvedVisual?.ring) || _boostLevelUp || tierRank >= 4
     readonly property int baseCount: Math.max(6, Math.min(24, Math.round(Number(resolvedVisual?.count ?? 12))))
+    readonly property int tierBonusCount: tierRank >= 6 ? 6 : (tierRank >= 5 ? 4 : (tierRank >= 4 ? 2 : 0))
     readonly property int effectiveCount: !playing || !effectsEnabled ? 0
-        : (body?.powerSaverActive ? Math.max(5, Math.round(baseCount * 0.6)) : baseCount) + (_boostLevelUp ? 4 : 0)
-    readonly property var colors: Anchors.normalizeColors(resolvedVisual?.colors, ["#fde047", "#38bdf8", "#fb7185"])
-    readonly property int durationMs: Math.max(700, Math.min(1600, Math.round(Number(resolvedVisual?.duration ?? 1100)) + (_boostLevelUp ? 250 : 0)))
+        : (body?.powerSaverActive ? Math.max(5, Math.round(baseCount * 0.6)) : Math.min(28, baseCount + tierBonusCount)) + (_boostLevelUp ? 4 : 0)
+    readonly property var colors: Anchors.normalizeColors(paletteOverride ? paletteOverride : resolvedVisual?.colors, ["#fde047", "#38bdf8", "#fb7185"])
+    readonly property int durationMs: Math.max(700, Math.min(1850, Math.round(Number(resolvedVisual?.duration ?? 1100)) + (_boostLevelUp ? 250 : 0) + (tierRank >= 6 ? 220 : (tierRank >= 5 ? 120 : 0))))
     readonly property real gravity: Math.max(-1.0, Math.min(1.0, Number(resolvedVisual?.gravity ?? 0.1)))
 
     visible: playing && effectsEnabled
@@ -90,9 +101,53 @@ Item {
         }
     }
 
-    // Expanding shockwave / ripple / rainbow rings
+    // Tier 3+ (Rare+) Ignition Core Flash Bloom & Tier 5+ (Legendary/Mythic) Rotating Starburst Crest
+    Shape {
+        id: tierFlashCore
+        objectName: "wardrobeEffectTierCore"
+        visible: root.playing && root.effectsEnabled && root.tierRank >= 3 && root.phase < 0.55
+        readonly property real ft: Math.min(1, root.phase / 0.55)
+        width: (root.tierRank >= 6 ? 54 : (root.tierRank >= 5 ? 44 : 28)) * (0.45 + 0.85 * ft)
+        height: width
+        x: root.originX - width * 0.5
+        y: root.originY - height * 0.5
+        rotation: root.tierRank >= 5 ? (ft * (root.tierRank >= 6 ? 180 : 90)) : 0
+        opacity: Math.sin(ft * Math.PI) * (root.tierRank >= 6 ? 0.90 : 0.72)
+        antialiasing: true
+        preferredRendererType: Shape.CurveRenderer
+        // Radiant core bloom
+        ShapePath {
+            strokeWidth: 0
+            fillGradient: RadialGradient {
+                centerX: tierFlashCore.width * 0.5; centerY: tierFlashCore.height * 0.5; centerRadius: tierFlashCore.width * 0.5
+                focalX: centerX; focalY: centerY
+                GradientStop { position: 0.0; color: Qt.alpha("#ffffff", 0.85) }
+                GradientStop { position: 0.45; color: Qt.alpha(root.colors[0], 0.52) }
+                GradientStop { position: 1.0; color: "transparent" }
+            }
+            startX: 0; startY: tierFlashCore.height * 0.5
+            PathArc { x: tierFlashCore.width; y: tierFlashCore.height * 0.5; radiusX: tierFlashCore.width * 0.5; radiusY: tierFlashCore.height * 0.5 }
+            PathArc { x: 0; y: tierFlashCore.height * 0.5; radiusX: tierFlashCore.width * 0.5; radiusY: tierFlashCore.height * 0.5 }
+        }
+        // Tier 5+ (Legendary/Mythic) 4-point radiant starburst cross
+        ShapePath {
+            strokeWidth: 0
+            fillColor: root.tierRank >= 5 ? Qt.alpha(root.colors[2], 0.82) : "transparent"
+            startX: tierFlashCore.width * 0.5; startY: 1
+            PathLine { x: tierFlashCore.width * 0.57; y: tierFlashCore.height * 0.43 }
+            PathLine { x: tierFlashCore.width - 1; y: tierFlashCore.height * 0.5 }
+            PathLine { x: tierFlashCore.width * 0.57; y: tierFlashCore.height * 0.57 }
+            PathLine { x: tierFlashCore.width * 0.5; y: tierFlashCore.height - 1 }
+            PathLine { x: tierFlashCore.width * 0.43; y: tierFlashCore.height * 0.57 }
+            PathLine { x: 1; y: tierFlashCore.height * 0.5 }
+            PathLine { x: tierFlashCore.width * 0.43; y: tierFlashCore.height * 0.43 }
+            PathLine { x: tierFlashCore.width * 0.5; y: 1 }
+        }
+    }
+
+    // Expanding shockwave / ripple / rainbow / Mythic multi-wave rings
     Repeater {
-        model: (root.playing && root.effectsEnabled && root.hasRing) ? (root.burstKind === "rainbow" ? 4 : root.burstKind === "ripples" ? 3 : 2) : 0
+        model: (root.playing && root.effectsEnabled && root.hasRing) ? (root.burstKind === "rainbow" ? 4 : (root.burstKind === "ripples" || root.tierRank >= 6) ? 3 : 2) : 0
         Shape {
             id: ringShape
             required property int index

@@ -817,6 +817,8 @@ def _build_contextual_fallback_remark(
     language: str = "en",
     character: str = "aqua",
     gamification_summary: str = "",
+    wardrobe_tier: str = "",
+    wardrobe_item: str = "",
 ) -> tuple[str, str]:
     """Zero-model-load, anti-repetitive, character-aware conversational remark."""
     app_raw = str(clean_ctx.get("focusedApp") or "").strip()
@@ -854,6 +856,34 @@ def _build_contextual_fallback_remark(
     pretty_app = re.sub(r"^(?:org|com|io|dev|net)\.(?:[^.]+\.)?", "", app_raw, flags=re.I).replace("-", " ").replace("_", " ").strip().title()
 
     candidates: list[tuple[str, str]] = []
+    wt = str(wardrobe_tier or "").strip().lower()
+    wi = str(wardrobe_item or "").strip()[:48]
+    if wt == "mythic":
+        if use_vi:
+            label = f"với {wi}" if wi else "trong hình thái Mythic"
+            candidates.extend([
+                (f"Vòng ấn tinh tú {label} đang ngân vang — nhịp làm việc hôm nay thật sự đẳng cấp.", "excited"),
+                (f"Ánh lăng kính {label} đã sẵn sàng, cứ mở lối đi rồi {char_label} giữ nhịp cùng bạn.", "happy"),
+            ])
+        else:
+            label = f"in {wi}" if wi else "in Mythic Arcana form"
+            candidates.extend([
+                (f"Astral sigils humming {label} — your focus energy feels truly transcendent right now.", "excited"),
+                (f"Prismatic aura locked {label}; lead the way and {char_label} will keep the cosmos steady.", "happy"),
+            ])
+    elif wt == "legendary":
+        if use_vi:
+            label = f"cùng {wi}" if wi else "trong bộ Legendary"
+            candidates.extend([
+                (f"Hào quang {label} sáng rõ hẳn lên khi thấy bạn vào guồng tập trung.", "happy"),
+                (f"Sẵn sàng đồng hành {label} — thêm một bước nữa là trọn vẹn chuỗi hôm nay.", "excited"),
+            ])
+        else:
+            label = f"with {wi}" if wi else "in Legendary gear"
+            candidates.extend([
+                (f"Legendary crest glowing brighter {label} — you are cruising through this stretch.", "happy"),
+                (f"Standing by {label}; one more clean push and this session is golden.", "excited"),
+            ])
     if use_vi:
         if pomodoro:
             candidates.extend([
@@ -1190,6 +1220,8 @@ def generate_mascot_commentary(payload: dict) -> dict:
     if char_key not in _CHARACTER_VOICES:
         char_key = "aqua"
     char_name, char_trait = _CHARACTER_VOICES[char_key]
+    wardrobe_tier = str(req.get("wardrobeTier") or "").strip().lower()
+    wardrobe_item = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", str(req.get("wardrobeItemName") or "")).split())[:60]
     recent_chips = [str(c).strip() for c in (req.get("recentActionChips") or []) if str(c or "").strip()]
 
     def _fallback_or_skip(reason: str) -> dict:
@@ -1202,6 +1234,8 @@ def generate_mascot_commentary(payload: dict) -> dict:
             language=lang,
             character=char_key,
             gamification_summary=gam_summary,
+            wardrobe_tier=wardrobe_tier,
+            wardrobe_item=wardrobe_item,
         )
         if not fb_remark:
             return _skipped(reason)
@@ -1323,8 +1357,17 @@ def generate_mascot_commentary(payload: dict) -> dict:
                 schema_hint = '{"remark": "...", "expression": "calm|happy|curious|sleepy|excited|working"}'
                 max_tok = 60
 
+            wardrobe_flavor = ""
+            if wardrobe_tier == "mythic":
+                wardrobe_flavor = (
+                    f" You are currently transformed in your Mythic Arcana skin ({wardrobe_item or 'Mythic Form'}), so weave a subtle touch of mythic/celestial poise into your voice."
+                )
+            elif wardrobe_tier == "legendary":
+                wardrobe_flavor = (
+                    f" You are currently wearing your Legendary signature gear ({wardrobe_item or 'Legendary Gear'}), bringing a subtle confident flourish to your remark."
+                )
             sys_msg = (
-                f"You are {char_name}, a tiny translucent desktop companion mascot sitting quietly at the screen edge ({char_trait}). "
+                f"You are {char_name}, a tiny translucent desktop companion mascot sitting quietly at the screen edge ({char_trait}).{wardrobe_flavor} "
                 f"Creative angle for THIS remark ({angle_name}): {angle_instruction}{novelty_nudge} "
                 f"Say ONE short, spontaneous, {tone_hint} remark (9-22 words max) in a natural human conversational tone. {lang_rule} "
                 "Be genuinely varied and specific; avoid generic clichés like 'Deep in...', 'Focused on...', 'Keep up the good work'. "

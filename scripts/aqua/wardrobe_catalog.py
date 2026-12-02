@@ -19,12 +19,78 @@ from pathlib import Path
 from typing import Any
 
 TIERS: list[dict[str, Any]] = [
-    {"id": "common", "label": "Common", "color": "#9ca3af", "minLevel": 1, "priceMin": 10, "priceMax": 20},
-    {"id": "uncommon", "label": "Uncommon", "color": "#34d399", "minLevel": 3, "priceMin": 25, "priceMax": 40},
-    {"id": "rare", "label": "Rare", "color": "#38bdf8", "minLevel": 6, "priceMin": 50, "priceMax": 80},
-    {"id": "epic", "label": "Epic", "color": "#a78bfa", "minLevel": 10, "priceMin": 100, "priceMax": 150},
-    {"id": "legendary", "label": "Legendary", "color": "#fbbf24", "minLevel": 15, "priceMin": 200, "priceMax": 300},
-    {"id": "mythic", "label": "Mythic", "color": "#f472b6", "minLevel": 20, "priceMin": 400, "priceMax": 600},
+    {
+        "id": "common",
+        "label": "Common",
+        "rank": 1,
+        "color": "#9ca3af",
+        "perkIcon": "style",
+        "tagline": "Classic Skin Variants",
+        "perks": ["Clean skin & silhouette variant", "Curated color & pattern finish"],
+        "minLevel": 1,
+        "priceMin": 10,
+        "priceMax": 20,
+    },
+    {
+        "id": "uncommon",
+        "label": "Uncommon",
+        "rank": 2,
+        "color": "#34d399",
+        "perkIcon": "flare",
+        "tagline": "Shimmer & Hover Glint",
+        "perks": ["Luminous shimmer finish", "Hover & tap specular pulse"],
+        "minLevel": 3,
+        "priceMin": 25,
+        "priceMax": 40,
+    },
+    {
+        "id": "rare",
+        "label": "Rare",
+        "rank": 3,
+        "color": "#38bdf8",
+        "perkIcon": "auto_fix_high",
+        "tagline": "Living Motion & Motes",
+        "perks": ["Living sway & secondary physics", "Floating essence motes", "Harmonic aura halo"],
+        "minLevel": 6,
+        "priceMin": 50,
+        "priceMax": 80,
+    },
+    {
+        "id": "epic",
+        "label": "Epic",
+        "rank": 4,
+        "color": "#a78bfa",
+        "perkIcon": "bolt",
+        "tagline": "Tap Burst & Resonance",
+        "perks": ["Themed tap micro-burst", "AI thinking-state resonance", "Dual-layer orbital filaments"],
+        "minLevel": 10,
+        "priceMin": 100,
+        "priceMax": 150,
+    },
+    {
+        "id": "legendary",
+        "label": "Legendary",
+        "rank": 5,
+        "color": "#fbbf24",
+        "perkIcon": "workspace_premium",
+        "tagline": "Theme Infusion & Voice",
+        "perks": ["Body chromatic rim infusion", "Rotating ornate filigree crest", "Equip flourish & bespoke remarks"],
+        "minLevel": 15,
+        "priceMin": 200,
+        "priceMax": 300,
+    },
+    {
+        "id": "mythic",
+        "label": "Mythic",
+        "rank": 6,
+        "color": "#f472b6",
+        "perkIcon": "diamond",
+        "tagline": "Arcana Ultimate Form",
+        "perks": ["Multi-ring astral sigil & runes", "Living prismatic color shift", "Multi-wave ultimate shockwave", "Exclusive Mythic persona voice"],
+        "minLevel": 20,
+        "priceMin": 400,
+        "priceMax": 600,
+    },
 ]
 
 TIER_BY_ID: dict[str, dict[str, Any]] = {t["id"]: t for t in TIERS}
@@ -459,7 +525,7 @@ def _build_accessories() -> list[dict[str, Any]]:
                 "template": "hairclip",
                 "colors": ["#fde047", "#ca8a04", "#fef9c3"],
                 "pattern": "solid",
-                "sparkle": True,
+                "sparkle": False,
                 "scale": 1.0,
             },
         },
@@ -733,7 +799,7 @@ def _build_accessories() -> list[dict[str, Any]]:
                 "template": p["template"],
                 "colors": pal,
                 "pattern": p["pattern"],
-                "sparkle": p["sparkle"],
+                "sparkle": False if t_id == "common" else p["sparkle"],
                 "scale": round(0.95 + (p_idx % 3) * 0.05, 2),
             },
         })
@@ -761,7 +827,7 @@ def _build_accessories() -> list[dict[str, Any]]:
         used_names.add(candidate)
         used_ids.add(item_id)
         pattern = PATTERNS[(idx + s_cnt) % len(PATTERNS)]
-        sparkle = tier_id in ("rare", "epic", "legendary", "mythic") or (idx % 3 == 0)
+        sparkle = tier_id in ("uncommon", "rare", "epic", "legendary", "mythic")
         items.append({
             "id": item_id,
             "category": "accessory",
@@ -934,7 +1000,7 @@ def _build_clothes() -> list[dict[str, Any]]:
                 "template": p["template"],
                 "colors": _pick_palette(s_id, p_idx),
                 "pattern": p["pattern"],
-                "sparkle": p["sparkle"],
+                "sparkle": False if t_id == "common" else p["sparkle"],
             },
         })
 
@@ -958,7 +1024,7 @@ def _build_clothes() -> list[dict[str, Any]]:
         used_names.add(candidate)
         used_ids.add(item_id)
         pattern = PATTERNS[(idx + 2) % len(PATTERNS)]
-        sparkle = tier_id in ("rare", "epic", "legendary", "mythic") or (idx % 4 == 0)
+        sparkle = tier_id in ("uncommon", "rare", "epic", "legendary", "mythic")
         items.append({
             "id": item_id,
             "category": "clothes",
@@ -2058,6 +2124,21 @@ function forCategory(cat) {{
 function tierInfo(id) {{
     var key = String(id || "").trim().toLowerCase();
     return Object.prototype.hasOwnProperty.call(_tierById, key) ? _tierById[key] : null;
+}}
+
+function tierRank(tierId) {{
+    var t = tierInfo(tierId);
+    return t && typeof t.rank === "number" ? t.rank : 0;
+}}
+
+function itemTierRank(itemId) {{
+    var it = byId(itemId);
+    return it ? tierRank(it.tier) : 0;
+}}
+
+function tierPerks(tierId) {{
+    var t = tierInfo(tierId);
+    return (t && Array.isArray(t.perks)) ? t.perks.slice() : [];
 }}
 
 function seasonInfo(id) {{

@@ -158,6 +158,31 @@ Item {
         return t ? Translation.tr(String(t.label)) : String(tierId);
     }
 
+    function tierRank(tierId): int {
+        return WardrobeCatalog.tierRank(tierId);
+    }
+
+    function tierTagline(tierId): string {
+        const t = WardrobeCatalog.tierInfo(tierId);
+        return t && t.tagline ? Translation.tr(String(t.tagline)) : "";
+    }
+
+    function tierPerkIcon(tierId): string {
+        const t = WardrobeCatalog.tierInfo(tierId);
+        return t && t.perkIcon ? String(t.perkIcon) : "auto_awesome";
+    }
+
+    function tierPerksList(tierId): var {
+        return WardrobeCatalog.tierPerks(tierId);
+    }
+
+    function tierPerksSummary(tierId): string {
+        const list = WardrobeCatalog.tierPerks(tierId);
+        if (!Array.isArray(list) || list.length === 0)
+            return "";
+        return list.map(p => Translation.tr(String(p))).join(" · ");
+    }
+
     function seasonLabel(seasonId): string {
         const s = WardrobeCatalog.seasonInfo(seasonId);
         return s ? String(s.label) : String(seasonId);
@@ -1201,7 +1226,9 @@ Item {
                         StyledToolTip {
                             extraVisibleCondition: tierChip.buttonHovered
                             position: "bottom"
-                            text: Translation.tr(tierChip.modelData.label) + " · Lv." + tierChip.modelData.minLevel + "+ · " + tierChip.modelData.priceMin + "–" + tierChip.modelData.priceMax + "p"
+                            text: Translation.tr(tierChip.modelData.label)
+                                + (tierChip.modelData.tagline ? (" — " + Translation.tr(tierChip.modelData.tagline)) : "")
+                                + " · Lv." + tierChip.modelData.minLevel + "+ · " + tierChip.modelData.priceMin + "–" + tierChip.modelData.priceMax + "p"
                         }
 
                         contentItem: Item {
@@ -1278,6 +1305,61 @@ Item {
                             font.weight: inSeasonBtn.toggled ? Font.DemiBold : Font.Normal
                             color: inSeasonBtn.toggled ? root.colInk : root.colMutedInk
                         }
+                    }
+                }
+            }
+        }
+
+        // ==================== TIER PERKS BANNER (WHEN FILTERED BY A SPECIFIC TIER) ====================
+        Rectangle {
+            id: tierPerkBanner
+            objectName: "aquaWardrobeTierPerkBanner"
+            visible: root.selectedTier !== "all"
+            Layout.fillWidth: true
+            implicitHeight: visible ? (tierPerkBannerRow.implicitHeight + 10) : 0
+            Layout.preferredHeight: implicitHeight
+            radius: 8
+            readonly property color activeTierColor: root.tierColor(root.selectedTier)
+            color: Qt.alpha(activeTierColor, root.isLightSurface ? 0.11 : 0.12)
+            border.width: 1
+            border.color: Qt.alpha(activeTierColor, 0.34)
+
+            RowLayout {
+                id: tierPerkBannerRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: 8
+                anchors.rightMargin: 8
+                spacing: 6
+
+                MaterialSymbol {
+                    Layout.alignment: Qt.AlignVCenter
+                    text: root.tierPerkIcon(root.selectedTier)
+                    iconSize: 14
+                    color: tierPerkBanner.activeTierColor
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: 1
+                    StyledText {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: root.tierLabel(root.selectedTier) + " · " + root.tierTagline(root.selectedTier)
+                        elide: Text.ElideRight
+                        font.pixelSize: 10
+                        font.weight: Font.Bold
+                        color: root.colInk
+                    }
+                    StyledText {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: root.tierPerksSummary(root.selectedTier)
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: 9
+                        color: root.colMutedInk
                     }
                 }
             }
@@ -1433,6 +1515,13 @@ Item {
                                 }
                                 Item {
                                     Layout.fillWidth: true
+                                }
+                                MaterialSymbol {
+                                    visible: root.tierRank(cardWrap.modelData.tier) >= 5
+                                    Layout.alignment: Qt.AlignVCenter
+                                    text: root.tierPerkIcon(cardWrap.modelData.tier)
+                                    iconSize: 11
+                                    color: cardWrap.tColor
                                 }
                                 MaterialSymbol {
                                     visible: cardWrap.owned && !cardWrap.equipped
@@ -1781,6 +1870,59 @@ Item {
                                     font.pixelSize: 10
                                     color: root.colTooltipText
                                     opacity: 0.88
+                                }
+
+                                Rectangle {
+                                    id: cardTipTierPerksBox
+                                    objectName: "aquaWardrobeTipTierPerks"
+                                    visible: Boolean(cardTipRoot.itemData && root.tierPerksList(cardTipRoot.itemData.tier).length > 0)
+                                    Layout.fillWidth: true
+                                    implicitHeight: cardTipTierPerksCol.implicitHeight + 8
+                                    radius: 7
+                                    color: Qt.alpha(cardTipRoot.itemTierColor, 0.12)
+                                    border.width: 1
+                                    border.color: Qt.alpha(cardTipRoot.itemTierColor, 0.28)
+
+                                    ColumnLayout {
+                                        id: cardTipTierPerksCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 6
+                                        anchors.rightMargin: 6
+                                        spacing: 2
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+                                            MaterialSymbol {
+                                                Layout.alignment: Qt.AlignVCenter
+                                                text: cardTipRoot.itemData ? root.tierPerkIcon(cardTipRoot.itemData.tier) : "style"
+                                                iconSize: 11
+                                                color: cardTipRoot.itemTierColor
+                                            }
+                                            StyledText {
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                text: cardTipRoot.itemData ? root.tierTagline(cardTipRoot.itemData.tier) : ""
+                                                elide: Text.ElideRight
+                                                font.pixelSize: 9
+                                                font.weight: Font.Bold
+                                                color: cardTipRoot.itemTierColor
+                                            }
+                                        }
+
+                                        StyledText {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            text: cardTipRoot.itemData ? root.tierPerksSummary(cardTipRoot.itemData.tier) : ""
+                                            textFormat: Text.PlainText
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: 9
+                                            color: root.colTooltipText
+                                            opacity: 0.86
+                                        }
+                                    }
                                 }
 
                                 StyledText {

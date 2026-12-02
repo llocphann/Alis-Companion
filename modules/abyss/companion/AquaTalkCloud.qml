@@ -1640,7 +1640,17 @@ Item {
             }
         }
     }
-    readonly property real nonEditingContentHeight: AquaMind.contextOpen ? content.implicitHeight : speechText.implicitHeight + (AquaMind.checkInStage.length > 0 ? content.spacing + 28 : 0) + (mascotActionChipRow.visible ? content.spacing + mascotActionChipRow.height : 0)
+    readonly property bool mascotHoverActionsActive: !root.editing && !AquaMind.contextOpen && AquaMind.source === "mascot" && root.cloudHovered && AquaMind.text.length > 0
+    property real mascotHoverActionsProgress: mascotHoverActionsActive ? 1.0 : 0.0
+    Behavior on mascotHoverActionsProgress {
+        enabled: Appearance.animationsEnabled && root.visible
+        NumberAnimation {
+            duration: 140
+            easing.type: Easing.OutCubic
+        }
+    }
+    readonly property real mascotHoverActionsHeight: Math.round((content.spacing + 28) * mascotHoverActionsProgress)
+    readonly property real nonEditingContentHeight: AquaMind.contextOpen ? content.implicitHeight : speechText.implicitHeight + (AquaMind.checkInStage.length > 0 ? content.spacing + 28 : 0) + (mascotActionChipRow.visible ? content.spacing + mascotActionChipRow.height : 0) + mascotHoverActionsHeight
     readonly property real compactPanelHeight: wardrobeOpen ? Math.min(540, Math.max(320, outputHeight - 48)) : Math.min(440, Math.max(280, outputHeight - 48))
     readonly property real expandedSwarmHeight: Math.min(540, Math.max(340, outputHeight - 48))
     readonly property real baseCloudHeight: embeddedMode ? (parent ? parent.height : outputHeight) : (editing || pocketOpen || wardrobeOpen || swarmOpen || swarmExpandProgress > 0.001) ? Math.round(compactPanelHeight + (expandedSwarmHeight - compactPanelHeight) * swarmExpandProgress) : nonEditingContentHeight + bodyTop + 12
@@ -1690,17 +1700,6 @@ Item {
                 position: 1.0
                 color: root.edgeSurfaceColor(0.25)
             }
-        }
-        Rectangle {
-            visible: root.panelMode && !root.embeddedMode
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.leftMargin: root.edgeRadius * 0.7
-            anchors.rightMargin: root.edgeRadius * 0.7
-            height: 1.5
-            radius: 1
-            color: Qt.alpha(AbyssStyle.accent, 0.45)
         }
     }
 
@@ -2292,49 +2291,65 @@ Item {
             Accessible.description: AquaMind.source === "ai" ? "AI reply" : "Companion message"
             onLinkActivated: link => root.handleBubbleLink(link, -1)
         }
-        Row {
+        Item {
             id: mascotHoverActions
             objectName: "aquaMascotHoverActions"
-            visible: !root.editing && !AquaMind.contextOpen && AquaMind.source === "mascot" && root.cloudHovered && AquaMind.text.length > 0
-            anchors.top: parent.top
-            anchors.right: parent.right
-            anchors.topMargin: -4
-            anchors.rightMargin: -2
-            spacing: 4
+            visible: root.mascotHoverActionsActive || root.mascotHoverActionsProgress > 0.01
+            opacity: root.mascotHoverActionsProgress
+            x: 0
+            y: (mascotActionChipRow.visible ? (mascotActionChipRow.y + mascotActionChipRow.height) : (speechText.y + speechText.implicitHeight)) + Math.round(content.spacing * root.mascotHoverActionsProgress)
+            width: content.width
+            height: Math.round(28 * root.mascotHoverActionsProgress)
+            clip: true
             z: 22
-            RippleButton {
-                id: mascotReplyBtn
-                objectName: "aquaMascotReplyBtn"
-                height: 22
-                implicitHeight: 22
-                implicitWidth: mascotReplyInner.implicitWidth + 12
-                padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
-                buttonRadius: 11
-                colBackground: Qt.alpha(AbyssStyle.accent, 0.16)
-                colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.28)
-                onClicked: AquaMind.replyToMascotRemark()
-                contentItem: Item {
-                    anchors.fill: parent
-                    Row {
-                        id: mascotReplyInner
-                        anchors.centerIn: parent
-                        spacing: 3
-                        MaterialSymbol { anchors.verticalCenter: parent.verticalCenter; text: "chat_bubble_outline"; iconSize: 12; color: AbyssStyle.accent }
-                        StyledText { anchors.verticalCenter: parent.verticalCenter; text: Translation.tr("Reply"); font.pixelSize: Appearance.font.pixelSize.smallest - 1; color: AbyssStyle.textColor }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                height: 1
+                color: Qt.alpha(AbyssStyle.textColor, 0.10)
+            }
+
+            Row {
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                spacing: 6
+
+                RippleButton {
+                    id: mascotReplyBtn
+                    objectName: "aquaMascotReplyBtn"
+                    height: 22
+                    implicitHeight: 22
+                    implicitWidth: mascotReplyInner.implicitWidth + 14
+                    padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
+                    buttonRadius: 11
+                    colBackground: Qt.alpha(AbyssStyle.accent, 0.16)
+                    colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.28)
+                    onClicked: AquaMind.replyToMascotRemark()
+                    contentItem: Item {
+                        anchors.fill: parent
+                        Row {
+                            id: mascotReplyInner
+                            anchors.centerIn: parent
+                            spacing: 4
+                            MaterialSymbol { anchors.verticalCenter: parent.verticalCenter; text: "chat_bubble_outline"; iconSize: 12; color: AbyssStyle.accent }
+                            StyledText { anchors.verticalCenter: parent.verticalCenter; text: Translation.tr("Reply"); font.pixelSize: Appearance.font.pixelSize.smallest - 1; font.weight: Font.Medium; color: AbyssStyle.textColor }
+                        }
                     }
                 }
-            }
-            RippleButton {
-                id: mascotDismissBtn
-                objectName: "aquaMascotDismissBtn"
-                width: 22; height: 22
-                implicitWidth: 22; implicitHeight: 22
-                padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
-                buttonRadius: 11
-                colBackground: root.colBoxLayer
-                colBackgroundHover: root.colBoxHover
-                onClicked: AquaMind.dismissMascotRemark()
-                contentItem: MaterialSymbol { anchors.centerIn: parent; text: "close"; iconSize: 13; color: Appearance.colors.colSubtext }
+                RippleButton {
+                    id: mascotDismissBtn
+                    objectName: "aquaMascotDismissBtn"
+                    width: 22; height: 22
+                    implicitWidth: 22; implicitHeight: 22
+                    padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
+                    buttonRadius: 11
+                    colBackground: root.colBoxLayer
+                    colBackgroundHover: root.colBoxHover
+                    onClicked: AquaMind.dismissMascotRemark()
+                    contentItem: MaterialSymbol { anchors.centerIn: parent; text: "close"; iconSize: 13; color: Appearance.colors.colSubtext }
+                }
             }
         }
         Row {

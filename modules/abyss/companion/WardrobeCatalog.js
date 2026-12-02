@@ -5,7 +5,14 @@ var tiers = [
   {
     "id": "common",
     "label": "Common",
+    "rank": 1,
     "color": "#9ca3af",
+    "perkIcon": "style",
+    "tagline": "Classic Skin Variants",
+    "perks": [
+      "Clean skin & silhouette variant",
+      "Curated color & pattern finish"
+    ],
     "minLevel": 1,
     "priceMin": 10,
     "priceMax": 20
@@ -13,7 +20,14 @@ var tiers = [
   {
     "id": "uncommon",
     "label": "Uncommon",
+    "rank": 2,
     "color": "#34d399",
+    "perkIcon": "flare",
+    "tagline": "Shimmer & Hover Glint",
+    "perks": [
+      "Luminous shimmer finish",
+      "Hover & tap specular pulse"
+    ],
     "minLevel": 3,
     "priceMin": 25,
     "priceMax": 40
@@ -21,7 +35,15 @@ var tiers = [
   {
     "id": "rare",
     "label": "Rare",
+    "rank": 3,
     "color": "#38bdf8",
+    "perkIcon": "auto_fix_high",
+    "tagline": "Living Motion & Motes",
+    "perks": [
+      "Living sway & secondary physics",
+      "Floating essence motes",
+      "Harmonic aura halo"
+    ],
     "minLevel": 6,
     "priceMin": 50,
     "priceMax": 80
@@ -29,7 +51,15 @@ var tiers = [
   {
     "id": "epic",
     "label": "Epic",
+    "rank": 4,
     "color": "#a78bfa",
+    "perkIcon": "bolt",
+    "tagline": "Tap Burst & Resonance",
+    "perks": [
+      "Themed tap micro-burst",
+      "AI thinking-state resonance",
+      "Dual-layer orbital filaments"
+    ],
     "minLevel": 10,
     "priceMin": 100,
     "priceMax": 150
@@ -37,7 +67,15 @@ var tiers = [
   {
     "id": "legendary",
     "label": "Legendary",
+    "rank": 5,
     "color": "#fbbf24",
+    "perkIcon": "workspace_premium",
+    "tagline": "Theme Infusion & Voice",
+    "perks": [
+      "Body chromatic rim infusion",
+      "Rotating ornate filigree crest",
+      "Equip flourish & bespoke remarks"
+    ],
     "minLevel": 15,
     "priceMin": 200,
     "priceMax": 300
@@ -45,7 +83,16 @@ var tiers = [
   {
     "id": "mythic",
     "label": "Mythic",
+    "rank": 6,
     "color": "#f472b6",
+    "perkIcon": "diamond",
+    "tagline": "Arcana Ultimate Form",
+    "perks": [
+      "Multi-ring astral sigil & runes",
+      "Living prismatic color shift",
+      "Multi-wave ultimate shockwave",
+      "Exclusive Mythic persona voice"
+    ],
     "minLevel": 20,
     "priceMin": 400,
     "priceMax": 600
@@ -241,7 +288,7 @@ var items = [
         "#fef9c3"
       ],
       "pattern": "solid",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 1.0
     }
   },
@@ -422,7 +469,7 @@ var items = [
         "#6366f1"
       ],
       "pattern": "stars",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 1.05
     }
   },
@@ -554,7 +601,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "gradient",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 1.05
     }
   },
@@ -576,7 +623,7 @@ var items = [
         "#fde047"
       ],
       "pattern": "solid",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 0.9
     }
   },
@@ -642,7 +689,7 @@ var items = [
         "#fde047"
       ],
       "pattern": "plaid",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 1.05
     }
   },
@@ -708,7 +755,7 @@ var items = [
         "#facc15"
       ],
       "pattern": "stripes",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 0.95
     }
   },
@@ -774,7 +821,7 @@ var items = [
         "#fef08a"
       ],
       "pattern": "plaid",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 1.1
     }
   },
@@ -840,7 +887,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "stripes",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 1.0
     }
   },
@@ -906,7 +953,7 @@ var items = [
         "#fde68a"
       ],
       "pattern": "stars",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 0.9
     }
   },
@@ -972,7 +1019,7 @@ var items = [
         "#f97316"
       ],
       "pattern": "solid",
-      "sparkle": true,
+      "sparkle": false,
       "scale": 1.05
     }
   },
@@ -994,7 +1041,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "dots",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 1.1
     }
   },
@@ -1016,7 +1063,7 @@ var items = [
         "#7c3aed"
       ],
       "pattern": "dots",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 0.9
     }
   },
@@ -1060,7 +1107,7 @@ var items = [
         "#fde047"
       ],
       "pattern": "solid",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 1.0
     }
   },
@@ -1082,7 +1129,7 @@ var items = [
         "#38bdf8"
       ],
       "pattern": "stripes",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 1.05
     }
   },
@@ -1126,7 +1173,7 @@ var items = [
         "#22d3ee"
       ],
       "pattern": "stars",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 0.9
     }
   },
@@ -1148,7 +1195,7 @@ var items = [
         "#f472b6"
       ],
       "pattern": "gradient",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 0.95
     }
   },
@@ -1192,7 +1239,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "dots",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 1.05
     }
   },
@@ -1214,7 +1261,7 @@ var items = [
         "#38bdf8"
       ],
       "pattern": "plaid",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 1.1
     }
   },
@@ -1258,7 +1305,7 @@ var items = [
         "#fef08a"
       ],
       "pattern": "plaid",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 0.95
     }
   },
@@ -1280,7 +1327,7 @@ var items = [
         "#f472b6"
       ],
       "pattern": "dots",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 1.0
     }
   },
@@ -1324,7 +1371,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "solid",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 1.1
     }
   },
@@ -1346,7 +1393,7 @@ var items = [
         "#38bdf8"
       ],
       "pattern": "solid",
-      "sparkle": false,
+      "sparkle": true,
       "scale": 0.9
     }
   },
@@ -2467,7 +2514,7 @@ var items = [
         "#fde047"
       ],
       "pattern": "gradient",
-      "sparkle": true
+      "sparkle": false
     }
   },
   {
@@ -2551,7 +2598,7 @@ var items = [
         "#fef08a"
       ],
       "pattern": "dots",
-      "sparkle": true
+      "sparkle": false
     }
   },
   {
@@ -2635,7 +2682,7 @@ var items = [
         "#f0f9ff"
       ],
       "pattern": "dots",
-      "sparkle": true
+      "sparkle": false
     }
   },
   {
@@ -2719,7 +2766,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "solid",
-      "sparkle": true
+      "sparkle": false
     }
   },
   {
@@ -2803,7 +2850,7 @@ var items = [
         "#fef08a"
       ],
       "pattern": "plaid",
-      "sparkle": true
+      "sparkle": false
     }
   },
   {
@@ -2887,7 +2934,7 @@ var items = [
         "#f0f9ff"
       ],
       "pattern": "dots",
-      "sparkle": true
+      "sparkle": false
     }
   },
   {
@@ -2971,7 +3018,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "solid",
-      "sparkle": true
+      "sparkle": false
     }
   },
   {
@@ -3055,7 +3102,7 @@ var items = [
         "#fef08a"
       ],
       "pattern": "plaid",
-      "sparkle": true
+      "sparkle": false
     }
   },
   {
@@ -3076,7 +3123,7 @@ var items = [
         "#fde047"
       ],
       "pattern": "gradient",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3097,7 +3144,7 @@ var items = [
         "#fde047"
       ],
       "pattern": "solid",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3118,7 +3165,7 @@ var items = [
         "#38bdf8"
       ],
       "pattern": "stripes",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3160,7 +3207,7 @@ var items = [
         "#f8fafc"
       ],
       "pattern": "stars",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3181,7 +3228,7 @@ var items = [
         "#f472b6"
       ],
       "pattern": "plaid",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3202,7 +3249,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "gradient",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3244,7 +3291,7 @@ var items = [
         "#38bdf8"
       ],
       "pattern": "stripes",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3265,7 +3312,7 @@ var items = [
         "#e2e8f0"
       ],
       "pattern": "dots",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3286,7 +3333,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "stars",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3328,7 +3375,7 @@ var items = [
         "#f8fafc"
       ],
       "pattern": "gradient",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3349,7 +3396,7 @@ var items = [
         "#fde047"
       ],
       "pattern": "solid",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3370,7 +3417,7 @@ var items = [
         "#38bdf8"
       ],
       "pattern": "stripes",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3412,7 +3459,7 @@ var items = [
         "#f8fafc"
       ],
       "pattern": "stars",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3433,7 +3480,7 @@ var items = [
         "#f472b6"
       ],
       "pattern": "plaid",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -3454,7 +3501,7 @@ var items = [
         "#ffffff"
       ],
       "pattern": "gradient",
-      "sparkle": false
+      "sparkle": true
     }
   },
   {
@@ -16652,6 +16699,21 @@ function forCategory(cat) {
 function tierInfo(id) {
     var key = String(id || "").trim().toLowerCase();
     return Object.prototype.hasOwnProperty.call(_tierById, key) ? _tierById[key] : null;
+}
+
+function tierRank(tierId) {
+    var t = tierInfo(tierId);
+    return t && typeof t.rank === "number" ? t.rank : 0;
+}
+
+function itemTierRank(itemId) {
+    var it = byId(itemId);
+    return it ? tierRank(it.tier) : 0;
+}
+
+function tierPerks(tierId) {
+    var t = tierInfo(tierId);
+    return (t && Array.isArray(t.perks)) ? t.perks.slice() : [];
 }
 
 function seasonInfo(id) {

@@ -4798,6 +4798,8 @@ Singleton {
             recentAngles: root.recentMascotAngles.slice(-4),
             recentActionChips: root._activeRecentChipLabels(nowMs),
             gamificationSummary: typeof AquaGamification !== "undefined" ? AquaGamification.summaryText() : "",
+            wardrobeTier: typeof AquaGamification !== "undefined" ? String(AquaGamification.highestEquippedWardrobeMeta().tier || "") : "",
+            wardrobeItemName: typeof AquaGamification !== "undefined" ? String(AquaGamification.highestEquippedWardrobeMeta().itemName || "") : "",
             lastVisualHash: root.lastMascotVisualHash,
             lastSceneCue: root.lastMascotSceneCue
         };
