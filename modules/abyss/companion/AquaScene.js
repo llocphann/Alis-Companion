@@ -558,20 +558,9 @@ function fromParticipants(base, participants, modules) {
     const keys=Object.keys(participants ?? {})
     // Capacity overflow fails closed rather than dropping a visible obstacle.
     if (keys.length>40) return Object.assign({},base,{hasContour:hasContour,moduleSurfaces:validModuleSurfaces,records:records,blockers:[],surfaces:null})
-    const dockSuppressed=["settings","dashboard","nexus","controls","aux","clipboard","utility"].some(k=>{
-        const s=participants?.[k]?.geometry?.surface
-        return !!s && s.width>0 && s.height>0
-    })
     for (const key of keys) {
         const participant=participants[key]
-        const liveGeometry=participant?.geometry, settled=participant?.surfaceSettled===true
-        const isExcluded=excluded.includes(key)
-        let geometry=liveGeometry
-        if (isExcluded && !(key==="dock" && dockSuppressed)) {
-            const resting=participant?.restingRecord
-            if (resting?.surface?.width>0 && resting?.surface?.height>0)
-                geometry=resting
-        }
+        const geometry=participant?.geometry, settled=participant?.surfaceSettled===true
         const r=geometry?.surface
         if (!geometry) continue
         if (!r || ![r.x,r.y,r.width,r.height].every(finite)
@@ -580,7 +569,7 @@ function fromParticipants(base, participants, modules) {
         // Match the shared field's visible-record rule, including custom IPC
         // participants without a body-host progress property.
         if (r.width<=0 || r.height<=0) continue
-        const minTopY=(key==="settings" || key==="dashboard" || key==="nexus") && geometry.edge==="bottom" && r.y>0
+        const minTopY=(key==="settings" || key==="dashboard" || key==="nexus" || key==="files") && geometry.edge==="bottom" && r.y>0
             ? Math.ceil(Math.max(2,(Number(base.insets?.top)||0)+4*(base.scale||1)+2)+base.hostHeight+Math.max(2,2*(base.scale||1)))
             : r.y
         const topY=r.y<minTopY && r.y+r.height>minTopY+1 ? minTopY : r.y
@@ -658,7 +647,10 @@ function supportAt(scene, point, preferredEdge) {
             const side=edge==="bottom" ? r.y : edge==="top" ? r.y+r.height : edge==="left" ? r.x+r.width : r.x
             const start=horizontal ? r.x : r.y, extent=horizontal ? r.width : r.height
             const rim=match(surface.key,edge,side,start+margin,start+extent-margin)
-            if (rim) return rim
+            if (rim) {
+                rim.surfaceEdge=surface.edge
+                return rim
+            }
         }
     }
     if (scene.hasContour) {
@@ -819,7 +811,7 @@ function homePoint(scene, preferredEdge, preferredAlong) {
     const span=horizontal ? scene.hostWidth : scene.hostHeight
     const desired=extent*along, gap=Math.max(2,2*scene.scale)
     for (const surface of scene.surfaces) {
-        if ((surface.key!=="settings" && surface.key!=="dashboard" && surface.key!=="nexus") || surface.edge!==edge) continue
+        if ((surface.key!=="settings" && surface.key!=="dashboard" && surface.key!=="nexus" && surface.key!=="files") || surface.edge!==edge) continue
         const r=surface.rect, margin=Math.min(Number(surface.radius)||0,(horizontal ? r.width : r.height)/2)
         const start=horizontal ? r.x : r.y, size=horizontal ? r.width : r.height
         if (desired<start || desired>start+size) continue
@@ -949,6 +941,14 @@ function landingBelow(scene, point) {
             const cand={x:cp.x,y:cp.y,nx:cp.nx,ny:cp.ny,angle:cp.angle}
             if (cand.y>=point.y+.1 && clearSegment(scene,point,cand) && supportAt(scene,cand,cp.edge))
                 return annotate(scene,cand,cp.edge,"edge",cp.edge)
+            if (cp.edge==="bottom" && Array.isArray(scene.excludeKeys) && scene.excludeKeys.length>0
+                    && scene.blockers.some(b=>scene.excludeKeys.includes(b.key) && Slots.intersects(rect(scene,cand),b,1.5))) {
+                const shifted=edgePoint(scene,"bottom",(point.x+scene.hostWidth/2)/scene.width)
+                if (shifted.qualified && shifted.y>=point.y+.1
+                        && (clearSegment(scene,point,shifted) || path(scene,point,shifted).qualified)
+                        && supportAt(scene,shifted,"bottom"))
+                    return shifted
+            }
             continue
         }
         const next={x:point.x,y:floor.y-scene.hostHeight-Math.max(2,2*scene.scale)}
@@ -1146,9 +1146,10 @@ function ride(scene, point, previous) {
     const oldW=finite(previous.hostWidth) ? previous.hostWidth : scene.hostWidth
     const oldH=finite(previous.hostHeight) ? previous.hostHeight : scene.hostHeight
     const sizeChanged=Math.abs(oldW-scene.hostWidth)>.1 || Math.abs(oldH-scene.hostHeight)>.1
+    const prevKey=previous.key==="dock" ? "dock" : previous.support.key
     const candidates=scene.surfaces.filter(s=>Slots.intersects(rect(scene,point),s.rect,1.5)
-        || (sizeChanged && s.key===previous.support.key && supportAt(scene,point,edge)?.key===s.key)
-        || (s.key===previous.support.key && (s.key==="dock" || (edge==="bottom" && s.edge==="bottom" && s.rect.y>=point.y+oldH-2))))
+        || (sizeChanged && s.key===prevKey && supportAt(scene,point,edge)?.key===s.key)
+        || (s.key===prevKey && (s.key==="dock" || (edge==="bottom" && s.edge==="bottom" && s.rect.y>=point.y+oldH-2))))
     const gap=Math.max(2,2*scene.scale)
     for (const surface of candidates) {
         const r=surface.rect
@@ -1215,21 +1216,24 @@ function ride(scene, point, previous) {
             }
         }
     }
-    if (edges.includes(previous.support.key) && (sizeChanged || !clearAt(scene,point))) {
+    if (edges.includes(prevKey) && (sizeChanged || !clearAt(scene,point))) {
         const center=horizontal ? point.x+oldW/2 : point.y+oldH/2
         const edgeCandidate=edgePoint(scene,edge,center/(horizontal ? scene.width : scene.height))
         if (edgeCandidate.qualified) return edgeCandidate
     }
-    if (((Array.isArray(scene.excludeKeys) && scene.excludeKeys.includes(previous.support.key))
-            || previous.support.key==="dock"
-            || (!edges.includes(previous.support.key) && edge==="bottom"))
-            && edges.includes(edge) && !scene.surfaces.some(s=>s.key===previous.support.key)) {
-        const blocker=scene.blockers.find(b=>b.key===previous.support.key)
-        const targetEdge=edges.includes(blocker?.edge) ? blocker.edge : edge
-        const targetHorizontal=targetEdge==="top" || targetEdge==="bottom"
-        const center=targetHorizontal ? point.x+oldW/2 : point.y+oldH/2
-        const edgeCandidate=edgePoint(scene,targetEdge,center/(targetHorizontal ? scene.width : scene.height))
-        if (edgeCandidate.qualified) return edgeCandidate
+    if ((((Array.isArray(scene.excludeKeys) && scene.excludeKeys.includes(prevKey))
+            || (!edges.includes(prevKey) && edge==="bottom"))
+            && !scene.surfaces.some(s=>s.key===prevKey))
+            || prevKey==="dock") {
+        if (edges.includes(edge)) {
+            const blocker=scene.blockers.find(b=>b.key===prevKey)
+            const targetEdge=edges.includes(blocker?.edge) ? blocker.edge
+                : (edges.includes(previous.support.surfaceEdge) ? previous.support.surfaceEdge : edge)
+            const targetHorizontal=targetEdge==="top" || targetEdge==="bottom"
+            const center=targetHorizontal ? point.x+oldW/2 : point.y+oldH/2
+            const edgeCandidate=edgePoint(scene,targetEdge,center/(targetHorizontal ? scene.width : scene.height))
+            if (edgeCandidate.qualified) return edgeCandidate
+        }
     }
     return {qualified:false}
 }

@@ -28,9 +28,11 @@ Item {
     readonly property Item hostSidebar: root._findHostSidebar(root.parent)
     readonly property bool hostSidebarOpen: root.hostSidebar ? Boolean(root.hostSidebar.panelVisible) : root.visible
     readonly property bool effectiveVisible: root.visible && root.hostSidebarOpen
+    property string ownerKey: "sidebar-" + Math.round(Math.random() * 1000000000)
     property bool _ownedSidebarOpen: false
     property bool _workspaceEnsured: false
     property bool _initialScrolled: false
+    property bool _destroyed: false
 
     onHostSidebarOpenChanged: {
         if (!root.hostSidebarOpen)
@@ -40,7 +42,10 @@ Item {
     function syncSidebarState(): void {
         if (root.effectiveVisible) {
             root._ownedSidebarOpen = true
-            AquaMind.sidebarChatOpen = true
+            if (typeof AquaMind.setSidebarChatOwner === "function")
+                AquaMind.setSidebarChatOwner(root.ownerKey, true)
+            else
+                AquaMind.sidebarChatOpen = true
             if (!root._workspaceEnsured) {
                 root._workspaceEnsured = true
                 AquaMind.ensureWorkspaceLoaded()
@@ -48,14 +53,17 @@ Item {
             if (!root._initialScrolled) {
                 root._initialScrolled = true
                 Qt.callLater(() => {
-                    if (root.effectiveVisible && typeof embeddedCloud.scrollToLatestMessage === "function")
+                    if (!root._destroyed && root.effectiveVisible && typeof embeddedCloud.scrollToLatestMessage === "function")
                         embeddedCloud.scrollToLatestMessage()
                 })
             }
         } else if (root._ownedSidebarOpen) {
             root._ownedSidebarOpen = false
-            AquaMind.sidebarChatOpen = false
-            if (!AquaMind.conversationOpen && (AquaMind.voiceModeOpen || AquaMind.voiceRecording || AquaMind.voiceTranscribing))
+            if (typeof AquaMind.setSidebarChatOwner === "function")
+                AquaMind.setSidebarChatOwner(root.ownerKey, false)
+            else
+                AquaMind.sidebarChatOpen = false
+            if (!AquaMind.conversationOpen && !AquaMind.sidebarChatOpen && (AquaMind.voiceModeOpen || AquaMind.voiceRecording || AquaMind.voiceTranscribing))
                 AquaMind.cancelVoiceMode()
         }
     }
@@ -63,10 +71,14 @@ Item {
     onEffectiveVisibleChanged: root.syncSidebarState()
     Component.onCompleted: root.syncSidebarState()
     Component.onDestruction: {
+        root._destroyed = true
         if (root._ownedSidebarOpen) {
             root._ownedSidebarOpen = false
-            AquaMind.sidebarChatOpen = false
-            if (!AquaMind.conversationOpen && (AquaMind.voiceModeOpen || AquaMind.voiceRecording || AquaMind.voiceTranscribing))
+            if (typeof AquaMind.setSidebarChatOwner === "function")
+                AquaMind.setSidebarChatOwner(root.ownerKey, false)
+            else
+                AquaMind.sidebarChatOpen = false
+            if (!AquaMind.conversationOpen && !AquaMind.sidebarChatOpen && (AquaMind.voiceModeOpen || AquaMind.voiceRecording || AquaMind.voiceTranscribing))
                 AquaMind.cancelVoiceMode()
         }
     }

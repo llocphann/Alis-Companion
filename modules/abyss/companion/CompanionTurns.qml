@@ -1,6 +1,7 @@
 import QtQuick
 import "AquaScene.js" as Scene
 import "CompanionMotion.js" as Motion
+import "CompanionCast.js" as Cast
 
 // One visible body. The next resident emerges from the same water opening
 // only after the outgoing body has completely disappeared.
@@ -20,7 +21,8 @@ Item {
     readonly property int secondaryInterval: Math.round(offerInterval * 2 * secondaryShare)
     readonly property int activeOfferInterval: isPrimaryActive ? primaryInterval : secondaryInterval
     property double turnStartedAt: Date.now()
-    readonly property bool enabledPolicy: allowed && alternating && presence.permitted && actor.motionEnabled
+    property bool previewForced: false
+    readonly property bool enabledPolicy: allowed && (alternating || previewForced) && presence.permitted && actor.motionEnabled
     readonly property bool eligible: enabledPolicy && presence.qualified && presence.visitActive
         && presence.requestedReveal>.99 && actor.presentation>.99 && !active
         && !presence.dragging && !presence.traveling && !presence.retreating
@@ -29,10 +31,11 @@ Item {
     property bool due: false
     readonly property bool paired: false
     property string outgoing: "aqua"
-    readonly property string incoming: Motion.other(outgoing)
+    readonly property string incoming: Cast.nextCharacter(outgoing)
     property var replacementPlacement: ({qualified:false})
     readonly property real progress: active ? Math.max(0,Math.min(1,1-actor.presentation)) : 0
     readonly property bool pulling: active && outgoing==="aqua"
+    readonly property string exitClip: active ? Cast.turnExitClip(outgoing) : ""
     signal characterChosen(string character)
     signal starting()
     function begin(exiting=false): bool {
@@ -43,20 +46,28 @@ Item {
         if (!point.qualified || !point.grounded) return false
         offer.stop();due=false;outgoing=actor.character
         replacementPlacement=point;active=true;starting()
-        presence.beginTurn(outgoing==="octo" ? "sink" : "pulled")
+        presence.beginTurn(Cast.turnExitClip(outgoing))
         return true
+    }
+    function previewTurn(): bool {
+        if (active || !allowed || !presence.permitted || !actor.motionEnabled) return false
+        previewForced = true
+        const ok = begin(true)
+        if (!ok) previewForced = false
+        return ok
     }
     function finish(): void {
         if (!active || actor.presentation>0 || actor.visible) return
         const next=incoming,point=replacementPlacement
         active=false
+        previewForced=false
         turnStartedAt=Date.now()
         characterChosen(next)
         presence.finishTurn(point)
         if(eligible)offer.restart()
     }
     function cancel(): void {
-        offer.stop();due=false
+        offer.stop();due=false;previewForced=false
         if(!active)return
         active=false;presence.handoffActive=false
         presence.hideImmediately()

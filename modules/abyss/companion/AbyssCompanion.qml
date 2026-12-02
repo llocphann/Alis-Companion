@@ -4,6 +4,7 @@ import qs.modules.abyss.looks
 import qs.modules.common
 import "AquaExpressions.js" as Expressions
 import "CompanionMotion.js" as Motion
+import "CompanionCast.js" as Cast
 import "AquaAttention.js" as Attention
 
 Item {
@@ -11,6 +12,20 @@ Item {
     property string character: "aqua"
     property bool tentacleGrip: false
     property real gripProgress: 0
+    property string turnEffect: ""
+    property real turnProgress: 0
+    property string equippedAccessory: "none"
+    property string equippedClothes: "none"
+    property string equippedAura: "none"
+    property string equippedEffect: "none"
+    property string equippedBehavior: "none"
+    property int celebrationSeq: 0
+    property string celebrationKind: ""
+    property int trickSeq: 0
+    property string trickKind: ""
+    property int actionSeq: 0
+    property string actionId: ""
+    property bool behaviorBlocked: false
     readonly property var curves: Motion.forCharacter(character)
     property bool presentationManaged: false
     property real portalReveal: 1
@@ -65,6 +80,7 @@ Item {
     readonly property string activeHideClip: curves.clips[hideClip] ? hideClip : "dive"
     property string reactionExpression: ""
     property string ambientProp: ""
+    property real musicBeatLevel: 0.0
     property var coworkPose: null
     property bool coworkPropVisible: false
     property bool thinking: false
@@ -111,7 +127,7 @@ Item {
     property bool curvedImmersion: false
     property real presentation: 0
     readonly property bool peeking: reveal>0 && reveal<.99
-    readonly property real footContactOffset: character === "octo" ? 28.5 : 31.5
+    readonly property real footContactOffset: Cast.footContactOffset(character)
     property real floorAlignment: upright && surfaceSupported ? (height/2-footContactOffset)*Math.cos(standingAngle*Math.PI/180) : 0
     property real sideAlignment: upright && surfaceSupported ? -(width/2-footContactOffset)*Math.sin(standingAngle*Math.PI/180) : 0
     Behavior on sideAlignment { enabled: root.motionEnabled && !root.hardResetting; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
@@ -159,6 +175,21 @@ Item {
     signal dragPositionRequested(real x, real y)
     signal dragEnded()
     signal gestureCompleted(string action)
+    signal petted(string character)
+    function triggerTrick(kind = ""): void {
+        droplet.triggerTrick(kind)
+    }
+    function containsScenePoint(scenePt): bool {
+        if (!root.visible || !scenePt)
+            return false
+        const dropPt = droplet.mapFromItem(null, scenePt.x, scenePt.y)
+        if (dropPt.x >= 0 && dropPt.y >= 0
+                && dropPt.x <= droplet.width && dropPt.y <= droplet.height)
+            return true
+        const localPt = root.mapFromItem(null, scenePt.x, scenePt.y)
+        return localPt.x >= 0 && localPt.y >= 0
+            && localPt.x <= root.width && localPt.y <= root.height
+    }
     function stopTravel(): void { travelTween.stop() }
     function stopGesture(): void { gestureTween.stop(); gesture="";gesturePhase=1 }
     function swallowPocketFiles(count = 1, px = 38, py = 8): void {
@@ -211,7 +242,7 @@ Item {
         x=px;y=py;activeEmergenceEdge=sourceEdge;leaving=false;presentation=value
         hardResetting=false
     }
-    function synchronizePresentation(): void { if (!presentationManaged) present(reveal) }
+    function synchronizePresentation(): void { if (!presentationManaged && typeof present === "function") present(reveal) }
     function checkArrival(): void {
         if (initialized && travelEnabled && !moving && !dragging && !relocating
                 && presentation>.99 && Math.abs(x-targetX)<.1 && Math.abs(y-targetY)<.1)
@@ -398,6 +429,23 @@ Item {
             character: root.character
             tentacleGrip: root.tentacleGrip
             gripProgress: root.gripProgress
+            turnEffect: root.turnEffect
+            turnProgress: root.turnProgress
+            equippedAccessory: root.equippedAccessory
+            equippedClothes: root.equippedClothes
+            equippedAura: root.equippedAura
+            equippedEffect: root.equippedEffect
+            equippedBehavior: root.equippedBehavior
+            celebrationSeq: root.celebrationSeq
+            celebrationKind: root.celebrationKind
+            trickSeq: root.trickSeq
+            trickKind: root.trickKind
+            actionSeq: root.actionSeq
+            actionId: root.actionId
+            behaviorBlocked: root.behaviorBlocked || root.moving || root.walking || root.flying
+                || root.dragging || root.leaving || root.peeking || root.gesturing
+                || root.presentation < 0.99 || root.tentacleGrip || root.turnEffect !== ""
+            onPetted: ch => root.petted(ch)
             width: 76; height: 92
             visible: root.visible
             gazeX: root.pocketDragActive ? root.dragFaceX : root.attention.x
@@ -416,7 +464,9 @@ Item {
             grounded: root.surfaceSupported && !root.flying
             dragging: root.dragging
             traveling: root.moving || root.portalWalking
+            leaving: root.leaving
             ambientProp: root.presentation > 0.99 && !root.leaving && !root.peeking && !root.moving && !root.portalWalking && !root.dragging ? root.ambientProp : ""
+            musicBeatLevel: root.musicBeatLevel
             coworkPose: root.presentation > 0.99 && !root.leaving && !root.peeking && !root.moving && !root.portalWalking && !root.dragging ? root.coworkPose : null
             coworkPropVisible: root.presentation > 0.99 && !root.leaving && !root.peeking && !root.moving && !root.portalWalking && !root.dragging && root.coworkPropVisible
             thinking: root.presentation > 0.99 && !root.leaving && !root.peeking && !root.moving && !root.portalWalking && !root.dragging && root.thinkingActive

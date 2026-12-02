@@ -14,6 +14,7 @@ import json
 import os
 import socket
 import struct
+import threading
 import time
 from typing import Any
 import urllib.parse
@@ -21,6 +22,26 @@ import urllib.request
 
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MSG_SEQ = itertools.count(1)
+_POOL_LOCK = threading.Lock()
+_WS_POOL: dict[str, tuple[socket.socket, bytearray, float]] = {}
+_POOL_TTL_SEC = 20.0
+
+
+def close_cdp_pool() -> None:
+    """Close all pooled loopback CDP WebSocket connections."""
+    with _POOL_LOCK:
+        items = list(_WS_POOL.values())
+        _WS_POOL.clear()
+    for sock, _buf, _ts in items:
+        try:
+            sock.settimeout(0.15)
+            _send_ws_frame(sock, 0x8, b"")
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 class CdpError(Exception):
@@ -230,32 +251,16 @@ def _recv_ws_message(
                 return (msg_opcode if msg_opcode != -1 else 0x1), b"".join(chunks)
 
 
-def cdp_send_command(
-    ws_url: str,
-    method: str,
-    params: dict[str, Any] | None = None,
-    timeout: float = 4.0,
-) -> dict[str, Any]:
-    """Execute one CDP JSON-RPC request over a loopback RFC 6455 WebSocket."""
+def _connect_ws(ws_url: str, deadline: float, eff_timeout: float) -> tuple[socket.socket, bytearray]:
     host, port, path = _parse_loopback_ws_url(ws_url)
-    msg_id = next(_MSG_SEQ)
     key_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
     expected_accept = base64.b64encode(hashlib.sha1((key_b64 + _WS_MAGIC).encode("ascii")).digest()).decode("ascii")
-
-    eff_timeout = max(0.2, float(timeout or 4.0))
-    deadline = time.monotonic() + eff_timeout
     try:
-        sock = socket.create_connection((host, port), timeout=eff_timeout)
+        sock = socket.create_connection((host, port), timeout=max(0.05, deadline - time.monotonic()))
     except (TimeoutError, socket.timeout) as exc:
         raise CdpError("cdp_timeout", f"CDP connect timed out after {eff_timeout:.1f}s.") from exc
     try:
-        def _refresh_timeout() -> None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise CdpError("cdp_timeout", f"CDP command '{method}' timed out after {eff_timeout:.1f}s.")
-            sock.settimeout(max(0.05, remaining))
-
-        _refresh_timeout()
+        _apply_deadline(sock, deadline, f"CDP handshake ({eff_timeout:.1f}s)")
         req_lines = [
             f"GET {path} HTTP/1.1",
             f"Host: {host}:{port}",
@@ -271,7 +276,7 @@ def cdp_send_command(
         buf = bytearray()
         hdr_end = -1
         while hdr_end == -1:
-            _refresh_timeout()
+            _apply_deadline(sock, deadline, f"CDP handshake ({eff_timeout:.1f}s)")
             try:
                 chunk = sock.recv(4096)
             except (TimeoutError, socket.timeout) as exc:
@@ -295,44 +300,127 @@ def cdp_send_command(
                 headers[k.strip().lower()] = v.strip()
         if headers.get("sec-websocket-accept", "").strip() != expected_accept:
             raise CdpError("cdp_handshake_failed", "Invalid Sec-WebSocket-Accept from CDP endpoint.")
-
-        _refresh_timeout()
-        req_payload = json.dumps(
-            {"id": msg_id, "method": str(method), "params": params if isinstance(params, dict) else {}}
-        ).encode("utf-8")
-        _send_ws_frame(sock, 0x1, req_payload)
-
-        while True:
-            _refresh_timeout()
-            try:
-                _op, frame_bytes = _recv_ws_message(
-                    sock,
-                    buf,
-                    deadline=deadline,
-                    context=f"CDP command '{method}' ({eff_timeout:.1f}s)",
-                )
-            except (TimeoutError, socket.timeout) as exc:
-                raise CdpError("cdp_timeout", f"CDP command '{method}' timed out after {eff_timeout:.1f}s.") from exc
-            try:
-                msg = json.loads(frame_bytes.decode("utf-8", errors="replace"))
-            except ValueError:
-                continue
-            if isinstance(msg, dict) and msg.get("id") == msg_id:
-                if isinstance(msg.get("error"), dict):
-                    err_msg = str(msg["error"].get("message") or msg["error"])
-                    raise CdpError("cdp_command_error", err_msg)
-                res = msg.get("result")
-                return res if isinstance(res, dict) else {"value": res}
-    finally:
-        try:
-            sock.settimeout(0.2)
-            _send_ws_frame(sock, 0x8, b"")
-        except Exception:
-            pass
+        return sock, buf
+    except Exception:
         try:
             sock.close()
         except Exception:
             pass
+        raise
+
+
+def _pop_pooled_ws(ws_url: str) -> tuple[socket.socket, bytearray] | None:
+    now = time.monotonic()
+    with _POOL_LOCK:
+        entry = _WS_POOL.pop(ws_url, None)
+    if entry is None:
+        return None
+    sock, buf, ts = entry
+    if now - ts > _POOL_TTL_SEC:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        return None
+    return sock, buf
+
+
+def _put_pooled_ws(ws_url: str, sock: socket.socket, buf: bytearray) -> None:
+    now = time.monotonic()
+    evicted = None
+    expired: list[socket.socket] = []
+    with _POOL_LOCK:
+        stale_keys = [
+            key
+            for key, (_, _, ts) in _WS_POOL.items()
+            if key != ws_url and now - ts > _POOL_TTL_SEC
+        ]
+        for key in stale_keys:
+            exp_entry = _WS_POOL.pop(key, None)
+            if exp_entry is not None:
+                expired.append(exp_entry[0])
+        evicted = _WS_POOL.get(ws_url)
+        _WS_POOL[ws_url] = (sock, buf, now)
+    for exp_sock in expired:
+        if exp_sock is not sock:
+            try:
+                exp_sock.close()
+            except Exception:
+                pass
+    if evicted is not None and evicted[0] is not sock:
+        try:
+            evicted[0].close()
+        except Exception:
+            pass
+
+
+def cdp_send_command(
+    ws_url: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+    timeout: float = 4.0,
+    use_pool: bool = False,
+) -> dict[str, Any]:
+    """Execute one CDP JSON-RPC request over a loopback RFC 6455 WebSocket (pooled with auto-retry)."""
+    _parse_loopback_ws_url(ws_url)
+    eff_timeout = max(0.2, float(timeout or 4.0))
+    deadline = time.monotonic() + eff_timeout
+
+    for attempt in range(2):
+        pooled = _pop_pooled_ws(ws_url) if (use_pool and attempt == 0) else None
+        from_pool = pooled is not None
+        sock, buf = pooled if pooled is not None else _connect_ws(ws_url, deadline, eff_timeout)
+        msg_id = next(_MSG_SEQ)
+        returned_to_pool = False
+        try:
+            _apply_deadline(sock, deadline, f"CDP command '{method}' ({eff_timeout:.1f}s)")
+            req_payload = json.dumps(
+                {"id": msg_id, "method": str(method), "params": params if isinstance(params, dict) else {}}
+            ).encode("utf-8")
+            _send_ws_frame(sock, 0x1, req_payload)
+
+            while True:
+                _apply_deadline(sock, deadline, f"CDP command '{method}' ({eff_timeout:.1f}s)")
+                try:
+                    _op, frame_bytes = _recv_ws_message(
+                        sock,
+                        buf,
+                        deadline=deadline,
+                        context=f"CDP command '{method}' ({eff_timeout:.1f}s)",
+                    )
+                except (TimeoutError, socket.timeout) as exc:
+                    raise CdpError("cdp_timeout", f"CDP command '{method}' timed out after {eff_timeout:.1f}s.") from exc
+                try:
+                    msg = json.loads(frame_bytes.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == msg_id:
+                    if isinstance(msg.get("error"), dict):
+                        err_msg = str(msg["error"].get("message") or msg["error"])
+                        raise CdpError("cdp_command_error", err_msg)
+                    res = msg.get("result")
+                    if use_pool:
+                        _put_pooled_ws(ws_url, sock, buf)
+                        returned_to_pool = True
+                    return res if isinstance(res, dict) else {"value": res}
+        except (CdpError, OSError) as exc:
+            is_stale = from_pool and isinstance(exc, (OSError, CdpError)) and getattr(exc, "code", "") in ("", "cdp_eof", "cdp_closed")
+            if is_stale and time.monotonic() < deadline:
+                continue
+            raise
+        finally:
+            if not returned_to_pool:
+                try:
+                    if not use_pool:
+                        sock.settimeout(0.2)
+                        _send_ws_frame(sock, 0x8, b"")
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    raise CdpError("cdp_eof", "CDP WebSocket closed unexpectedly.")
 
 
 def cdp_evaluate(

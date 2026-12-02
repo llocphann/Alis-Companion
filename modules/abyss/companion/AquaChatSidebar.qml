@@ -33,6 +33,19 @@ Rectangle {
     property string draggingThreadId: ""
     property string draggingProjectId: ""
     property string searchQuery: ""
+    property string confirmDeleteId: ""
+    property bool _destroyed: false
+    Timer {
+        id: confirmDeleteTimer
+        interval: 4000
+        repeat: false
+        onTriggered: sidebar.confirmDeleteId = ""
+    }
+    Component.onDestruction: {
+        sidebar._destroyed = true
+        searchDebounce.stop()
+        confirmDeleteTimer.stop()
+    }
     readonly property bool searchActive: sidebar.searchQuery.trim().length > 0
     readonly property bool hasActiveInputFocus: sidebarSearchInput.activeFocus
         || inlineNameInput.activeFocus
@@ -76,7 +89,10 @@ Rectangle {
         editorWorkspace = ""
         inlineNameInput.text = ""
         inlineWorkspaceInput.text = ""
-        Qt.callLater(() => inlineNameInput.forceActiveFocus())
+        Qt.callLater(() => {
+            if (!sidebar._destroyed && inlineNameInput)
+                inlineNameInput.forceActiveFocus()
+        })
     }
 
     function openRenameThreadEditor(threadObj): void {
@@ -86,8 +102,10 @@ Rectangle {
         editorText = String(threadObj.title ?? "")
         inlineNameInput.text = editorText
         Qt.callLater(() => {
-            inlineNameInput.forceActiveFocus()
-            inlineNameInput.selectAll()
+            if (!sidebar._destroyed && inlineNameInput) {
+                inlineNameInput.forceActiveFocus()
+                inlineNameInput.selectAll()
+            }
         })
     }
 
@@ -100,8 +118,10 @@ Rectangle {
         inlineNameInput.text = editorText
         inlineWorkspaceInput.text = editorWorkspace
         Qt.callLater(() => {
-            inlineNameInput.forceActiveFocus()
-            inlineNameInput.selectAll()
+            if (!sidebar._destroyed && inlineNameInput) {
+                inlineNameInput.forceActiveFocus()
+                inlineNameInput.selectAll()
+            }
         })
     }
 
@@ -276,15 +296,20 @@ Rectangle {
                             searchDebounce.restart()
                         }
                     }
-                    Keys.onEscapePressed: {
-                        text = ""
-                        focus = false
+                    Keys.onEscapePressed: event => {
+                        if (text.length > 0 || preeditText.length > 0) {
+                            text = ""
+                            event.accepted = true
+                        } else {
+                            focus = false
+                            event.accepted = false
+                        }
                     }
 
                     Text {
                         anchors.fill: parent
                         verticalAlignment: Text.AlignVCenter
-                        visible: !sidebarSearchInput.text
+                        visible: !sidebarSearchInput.text && !sidebarSearchInput.preeditText
                         text: "Filter chats..."
                         color: Appearance.colors.colSubtext
                         font: sidebarSearchInput.font
@@ -807,6 +832,8 @@ Rectangle {
                                             implicitHeight: 18
                                             radius: 4
                                             color: "transparent"
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: "New chat in project"
                                             MaterialSymbol {
                                                 anchors.centerIn: parent
                                                 text: "add"
@@ -814,9 +841,15 @@ Rectangle {
                                                 color: Appearance.colors.colPrimary
                                             }
                                             MouseArea {
+                                                id: projNewChatMa
                                                 anchors.fill: parent
+                                                hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: sidebar.mind.createThread("", projectGroup.projId)
+                                            }
+                                            StyledToolTip {
+                                                text: "New chat in project"
+                                                extraVisibleCondition: projNewChatMa.containsMouse
                                             }
                                         }
                                         Rectangle {
@@ -826,6 +859,8 @@ Rectangle {
                                             implicitHeight: 18
                                             radius: 4
                                             color: "transparent"
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: projectGroup.modelData?.pinned ? "Unpin project" : "Pin project"
                                             MaterialSymbol {
                                                 anchors.centerIn: parent
                                                 text: "keep"
@@ -833,9 +868,15 @@ Rectangle {
                                                 color: projectGroup.modelData?.pinned ? Appearance.colors.colPrimary : Appearance.colors.colSubtext
                                             }
                                             MouseArea {
+                                                id: projPinMa
                                                 anchors.fill: parent
+                                                hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: sidebar.mind.pinProject(projectGroup.projId)
+                                            }
+                                            StyledToolTip {
+                                                text: projectGroup.modelData?.pinned ? "Unpin project" : "Pin project"
+                                                extraVisibleCondition: projPinMa.containsMouse
                                             }
                                         }
                                         Rectangle {
@@ -845,6 +886,8 @@ Rectangle {
                                             implicitHeight: 18
                                             radius: 4
                                             color: "transparent"
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: "Reorder project"
                                             MaterialSymbol {
                                                 anchors.centerIn: parent
                                                 text: "swap_vert"
@@ -852,7 +895,9 @@ Rectangle {
                                                 color: Appearance.colors.colSubtext
                                             }
                                             MouseArea {
+                                                id: projMoveMa
                                                 anchors.fill: parent
+                                                hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
                                                     const nextIdx = projectGroup.index > 0
@@ -860,6 +905,10 @@ Rectangle {
                                                         : Math.min(Math.max(0, sidebar.allProjects.length - 1), projectGroup.index + 1)
                                                     sidebar.mind.moveProject(projectGroup.projId, nextIdx)
                                                 }
+                                            }
+                                            StyledToolTip {
+                                                text: "Move project"
+                                                extraVisibleCondition: projMoveMa.containsMouse
                                             }
                                         }
                                         Rectangle {
@@ -869,6 +918,8 @@ Rectangle {
                                             implicitHeight: 18
                                             radius: 4
                                             color: "transparent"
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: "Rename project"
                                             MaterialSymbol {
                                                 anchors.centerIn: parent
                                                 text: "edit"
@@ -876,28 +927,54 @@ Rectangle {
                                                 color: Appearance.colors.colSubtext
                                             }
                                             MouseArea {
+                                                id: projRenameMa
                                                 anchors.fill: parent
+                                                hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: sidebar.openRenameProjectEditor(projectGroup.modelData)
+                                            }
+                                            StyledToolTip {
+                                                text: "Rename project"
+                                                extraVisibleCondition: projRenameMa.containsMouse
                                             }
                                         }
                                         Rectangle {
                                             objectName: "aquaProjectDelete-" + projectGroup.projId
-                                            visible: !sidebar.isNarrow || projHover.hovered
+                                            readonly property string deleteKey: "project:" + projectGroup.projId
+                                            readonly property bool armed: sidebar.confirmDeleteId === deleteKey
+                                            visible: !sidebar.isNarrow || projHover.hovered || armed
                                             implicitWidth: 18
                                             implicitHeight: 18
                                             radius: 4
-                                            color: "transparent"
+                                            color: armed ? Qt.alpha(Appearance.colors.colError, 0.18) : "transparent"
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: armed ? "Confirm delete project" : "Delete project"
                                             MaterialSymbol {
                                                 anchors.centerIn: parent
-                                                text: "delete"
+                                                text: parent.armed ? "check" : "delete"
                                                 iconSize: 12
-                                                color: Appearance.colors.colSubtext
+                                                color: parent.armed ? Appearance.colors.colError : Appearance.colors.colSubtext
                                             }
                                             MouseArea {
+                                                id: projDeleteMa
                                                 anchors.fill: parent
+                                                hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
-                                                onClicked: sidebar.mind.deleteProject(projectGroup.projId, false)
+                                                onClicked: {
+                                                    const dk = "project:" + projectGroup.projId
+                                                    if (sidebar.confirmDeleteId === dk) {
+                                                        sidebar.confirmDeleteId = ""
+                                                        confirmDeleteTimer.stop()
+                                                        sidebar.mind.deleteProject(projectGroup.projId, false)
+                                                    } else {
+                                                        sidebar.confirmDeleteId = dk
+                                                        confirmDeleteTimer.restart()
+                                                    }
+                                                }
+                                            }
+                                            StyledToolTip {
+                                                text: parent.armed ? "Click again to delete project" : "Delete project"
+                                                extraVisibleCondition: projDeleteMa.containsMouse || parent.armed
                                             }
                                         }
                                     }
@@ -1150,6 +1227,8 @@ Rectangle {
                     implicitHeight: 17
                     radius: 4
                     color: "transparent"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: chatRow.isPinned ? "Unpin chat" : "Pin chat"
                     MaterialSymbol {
                         anchors.centerIn: parent
                         text: "keep"
@@ -1157,9 +1236,15 @@ Rectangle {
                         color: chatRow.isPinned ? Appearance.colors.colPrimary : Appearance.colors.colSubtext
                     }
                     MouseArea {
+                        id: threadPinMa
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: sidebar.mind.pinThread(chatRow.tid)
+                    }
+                    StyledToolTip {
+                        text: chatRow.isPinned ? "Unpin chat" : "Pin chat"
+                        extraVisibleCondition: threadPinMa.containsMouse
                     }
                 }
 
@@ -1170,6 +1255,8 @@ Rectangle {
                     implicitHeight: 17
                     radius: 4
                     color: "transparent"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Move chat to project"
                     MaterialSymbol {
                         anchors.centerIn: parent
                         text: "drive_file_move"
@@ -1177,9 +1264,15 @@ Rectangle {
                         color: Appearance.colors.colSubtext
                     }
                     MouseArea {
+                        id: threadMoveMa
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: sidebar.openMoveThreadPicker(chatRow.threadData)
+                    }
+                    StyledToolTip {
+                        text: "Move chat"
+                        extraVisibleCondition: threadMoveMa.containsMouse
                     }
                 }
 
@@ -1190,6 +1283,8 @@ Rectangle {
                     implicitHeight: 17
                     radius: 4
                     color: "transparent"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Duplicate chat"
                     MaterialSymbol {
                         anchors.centerIn: parent
                         text: "content_copy"
@@ -1197,9 +1292,15 @@ Rectangle {
                         color: Appearance.colors.colSubtext
                     }
                     MouseArea {
+                        id: threadDupMa
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: sidebar.mind.duplicateThread(chatRow.tid)
+                    }
+                    StyledToolTip {
+                        text: "Duplicate chat"
+                        extraVisibleCondition: threadDupMa.containsMouse
                     }
                 }
 
@@ -1210,6 +1311,8 @@ Rectangle {
                     implicitHeight: 17
                     radius: 4
                     color: "transparent"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Rename chat"
                     MaterialSymbol {
                         anchors.centerIn: parent
                         text: "edit"
@@ -1217,29 +1320,55 @@ Rectangle {
                         color: Appearance.colors.colSubtext
                     }
                     MouseArea {
+                        id: threadRenameMa
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: sidebar.openRenameThreadEditor(chatRow.threadData)
+                    }
+                    StyledToolTip {
+                        text: "Rename chat"
+                        extraVisibleCondition: threadRenameMa.containsMouse
                     }
                 }
 
                 Rectangle {
                     objectName: "aquaThreadDelete-" + chatRow.tid
-                    visible: !sidebar.isNarrow || rowHover.hovered
+                    readonly property string deleteKey: "thread:" + chatRow.tid
+                    readonly property bool armed: sidebar.confirmDeleteId === deleteKey
+                    visible: !sidebar.isNarrow || rowHover.hovered || armed
                     implicitWidth: 17
                     implicitHeight: 17
                     radius: 4
-                    color: "transparent"
+                    color: armed ? Qt.alpha(Appearance.colors.colError, 0.18) : "transparent"
+                    Accessible.role: Accessible.Button
+                    Accessible.name: armed ? "Confirm delete chat" : "Delete chat"
                     MaterialSymbol {
                         anchors.centerIn: parent
-                        text: "delete"
+                        text: parent.armed ? "check" : "delete"
                         iconSize: 11
-                        color: Appearance.colors.colSubtext
+                        color: parent.armed ? Appearance.colors.colError : Appearance.colors.colSubtext
                     }
                     MouseArea {
+                        id: threadDeleteMa
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: sidebar.mind.deleteThread(chatRow.tid)
+                        onClicked: {
+                            const dk = "thread:" + chatRow.tid
+                            if (sidebar.confirmDeleteId === dk) {
+                                sidebar.confirmDeleteId = ""
+                                confirmDeleteTimer.stop()
+                                sidebar.mind.deleteThread(chatRow.tid)
+                            } else {
+                                sidebar.confirmDeleteId = dk
+                                confirmDeleteTimer.restart()
+                            }
+                        }
+                    }
+                    StyledToolTip {
+                        text: parent.armed ? "Click again to delete chat" : "Delete chat"
+                        extraVisibleCondition: threadDeleteMa.containsMouse || parent.armed
                     }
                 }
             }

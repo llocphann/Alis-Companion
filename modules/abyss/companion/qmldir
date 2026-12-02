@@ -1,9 +1,10 @@
 module qs.optional.alis_companion.modules.abyss.companion
 OctoTentacles 1.0 OctoTentacles.qml
+MarineCompanionBody 1.0 MarineCompanionBody.qml
+CompanionTurnEffects 1.0 CompanionTurnEffects.qml
 CompanionTurns 1.0 CompanionTurns.qml
 CompanionChallenger 1.0 CompanionChallenger.qml
 AbyssCompanion 1.0 AbyssCompanion.qml
-AbyssCompanionProof 1.0 AbyssCompanionProof.qml
 CompanionBridge 1.0 CompanionBridge.qml
 WaterDropletBody 1.0 WaterDropletBody.qml
 WaterDropletFace 1.0 WaterDropletFace.qml
@@ -15,11 +16,18 @@ AquaAbyssLink 1.0 AquaAbyssLink.qml
 AquaTalkCloud 1.0 AquaTalkCloud.qml
 AquaPocketDrop 1.0 AquaPocketDrop.qml
 AquaPocketPane 1.0 AquaPocketPane.qml
+AquaWardrobePane 1.0 AquaWardrobePane.qml
 AquaSwarmPane 1.0 AquaSwarmPane.qml
 AquaCloudActions 1.0 AquaCloudActions.qml
-AquaObsidianIcon 1.0 AquaObsidianIcon.qml
 AquaAmbientProp 1.0 AquaAmbientProp.qml
 AquaLaptopProp 1.0 AquaLaptopProp.qml
 AquaChatSidebar 1.0 AquaChatSidebar.qml
 AquaCompanionChatView 1.0 AquaCompanionChatView.qml
 AquaThinkingAura 1.0 AquaThinkingAura.qml
+AquaRewardEffects 1.0 AquaRewardEffects.qml
+WardrobeAccessory 1.0 WardrobeAccessory.qml
+WardrobeClothes 1.0 WardrobeClothes.qml
+WardrobeAura 1.0 WardrobeAura.qml
+WardrobeEffect 1.0 WardrobeEffect.qml
+CompanionActionPlayer 1.0 CompanionActionPlayer.qml
+CompanionBehaviorDirector 1.0 CompanionBehaviorDirector.qml

@@ -793,6 +793,135 @@ def build_schedule_surface(
     return valid
 
 
+def build_files_ops_surface(file_ops: dict[str, Any], *, lang: str = "en") -> dict[str, Any] | None:
+    """Interactive A2UI v1.0 card for Alis Files Duplicate Cleaner, Bulk Rename Preview, and Disk Usage."""
+    if not isinstance(file_ops, dict):
+        return None
+    kind = str(file_ops.get("kind") or "").strip().lower()
+    data = file_ops.get("data") if isinstance(file_ops.get("data"), dict) else {}
+    vi = str(lang or "en").lower().startswith("vi")
+    if kind == "find_duplicates":
+        groups = [g for g in (data.get("groups") or []) if isinstance(g, dict)]
+        if not groups:
+            return None
+        wasted = str(data.get("total_wasted_label") or "0 B")
+        sid = _make_surface_id("dups", f"{len(groups)}:{wasted}")
+        title = f"Tệp trùng lặp ({len(groups)} nhóm · {wasted})" if vi else f"Duplicate Files ({len(groups)} group(s) · {wasted})"
+        comps: list[dict[str, Any]] = [
+            {"id": "d_ico", "component": "Icon", "name": "file_copy", "size": 15, "tone": "accent"},
+            {"id": "d_hdr_txt", "component": "Text", "variant": "body", "text": f"### {title}"},
+            {"id": "d_hdr", "component": "Row", "gap": 6, "align": "center", "children": ["d_ico", "d_hdr_txt"]},
+        ]
+        row_ids: list[str] = []
+        dup_trash_list: list[str] = []
+        for idx, g in enumerate(groups[:4]):
+            files = [str(x) for x in (g.get("files") or []) if str(x).strip()]
+            if not files:
+                continue
+            keep = files[0]
+            dup_trash_list.extend(files[1:])
+            t_id, s_id, c_id, b_id, r_id = f"dt_{idx}", f"ds_{idx}", f"dc_{idx}", f"db_{idx}", f"dr_{idx}"
+            bname = os.path.basename(keep) if "os" in globals() else keep.rsplit("/", 1)[-1]
+            comps.append({"id": t_id, "component": "Text", "variant": "body", "text": f"{_short(bname, 36)} ×{len(files)}", "maxLines": 1})
+            comps.append({"id": s_id, "component": "Text", "variant": "caption", "tone": "muted", "text": f"{g.get('size_label', '')} · {_short(keep, 48)}", "maxLines": 1})
+            comps.append({"id": c_id, "component": "Column", "gap": 1, "weight": 1.0, "children": [t_id, s_id]})
+            comps.extend(_btn_with_label(
+                b_id, f"{b_id}_lbl", "Mở" if vi else "Reveal",
+                {"functionCall": {"call": "revealFile", "args": {"path": keep}}},
+                variant="ghost", icon_id=f"{b_id}_ico", icon_name="folder_open",
+            ))
+            comps.append({"id": r_id, "component": "Row", "gap": 6, "align": "center", "justify": "spaceBetween", "children": [c_id, b_id]})
+            row_ids.append(r_id)
+        if dup_trash_list:
+            prompt_str = (f"Trash duplicate copies in {data.get('path', '')} keeping the first copy of each group"
+                          if not vi else f"Chuyển các bản sao trùng lặp trong {data.get('path', '')} vào Thùng rác, giữ lại bản đầu tiên")
+            comps.extend(_btn_with_label(
+                "d_clean_btn", "d_clean_lbl", "Dọn bản trùng" if vi else "Trash Duplicates",
+                {"event": {"name": "followup_prompt", "context": {"prompt": prompt_str[:300]}}},
+                variant="primary", icon_id="d_clean_ico", icon_name="delete_sweep",
+            ))
+            row_ids.append("d_clean_btn")
+        comps.append({"id": "body_col", "component": "Column", "gap": 5, "children": ["d_hdr"] + row_ids})
+        comps.append({"id": "root", "component": "Card", "tone": "subtle", "child": "body_col"})
+        valid, _ = a2ui_validator.validate_and_sanitize_surface({
+            "version": "1.0",
+            "createSurface": {"surfaceId": sid, "catalogId": a2ui_validator.DEFAULT_CATALOG_ID, "sendDataModel": False, "surfaceMeta": {"kind": "files_duplicates", "interactive": True}, "components": comps, "dataModel": {}},
+        })
+        return valid
+
+    if kind == "bulk_rename_preview":
+        items = [it for it in (data.get("items") or []) if isinstance(it, dict)]
+        if not items:
+            return None
+        sid = _make_surface_id("bulkr", f"{len(items)}:{data.get('conflict_count', 0)}")
+        title = f"Xem trước đổi tên ({len(items)} mục)" if vi else f"Bulk Rename Preview ({len(items)} item(s))"
+        comps = [
+            {"id": "br_ico", "component": "Icon", "name": "drive_file_rename_outline", "size": 15, "tone": "accent"},
+            {"id": "br_hdr_txt", "component": "Text", "variant": "body", "text": f"### {title}"},
+            {"id": "br_hdr", "component": "Row", "gap": 6, "align": "center", "children": ["br_ico", "br_hdr_txt"]},
+        ]
+        row_ids = []
+        for idx, it in enumerate(items[:5]):
+            t_id, s_id, c_id, r_id = f"brt_{idx}", f"brs_{idx}", f"brc_{idx}", f"brr_{idx}"
+            comps.append({"id": t_id, "component": "Text", "variant": "body", "text": f"{_short(it.get('old_name',''), 22)} → {_short(it.get('new_name',''), 24)}", "maxLines": 1})
+            if it.get("conflict"):
+                comps.append({"id": s_id, "component": "Text", "variant": "caption", "tone": "danger", "text": str(it.get("conflict")), "maxLines": 1})
+                comps.append({"id": c_id, "component": "Column", "gap": 1, "weight": 1.0, "children": [t_id, s_id]})
+            else:
+                comps.append({"id": c_id, "component": "Column", "gap": 1, "weight": 1.0, "children": [t_id]})
+            comps.append({"id": r_id, "component": "Row", "gap": 6, "align": "center", "children": [c_id]})
+            row_ids.append(r_id)
+        if int(data.get("conflict_count") or 0) == 0:
+            comps.extend(_btn_with_label(
+                "br_apply", "br_apply_lbl", "Áp dụng đổi tên" if vi else "Apply Bulk Rename",
+                {"event": {"name": "followup_prompt", "context": {"prompt": "Áp dụng bản xem trước đổi tên hàng loạt vừa rồi" if vi else "Apply the bulk rename preview"}}},
+                variant="primary", icon_id="br_apply_ico", icon_name="check_circle",
+            ))
+            row_ids.append("br_apply")
+        comps.append({"id": "body_col", "component": "Column", "gap": 5, "children": ["br_hdr"] + row_ids})
+        comps.append({"id": "root", "component": "Card", "tone": "subtle", "child": "body_col"})
+        valid, _ = a2ui_validator.validate_and_sanitize_surface({
+            "version": "1.0",
+            "createSurface": {"surfaceId": sid, "catalogId": a2ui_validator.DEFAULT_CATALOG_ID, "sendDataModel": False, "surfaceMeta": {"kind": "files_bulk_rename", "interactive": True}, "components": comps, "dataModel": {}},
+        })
+        return valid
+
+    if kind == "disk_usage":
+        children = [c for c in (data.get("children") or []) if isinstance(c, dict)]
+        if not children:
+            return None
+        tot = str(data.get("total_label") or "0 B")
+        sid = _make_surface_id("du", f"{len(children)}:{tot}")
+        title = f"Dung lượng đĩa ({tot})" if vi else f"Disk Usage ({tot})"
+        comps = [
+            {"id": "du_ico", "component": "Icon", "name": "pie_chart", "size": 15, "tone": "accent"},
+            {"id": "du_hdr_txt", "component": "Text", "variant": "body", "text": f"### {title}"},
+            {"id": "du_hdr", "component": "Row", "gap": 6, "align": "center", "children": ["du_ico", "du_hdr_txt"]},
+        ]
+        row_ids = []
+        for idx, ch in enumerate(children[:5]):
+            t_id, s_id, c_id, b_id, r_id = f"dut_{idx}", f"dus_{idx}", f"duc_{idx}", f"dub_{idx}", f"dur_{idx}"
+            comps.append({"id": t_id, "component": "Text", "variant": "body", "text": f"{_short(ch.get('name',''), 32)} · {ch.get('size_label','')}", "maxLines": 1})
+            comps.append({"id": s_id, "component": "Text", "variant": "caption", "tone": "muted", "text": f"{ch.get('item_count', 0)} items", "maxLines": 1})
+            comps.append({"id": c_id, "component": "Column", "gap": 1, "weight": 1.0, "children": [t_id, s_id]})
+            comps.extend(_btn_with_label(
+                b_id, f"{b_id}_lbl", "Mở" if vi else "Reveal",
+                {"functionCall": {"call": "revealFile", "args": {"path": str(ch.get("path") or "")}}},
+                variant="ghost", icon_id=f"{b_id}_ico", icon_name="folder_open",
+            ))
+            comps.append({"id": r_id, "component": "Row", "gap": 6, "align": "center", "justify": "spaceBetween", "children": [c_id, b_id]})
+            row_ids.append(r_id)
+        comps.append({"id": "body_col", "component": "Column", "gap": 5, "children": ["du_hdr"] + row_ids})
+        comps.append({"id": "root", "component": "Card", "tone": "subtle", "child": "body_col"})
+        valid, _ = a2ui_validator.validate_and_sanitize_surface({
+            "version": "1.0",
+            "createSurface": {"surfaceId": sid, "catalogId": a2ui_validator.DEFAULT_CATALOG_ID, "sendDataModel": False, "surfaceMeta": {"kind": "files_disk_usage", "interactive": True}, "components": comps, "dataModel": {}},
+        })
+        return valid
+
+    return None
+
+
 def build_surface_for_turn(
     result: dict[str, Any],
     *,
@@ -818,6 +947,12 @@ def build_surface_for_turn(
         )
         if sched_surf is not None:
             return sched_surf
+
+    # Priority 1c: Alis Files Operations Card (Duplicates / Bulk Rename / Disk Usage)
+    if isinstance(result.get("fileOpsUiData"), dict):
+        files_surf = build_files_ops_surface(result["fileOpsUiData"], lang=lang)
+        if files_surf is not None:
+            return files_surf
 
     # Preserve Tier 2 generative surface if the LLM already emitted a valid one on this turn
     if isinstance(result.get("uiSurface"), dict):

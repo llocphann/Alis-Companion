@@ -7,8 +7,11 @@ import qs.modules.common.functions
 import "AquaExpressions.js" as Expressions
 import "AquaPreferences.js" as Preferences
 import "CompanionMotion.js" as Motion
+import "CompanionCast.js" as Cast
 import "AquaPose.js" as Pose
 import "OctoRig.js" as OctoRig
+import "WardrobeAnchors.js" as WardrobeAnchors
+import "WardrobeCatalog.js" as WardrobeCatalog
 
 Item {
     id: root
@@ -16,7 +19,47 @@ Item {
     property string character: "aqua"
     property bool tentacleGrip: false
     property real gripProgress: 0
+    property string turnEffect: ""
+    property real turnProgress: 0
+    property string equippedAccessory: "none"
+    property string equippedClothes: "none"
+    property string equippedAura: "none"
+    property string equippedEffect: "none"
+    property string equippedBehavior: "none"
+    property int celebrationSeq: 0
+    property string celebrationKind: ""
+    property int trickSeq: 0
+    property string trickKind: ""
+    property int actionSeq: 0
+    property string actionId: ""
+    property bool behaviorBlocked: false
+    property var accessoryVisualOverride: null
+    property var clothesVisualOverride: null
+    property var auraVisualOverride: null
+    property var effectVisualOverride: null
+    property int _lastActionSeq: 0
+    property int _lastTrickSeq: 0
+    readonly property var _accVisual: accessoryVisualOverride ? accessoryVisualOverride : WardrobeAnchors.resolveCatalogVisual(WardrobeCatalog, "accessory", equippedAccessory)
+    readonly property bool crownHatCoversBlowhole: Boolean(_accVisual && WardrobeAnchors.coversBlowhole(_accVisual.template))
+    readonly property bool actionActive: actionPlayer.active
+    readonly property string effectiveExpression: actionPlayer.activeExpression !== "" ? actionPlayer.activeExpression : (behaviorDirector.activeExpression !== "" ? behaviorDirector.activeExpression : root.expression)
+    readonly property string effectiveAmbientProp: root.ambientProp !== "" ? root.ambientProp : behaviorDirector.activeProp
+    readonly property real effectiveEnergy: Math.max(0, Math.min(1, root.energy + behaviorDirector.energyOffset + actionPlayer.energyBoost))
+    readonly property real effectiveGazeX: Math.max(-1, Math.min(1, root.gazeX + behaviorDirector.lookGazeX))
+    readonly property real effectiveGazeY: Math.max(-1, Math.min(1, root.gazeY + behaviorDirector.lookGazeY))
+    readonly property real humTilt: behaviorDirector.humming ? Math.sin(behaviorDirector.humSway * Math.PI * 2) * 3.8 : 0
+    property real napSquash: behaviorDirector.napping ? 0.35 : 0
+    Behavior on napSquash { enabled: root.motionEnabled; NumberAnimation { duration: 480; easing.type: Easing.InOutSine } }
+    property real smoothedLookYaw: behaviorDirector.lookYaw
+    property real smoothedLookPitch: behaviorDirector.lookPitch
+    Behavior on smoothedLookYaw { enabled: root.motionEnabled; NumberAnimation { duration: 420; easing.type: Easing.InOutCubic } }
+    Behavior on smoothedLookPitch { enabled: root.motionEnabled; NumberAnimation { duration: 420; easing.type: Easing.InOutCubic } }
+    readonly property alias actionPlayerItem: actionPlayer
+    readonly property alias behaviorDirectorItem: behaviorDirector
+    readonly property alias effectPlayerItem: wardrobeEffect
+    function triggerBehaviorHabit(index = -1): bool { return index >= 0 ? behaviorDirector.triggerHabit(index) : behaviorDirector.triggerNextHabit() }
     readonly property bool octopus: character==="octo"
+    readonly property bool marineCustom: Cast.isMarineCustom(character)
     readonly property var curves: Motion.forCharacter(character)
     readonly property var headCenter: octopus ? project(0,OctoRig.geometry.headOffset,0) : ({x:0,y:0,z:0,scale:1})
     readonly property real headSize: OctoRig.geometry.headSize
@@ -36,7 +79,6 @@ Item {
     property string powerProfile: AbyssRenderPolicy.powerProfile
     property bool bubblesEnabled: root.effectsEnabled
     property bool nearbyInteraction: false
-    readonly property bool bubble2DMode: root.powerProfile === "power-saver"
     property bool floorReflectionEnabled: false
     property string renderQuality: "quality"
     property real translucency: 0.16
@@ -47,28 +89,41 @@ Item {
     property real sway: 0
     property real shimmer: 0
     property real orbitPhase: 0
-    readonly property int _orbitSteps: root.effectiveNearbyInteraction ? 360 : 180
-    readonly property int orbitStep: Math.floor((((orbitPhase % 1) + 1) % 1) * _orbitSteps)
-    readonly property real orbitAngle: orbitStep * (Math.PI * 2 / _orbitSteps)
+    // Continuous (never quantised) orbit angle: stepping it in 1-2 degree
+    // increments made the bubbles visibly judder at 7-15 Hz.
+    readonly property real orbitAngle: (((orbitPhase % 1) + 1) % 1) * Math.PI * 2
     property real thinkingDriftPhase: 0
     readonly property real thinkingOrbitAngle: thinkingDriftPhase * Math.PI * 2
     readonly property real effectiveOrbitAngle: orbitAngle + thinkingOrbitAngle
     readonly property real orbitSpeedFactor: root.thinking ? 1.25 : 1.0
-    readonly property int bubbleCount: !root.bubblesEnabled ? 0 : root.qualityLevel > 1 ? 8 : root.qualityLevel > 0 ? 6 : 3
+    // Appearance follows the power profile automatically: Power Saver keeps
+    // the same 3D bubbles, just fewer of them, and eases their orbit to rest
+    // when nothing is happening.
+    readonly property int bubbleCount: !root.bubblesEnabled ? 0 : root.powerSaverActive ? Math.min(4, root.qualityLevel > 0 ? 4 : 3) : root.qualityLevel > 1 ? 8 : root.qualityLevel > 0 ? 6 : 3
     readonly property color thinkingBubbleColor: thinkingStage === "tool" ? "#68f5ff" : (thinkingStage === "deep" ? "#b89cff" : (thinkingStage === "drafting" ? "#ffe394" : Qt.lighter(liquidAccent, 1.38)))
     readonly property color thinkingSparkColor: thinkingStage === "tool" ? "#e0ffff" : (thinkingStage === "deep" ? "#f4eeff" : (thinkingStage === "drafting" ? "#fff8d6" : "#f5fdff"))
     function mixColor(a: color, b: color, t: real): color {
         const w = Math.max(0, Math.min(1, t))
         return Qt.rgba(a.r + (b.r - a.r) * w, a.g + (b.g - a.g) * w, a.b + (b.b - a.b) * w, a.a + (b.a - a.a) * w)
     }
+    readonly property var _bubblePhaseDeltas: {
+        const count = Math.max(1, root.bubbleCount)
+        const twoPi = Math.PI * 2
+        const out = []
+        for (let i = 0; i < count; ++i) {
+            const idle = Expressions.bubblePhase[i] ?? 0
+            const harm = (i / count) * twoPi
+            out.push((((harm - idle + Math.PI) % twoPi + twoPi) % twoPi) - Math.PI)
+        }
+        return out
+    }
     function bubbleOrbitPoint(index: int, lagRad: real): var {
         const count = Math.max(1, root.bubbleCount)
         const idlePhase = Expressions.bubblePhase[index] ?? 0
-        const harmonicPhase = (index / count) * Math.PI * 2
-        const phaseDelta = Math.atan2(Math.sin(harmonicPhase - idlePhase), Math.cos(harmonicPhase - idlePhase))
+        const phaseDelta = root._bubblePhaseDeltas[index] ?? 0
         const blend = Math.max(0, Math.min(1, root.thinkingBlend))
         const blendedPhase = idlePhase + phaseDelta * blend
-        const angle = root.bubble2DMode ? (blendedPhase - lagRad) : (root.effectiveOrbitAngle + blendedPhase - lagRad)
+        const angle = root.effectiveOrbitAngle + blendedPhase - lagRad
         const oc = Math.cos(angle)
         const os = Math.sin(angle)
         const wavePulse = blend > 0.001
@@ -80,11 +135,15 @@ Item {
         const thinkY = thinkCy + (wavePulse - 0.5) * 6.5 - 36.5 * os
         const localX = rx * oc
         const localY = blend > 0.001 ? (idleY + (thinkY - idleY) * blend) : idleY
-        const localZ = root.bubble2DMode ? 0 : (25 + blend * 2.5) * os
-        const depth = root.bubble2DMode ? 1 : root.projectZ(localX, localY, localZ)
+        const localZ = (25 + blend * 2.5) * os
+        const r = root.poseRotation
+        const sx = localX * root.poseScaleX
+        const sy = localY * root.poseScaleY
+        const sz = localZ * root.poseDepthScale
+        const depth = r[6] * sx + r[7] * sy + r[8] * sz
         return {
-            x: root.bubble2DMode ? (38 + localX * 0.92) : (38 + root.projectX(localX, localY, localZ)),
-            y: root.bubble2DMode ? (46.14 - localY * 0.92) : (46.14 - root.projectY(localX, localY, localZ)),
+            x: 38 + (r[0] * sx + r[1] * sy + r[2] * sz),
+            y: 46.14 - (r[3] * sx + r[4] * sy + r[5] * sz),
             depth: depth,
             wavePulse: wavePulse
         }
@@ -105,14 +164,16 @@ Item {
     readonly property real thinkingWave: thinking ? (0.5 - 0.5 * Math.cos(thinkingPhase * Math.PI * 2)) : 0
     property real thinkingBlend: thinking ? 1 : 0
     Behavior on thinkingBlend { enabled: root.motionEnabled; NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
-    readonly property bool propDampsInspect: thinking && (ambientProp === "book" || ambientProp === "coffee")
+    readonly property bool propDampsInspect: thinking && (effectiveAmbientProp === "book" || effectiveAmbientProp === "coffee")
+    property real musicBeatLevel: 0.0
+    readonly property real musicBeatSway: (effectiveAmbientProp === "headphones" || musicBeatLevel > 0.02) ? Math.sin(shimmer * Math.PI * 6) * (2.5 + musicBeatLevel * 5.5) : 0
     readonly property real thinkingFloatY: -thinkingBlend * (propDampsInspect || coworkPropVisible ? (0.8 + thinkingWave * 1.0) : (thinkingStage === "deep" ? (3.0 + thinkingWave * 2.6) : (2.6 + thinkingWave * 2.4)))
     readonly property real effectiveGaitLift: propDampsInspect ? gait.lift * 0.35 : gait.lift
     readonly property real effectiveGaitRoll: propDampsInspect ? gait.roll * 0.42 : gait.roll
     readonly property real effectiveGaitPitch: propDampsInspect ? gait.pitch * 0.42 : gait.pitch
-    readonly property real modelRoll:effectiveGaitRoll+(coworkPose?.roll ?? 0)
-    readonly property real modelYaw: viewYaw+gait.yaw+(coworkPose?.yaw ?? 0)
-    readonly property real modelPitch: viewPitch+effectiveGaitPitch+(coworkPose?.pitch ?? (ambientProp==="book" ? 5 : 0))
+    readonly property real modelRoll: effectiveGaitRoll + actionPlayer.roll + root.humTilt + (coworkPose?.roll ?? musicBeatSway)
+    readonly property real modelYaw: viewYaw + smoothedLookYaw + gait.yaw + actionPlayer.yaw + (coworkPose?.yaw ?? 0)
+    readonly property real modelPitch: viewPitch + smoothedLookPitch + effectiveGaitPitch + actionPlayer.pitch + (coworkPose?.pitch ?? (effectiveAmbientProp==="book" ? 5 : 0))
     // These three angles feed five ShaderEffect instances (torso + four
     // limbs). Convert each shared pose angle once per pose revision instead of
     // repeating identical degree-to-radian work in every consumer.
@@ -137,7 +198,7 @@ Item {
     readonly property vector4d handPoseUniform: zeroPoseUniform
     readonly property vector4d footPoseUniform: zeroPoseUniform
     readonly property vector4d limbPoseUniform: zeroPoseUniform
-    readonly property vector4d dropletMotionUniform: Qt.vector4d(0.35, 0, Math.round(pulse * 20) / 20, 0)
+    readonly property vector4d dropletMotionUniform: Qt.vector4d(0.35, 0, pulse, 0)
     readonly property vector4d dropletOpticsUniform: Qt.vector4d(0, 1, 0, 0)
     readonly property var poseRotation: Pose.rotation(modelYaw,modelPitch,modelRoll)
     readonly property real poseScaleX: gait.scaleX
@@ -161,6 +222,7 @@ Item {
     property bool grounded: true
     property bool dragging: false
     property bool traveling: false
+    property bool leaving: false
     property string ambientProp: ""
     property string motionAction: ""
     property real motionProgress: -1
@@ -184,7 +246,7 @@ Item {
     property int swallowCount: 1
     property real swallowStartX: 38
     property real swallowStartY: 8
-    readonly property var expressionProfile: Expressions.profile(expression)
+    readonly property var expressionProfile: Expressions.profile(effectiveExpression)
     property real expressionSquash: expressionProfile.squash
     readonly property real motionAmount: motionEnabled ? AbyssStyle.motionIntensity * motionScale : 0
     readonly property bool hovered: hoverHandler.hovered
@@ -195,6 +257,8 @@ Item {
     // presented frame and a supported API are the authoritative readiness.
     property bool framePresented: false
     readonly property bool softwareFallback: GraphicsInfo.api === GraphicsInfo.Software
+    readonly property bool marine3DMode: marineCustom && !softwareFallback && GraphicsInfo.api !== GraphicsInfo.Null
+    readonly property bool sharkGrin: character === "shark" && (["happy", "excited", "surprised"].includes(String(expressionProfile?.name ?? effectiveExpression ?? "")) || mouthCurve > 0.28 || chompPhase > 0.05)
     readonly property bool materialReady: framePresented && GraphicsInfo.api !== GraphicsInfo.Software
         && GraphicsInfo.api !== GraphicsInfo.Null && material.status !== ShaderEffect.Error
     Window.onWindowChanged: root.framePresented = false
@@ -206,9 +270,36 @@ Item {
     signal chatRequested()
     signal pocketRequested()
     signal pressed()
+    signal petted(string character)
     signal settingsRequested()
+    property int _effectTriggerSeq: 0
+    property string _effectBurstOverride: ""
+    function _playEffectBurst(burstOverride = ""): void {
+        if (!effectsEnabled || !motionEnabled) return
+        _effectBurstOverride = String(burstOverride || "")
+        _effectTriggerSeq = _effectTriggerSeq + 1
+    }
+    onActionSeqChanged: if (actionSeq > _lastActionSeq) { _lastActionSeq = actionSeq; actionPlayer.play(actionId) }
+    onTrickSeqChanged: if (trickSeq > _lastTrickSeq) { _lastTrickSeq = trickSeq; triggerTrick(trickKind) }
+    readonly property bool rewardCelebrating: wardrobeEffect.playing
+    property int _lastCelebrationSeq: 0
+    onCelebrationSeqChanged: if (celebrationSeq > _lastCelebrationSeq) {
+        _lastCelebrationSeq = celebrationSeq
+        _playEffectBurst(celebrationKind || "confetti")
+    }
+    function triggerTrick(kind = ""): void {
+        const key = String(kind || Cast.meta(root.character).signatureTrick)
+        actionPlayer.play(key)
+    }
     function reactToTap(px,py): void {
         pressed()
+        if (!root.enabled || root.leaving)
+            return
+        const prevCel = root.celebrationSeq
+        petted(root.character)
+        if (root.celebrationSeq === prevCel) {
+            _playEffectBurst("heart")
+        }
         if (!motionEnabled) return
         tapX=Math.max(8,Math.min(width-8,px)); tapY=Math.max(12,Math.min(height-12,py))
         squashBurst.restart(); tapBurst.restart()
@@ -246,6 +337,29 @@ Item {
         progress: root.gripProgress
         motionEnabled: root.tentacleGrip && root.motionEnabled && root.visible
     }
+    readonly property real gripWrapAmount: root.tentacleGrip ? gripMotion.sample("gripWrap") : 0
+
+    CompanionActionPlayer {
+        id: actionPlayer
+        body: root
+        motionEnabled: root.motionEnabled
+        motionScale: root.motionScale
+        direction: Math.abs(root.walkingDirection) > 0.05 ? root.walkingDirection : 1
+        onEffectRequested: burstKind => root._playEffectBurst(burstKind)
+    }
+    CompanionBehaviorDirector {
+        id: behaviorDirector
+        body: root
+        equippedBehavior: root.equippedBehavior
+        powerSaver: root.powerSaverActive
+        motionEnabled: root.motionEnabled
+        blocked: root.behaviorBlocked || root.dragging || root.traveling || root.walking || root.flying
+            || root.pocketDragActive || root.swallowPhase < 0.99 || root.thinking || root.coworkPropVisible
+            || root.hovered || root.turnEffect !== "" || root.tentacleGrip || root.ambientProp !== ""
+            || actionPlayer.active || !root._windowVisible
+        onActionRequested: aid => actionPlayer.play(aid)
+        onEffectRequested: burstKind => root._playEffectBurst(burstKind)
+    }
 
     // Preserve placement and native input bounds. The body itself is square.
     implicitWidth: 76
@@ -256,11 +370,17 @@ Item {
     transform: [
         Scale {
             origin.x: root.width * 0.5; origin.y: root.octopus ? 74.5 : 77.5
-            xScale: 1 + (root.stateSquash + root.expressionSquash) * 0.05 - root.stateStretch * 0.025 + root.squash * 0.06
-            yScale: 1 - (root.stateSquash + root.expressionSquash) * 0.035 + root.stateStretch * 0.06 - root.squash * 0.05
+            xScale: (1 + (root.stateSquash + root.expressionSquash + root.napSquash) * 0.05 - root.stateStretch * 0.025 + root.squash * 0.06 - root.gripWrapAmount * 0.045) * actionPlayer.scaleX
+            yScale: (1 - (root.stateSquash + root.expressionSquash + root.napSquash) * 0.035 + root.stateStretch * 0.06 - root.squash * 0.05 + root.gripWrapAmount * 0.05) * actionPlayer.scaleY
+        },
+        // Action flips pivot on the body centre so spins turn in place cleanly.
+        Rotation {
+            origin.x: root.width * 0.5; origin.y: root.height * 0.5
+            angle: actionPlayer.rotZ
         },
         Translate {
-            y: (gait.active || root.grounded ? 0 : root.bob) * root.motionAmount + (1 - root.reveal) * 6 * root.motionAmount
+            x: actionPlayer.tx
+            y: actionPlayer.ty + (gait.active || root.grounded ? 0 : root.bob) * root.motionAmount + (1 - root.reveal) * 6 * root.motionAmount
         }
     ]
     Item {
@@ -338,6 +458,52 @@ Item {
         live: root.floorReflectionEnabled && root.visible && root._windowVisible && root.grounded && root.detailedEffects && (!root.idleLoopPaused || gait.active)
         visible: false
     }
+    // Single on-demand 32x32 3D droplet render reused across all 6-8 orbiting
+    // bubbles while idle/normal (live: false, updated only when material colors,
+    // translucency or pulse change). Live per-bubble ShaderEffects mount only
+    // during thinkingBlend > 0.001 when each bubble tints independently.
+    readonly property bool _orbitalCacheEligible: root.bubbleCount > 0 && !root.softwareFallback
+        && GraphicsInfo.api !== GraphicsInfo.Null && material.status !== ShaderEffect.Error
+    function _requestOrbitalBubbleUpdate(): void {
+        if (root._orbitalCacheEligible && orbitalBubbleAtlas.sourceItem !== null)
+            orbitalBubbleAtlas.scheduleUpdate()
+    }
+    onLiquidAccentChanged: root._requestOrbitalBubbleUpdate()
+    onReflectionColorChanged: root._requestOrbitalBubbleUpdate()
+    onTranslucencyChanged: root._requestOrbitalBubbleUpdate()
+    onPulseChanged: root._requestOrbitalBubbleUpdate()
+    onFramePresentedChanged: if (root.framePresented) root._requestOrbitalBubbleUpdate()
+    on_WindowVisibleChanged: if (root._windowVisible) root._requestOrbitalBubbleUpdate()
+    onVisibleChanged: if (root.visible) root._requestOrbitalBubbleUpdate()
+    Component.onCompleted: root._requestOrbitalBubbleUpdate()
+    ShaderEffect {
+        id: orbitalBubbleMaster
+        objectName: "aquaOrbitalBubbleMaster"
+        width: 32; height: 32
+        x: -64; y: -64
+        visible: root._orbitalCacheEligible && status !== ShaderEffect.Error
+        property color accent: root.liquidAccent
+        property color specular: root.reflectionColor
+        property vector4d motion: root.dropletMotionUniform
+        property vector4d optics: root.dropletOpticsUniform
+        property vector4d rendering: root.smallMaterialRenderingUniform
+        property vector4d pose: root.zeroPoseUniform
+        fragmentShader: Qt.resolvedUrl("WaterDropletMaterial.frag.qsb")
+        onStatusChanged: if (status !== ShaderEffect.Error) root._requestOrbitalBubbleUpdate()
+    }
+    ShaderEffectSource {
+        id: orbitalBubbleAtlas
+        objectName: "aquaOrbitalBubbleAtlas"
+        width: 32; height: 32
+        textureSize: Qt.size(32, 32)
+        sourceItem: (root._orbitalCacheEligible && orbitalBubbleMaster.status !== ShaderEffect.Error) ? orbitalBubbleMaster : null
+        hideSource: true
+        live: false
+        mipmap: true
+        smooth: true
+        visible: false
+        onSourceItemChanged: if (sourceItem !== null) scheduleUpdate()
+    }
     // Reflect only our body, bubbles and face; never desktop content.
     Item {
         id: reflectionLayer
@@ -347,6 +513,33 @@ Item {
             objectName: "aquaWaterLimbs"
             model: 0
             Item {}
+        }
+        Loader {
+            id: rewardAuraLoader
+            objectName: "aquaRewardAuraLoader"
+            active: root.auraActive
+            y: torso.y
+            width: root.width; height: root.height
+            z: -10
+            sourceComponent: WardrobeAura {
+                body: root
+                itemId: root.equippedAura
+                visualOverride: root.auraVisualOverride
+                renderLayer: "back"
+            }
+        }
+        Loader {
+            id: wardrobeClothesBackLoader
+            active: root.equippedClothes !== "none" || root.clothesVisualOverride !== null
+            y: torso.y
+            width: root.width; height: root.height
+            z: -8
+            sourceComponent: WardrobeClothes {
+                body: root
+                itemId: root.equippedClothes
+                visualOverride: root.clothesVisualOverride
+                renderLayer: "back"
+            }
         }
         Loader {
             active: root.octopus
@@ -377,21 +570,114 @@ Item {
             id: torso
             width: root.width; height: root.height
             y: root.effectiveGaitLift + (root.reactionLift + (gait.active || !root.grounded ? 0 : root.bob * 0.35) + root.thinkingFloatY) * root.motionAmount
-            // Rounded vector fallback for software/error; volume optics require a GPU.
             Loader {
-                active: root.softwareFallback || material.status === ShaderEffect.Error
+                id: marineBodyLoader
+                objectName: "marineCompanionBodyLoader"
+                active: root.marineCustom
+                anchors.fill: parent
+                sourceComponent: MarineCompanionBody {
+                    body: root
+                    character: root.character
+                }
+            }
+            Loader {
+                id: turnEffectsLoader
+                objectName: "companionTurnEffectsLoader"
+                active: root.turnEffect !== "" && root.effectsEnabled
+                anchors.fill: parent
+                z: 6
+                sourceComponent: CompanionTurnEffects {
+                    body: root
+                    turnClip: root.turnEffect
+                    progress: root.turnProgress
+                }
+            }
+            Loader {
+                id: wardrobeClothesFrontLoader
+                active: root.equippedClothes !== "none" || root.clothesVisualOverride !== null
+                anchors.fill: parent
+                z: 7
+                sourceComponent: WardrobeClothes {
+                    body: root
+                    itemId: root.equippedClothes
+                    visualOverride: root.clothesVisualOverride
+                    renderLayer: "front"
+                }
+            }
+            Loader {
+                id: rewardEffectsLoader
+                objectName: "aquaRewardEffectsLoader"
+                active: root.equippedAccessory !== "none" || root.accessoryVisualOverride !== null
+                anchors.fill: parent
+                z: 8
+                sourceComponent: WardrobeAccessory {
+                    body: root
+                    itemId: root.equippedAccessory
+                    visualOverride: root.accessoryVisualOverride
+                    renderLayer: "head"
+                }
+            }
+            Loader {
+                id: wardrobeAuraFrontLoader
+                active: root.auraActive
+                anchors.fill: parent
+                z: 9
+                sourceComponent: WardrobeAura {
+                    body: root
+                    itemId: root.equippedAura
+                    visualOverride: root.auraVisualOverride
+                    renderLayer: "front"
+                }
+            }
+            WardrobeEffect {
+                id: wardrobeEffect
+                anchors.fill: parent
+                z: 10
+                body: root
+                itemId: root.equippedEffect
+                triggerSeq: root._effectTriggerSeq
+                burstOverride: root._effectBurstOverride
+                visualOverride: root.effectVisualOverride
+            }
+            // Rounded vector fallback only for the software renderer or a shader
+            // error; every companion's volume optics otherwise require a GPU.
+            Loader {
+                objectName: "aquaSoftwareFallbackBody"
+                active: root.marineCustom ? !root.marine3DMode : (root.softwareFallback || material.status === ShaderEffect.Error)
                 anchors.fill: parent
                 sourceComponent: Item {
-                    Rectangle {
+                    // Octo: plump flat chibi head with rim, glass gloss and freckle glow.
+                    Shape {
+                        id: octoFlatHead
                         visible: root.octopus
-                        x: material.x; y: material.y; width: material.width; height: material.height
-                        radius: width / 2
-                        gradient: Gradient {
-                            GradientStop { position: 0; color: Qt.darker(root.liquidAccent, 1.7) }
-                            GradientStop { position: .6; color: root.liquidAccent }
-                            GradientStop { position: 1; color: root.reflectionColor }
+                        // Match the 3D round head: radius 0.89 of the 1.075 half-box, centred 1.5% low.
+                        width: material.width * 0.828; height: width
+                        x: material.x + (material.width - width) / 2
+                        y: material.y + material.height * 0.515 - height / 2
+                        antialiasing: true
+                        preferredRendererType: Shape.CurveRenderer
+                        ShapePath {
+                            strokeWidth: 1.1; strokeColor: root.mixColor(root.reflectionColor, "#ffffff", 0.35)
+                            fillGradient: RadialGradient {
+                                centerX: octoFlatHead.width * 0.38; centerY: octoFlatHead.height * 0.30
+                                centerRadius: octoFlatHead.width * 0.72
+                                focalX: centerX; focalY: centerY
+                                GradientStop { position: 0; color: Qt.lighter(root.liquidAccent, 1.35) }
+                                GradientStop { position: 0.55; color: root.liquidAccent }
+                                GradientStop { position: 1; color: Qt.darker(root.liquidAccent, 1.55) }
+                            }
+                            startX: 0; startY: octoFlatHead.height / 2
+                            PathArc { x: octoFlatHead.width; y: octoFlatHead.height / 2; radiusX: octoFlatHead.width / 2; radiusY: octoFlatHead.height / 2 }
+                            PathArc { x: 0; y: octoFlatHead.height / 2; radiusX: octoFlatHead.width / 2; radiusY: octoFlatHead.height / 2 }
+                        }
+                        ShapePath {
+                            strokeWidth: 0; fillColor: Qt.alpha("#ffffff", 0.34)
+                            startX: octoFlatHead.width * 0.20; startY: octoFlatHead.height * 0.34
+                            PathCubic { x: octoFlatHead.width * 0.50; y: octoFlatHead.height * 0.14; control1X: octoFlatHead.width * 0.22; control1Y: octoFlatHead.height * 0.20; control2X: octoFlatHead.width * 0.36; control2Y: octoFlatHead.height * 0.12 }
+                            PathCubic { x: octoFlatHead.width * 0.20; y: octoFlatHead.height * 0.34; control1X: octoFlatHead.width * 0.40; control1Y: octoFlatHead.height * 0.24; control2X: octoFlatHead.width * 0.27; control2Y: octoFlatHead.height * 0.30 }
                         }
                     }
+                    // Aqua: flat chibi droplet with deep-to-bright water gradient, rim and gloss.
                     Shape {
                         x: 0; y: 7; width: 76; height: 76
                         visible: !root.octopus
@@ -399,10 +685,10 @@ Item {
                         antialiasing: true
                         preferredRendererType: Shape.CurveRenderer
                         ShapePath {
-                            strokeWidth: 1; strokeColor: root.reflectionColor
+                            strokeWidth: 1.1; strokeColor: root.mixColor(root.reflectionColor, "#ffffff", 0.35)
                             fillGradient: LinearGradient {
                                 x1: 38; y1: 0; x2: 38; y2: 76
-                                GradientStop { position: 0; color: Qt.darker(root.liquidAccent, 2.2) }
+                                GradientStop { position: 0; color: Qt.darker(root.liquidAccent, 1.9) }
                                 GradientStop { position: 0.55; color: root.liquidAccent }
                                 GradientStop { position: 1; color: Qt.lighter(root.liquidAccent, 1.65) }
                             }
@@ -414,6 +700,27 @@ Item {
                             PathCubic { x: 61; y: 28.5; control1X: 70.9; control1Y: 41; control2X: 68; control2Y: 34 }
                             PathCubic { x: 38; y: 4.2; control1X: 53; control1Y: 21; control2X: 44; control2Y: 14 }
                         }
+                        // Inner luminous core near the base, like the 3D caustic.
+                        ShapePath {
+                            strokeWidth: 0; fillColor: Qt.alpha(Qt.lighter(root.liquidAccent, 1.8), 0.42)
+                            startX: 18; startY: 56
+                            PathCubic { x: 58; y: 56; control1X: 24; control1Y: 48; control2X: 52; control2Y: 48 }
+                            PathCubic { x: 38; y: 67; control1X: 58; control1Y: 63; control2X: 48; control2Y: 67 }
+                            PathCubic { x: 18; y: 56; control1X: 28; control1Y: 67; control2X: 18; control2Y: 63 }
+                        }
+                        // Glass highlight on the upper-left shoulder.
+                        ShapePath {
+                            strokeWidth: 0; fillColor: Qt.alpha("#ffffff", 0.36)
+                            startX: 16; startY: 40
+                            PathCubic { x: 30; y: 20; control1X: 16; control1Y: 31; control2X: 22; control2Y: 24 }
+                            PathCubic { x: 16; y: 40; control1X: 26; control1Y: 28; control2X: 20; control2Y: 34 }
+                        }
+                        ShapePath {
+                            strokeWidth: 0; fillColor: Qt.alpha("#ffffff", 0.55)
+                            startX: 52; startY: 30
+                            PathArc { x: 57; y: 30; radiusX: 2.5; radiusY: 2.5 }
+                            PathArc { x: 52; y: 30; radiusX: 2.5; radiusY: 2.5 }
+                        }
                     }
                 }
             }
@@ -423,14 +730,14 @@ Item {
                 x: root.octopus ? 38+root.headCenter.x-root.headSize/2 : 0
                 y: root.octopus ? 46.14-root.headCenter.y-root.headSize/2 : 7
                 width: root.octopus ? root.headSize : 76; height: width
-                visible: GraphicsInfo.api !== GraphicsInfo.Software
+                visible: !root.marineCustom && GraphicsInfo.api !== GraphicsInfo.Software
                 property color accent: root.liquidAccent
                 property color specular: root.reflectionColor
-                property vector4d motion: Qt.vector4d(root.shimmer, root.stateTip + root.sway * 0.25,
-                    Math.max(root.pulse,root.tapPulse*.65) + root.hoverAmount*.16 + (root.thinkingBlend > 0.001 ? root.thinkingBlend * ((root.thinkingStage === "tool" ? 0.36 : 0.26) + root.thinkingWave * 0.56) : 0), root.effectsEnabled ? 1 : 0)
-                property vector4d optics: Qt.vector4d(root.modelYawRadians, root.octopus ? 4 : 0, 0, 0)
-                property vector4d rendering: root.materialRenderingUniform
-                property vector4d pose:Qt.vector4d(root.materialPitchRadians,root.modelRollRadians,root.poseScaleX-1,root.poseScaleY-1)
+                property vector4d motion: visible ? Qt.vector4d(root.shimmer, root.stateTip + root.sway * 0.25,
+                    Math.max(root.pulse,root.tapPulse*.65) + root.hoverAmount*.16 + (root.thinkingBlend > 0.001 ? root.thinkingBlend * ((root.thinkingStage === "tool" ? 0.36 : 0.26) + root.thinkingWave * 0.56) : 0), root.effectsEnabled ? 1 : 0) : root.zeroPoseUniform
+                property vector4d optics: visible ? Qt.vector4d(root.modelYawRadians, root.octopus ? 4 : 0, 0, 0) : root.zeroPoseUniform
+                property vector4d rendering: visible ? root.materialRenderingUniform : root.zeroPoseUniform
+                property vector4d pose: visible ? Qt.vector4d(root.materialPitchRadians,root.modelRollRadians,root.poseScaleX-1,root.poseScaleY-1) : root.zeroPoseUniform
                 fragmentShader: Qt.resolvedUrl("WaterDropletMaterial.frag.qsb")
             }
             // Decorative droplets fit the enclosing host; the body hitbox stays 76x92.
@@ -441,11 +748,11 @@ Item {
                     id: floatingDroplet
                     required property int index
                     readonly property real _blend: Math.max(0, Math.min(1, root.thinkingBlend))
+                    readonly property bool _useLiveThinkingShader: root.thinkingBlend > 0.001 && root.effectsEnabled
                     readonly property real _idlePhase: Expressions.bubblePhase[index] ?? 0
-                    readonly property real _harmonicPhase: (index / Math.max(1, root.bubbleCount)) * Math.PI * 2
-                    readonly property real _phaseDelta: Math.atan2(Math.sin(_harmonicPhase - _idlePhase), Math.cos(_harmonicPhase - _idlePhase))
+                    readonly property real _phaseDelta: root._bubblePhaseDeltas[index] ?? 0
                     readonly property real _blendedPhase: _idlePhase + _phaseDelta * _blend
-                    readonly property real _angle: root.bubble2DMode ? _blendedPhase : (root.effectiveOrbitAngle + _blendedPhase)
+                    readonly property real _angle: root.effectiveOrbitAngle + _blendedPhase
                     readonly property real _oc: Math.cos(_angle)
                     readonly property real _os: Math.sin(_angle)
                     readonly property real thinkPulse: _blend > 0.001
@@ -456,57 +763,54 @@ Item {
                     readonly property real _thinkY: (root.octopus ? 13.0 : 8.5) + (thinkPulse - 0.5) * 6.5 - 36.5 * _os
                     readonly property real _localX: _rx * _oc
                     readonly property real _localY: _blend > 0.001 ? (_idleY + (_thinkY - _idleY) * _blend) : _idleY
-                    readonly property real _localZ: root.bubble2DMode ? 0 : (25 + _blend * 2.5) * _os
-                    readonly property real depth: root.bubble2DMode ? 1 : root.projectZ(_localX, _localY, _localZ)
-                    x: (root.bubble2DMode ? (38 + _localX * 0.92) : (38 + root.projectX(_localX, _localY, _localZ))) - width / 2
-                    y: (root.bubble2DMode ? (46.14 - _localY * 0.92) : (46.14 - root.projectY(_localX, _localY, _localZ))) - height / 2
-                    z: root.bubble2DMode ? 1 : (depth < 0 ? -1 : 2)
-                    opacity: root.bubble2DMode ? 0.9 : (depth < 0 ? (0.78 + root.thinkingBlend * 0.10) : 1)
+                    readonly property real _localZ: (25 + _blend * 2.5) * _os
+                    readonly property var _r: root.poseRotation
+                    readonly property real _sx: _localX * root.poseScaleX
+                    readonly property real _sy: _localY * root.poseScaleY
+                    readonly property real _sz: _localZ * root.poseDepthScale
+                    readonly property real depth: _r[6] * _sx + _r[7] * _sy + _r[8] * _sz
+                    x: 38 + (_r[0] * _sx + _r[1] * _sy + _r[2] * _sz) - width / 2
+                    y: 46.14 - (_r[3] * _sx + _r[4] * _sy + _r[5] * _sz) - height / 2
+                    z: depth < 0 ? -1 : 2
+                    // Smooth depth fade instead of a hard front/back opacity flip.
+                    opacity: 0.78 + root.thinkingBlend * 0.10 + (0.22 - root.thinkingBlend * 0.10) * Math.max(0, Math.min(1, depth / 40 + 0.5))
                     width: Expressions.dropletSize[index]; height: width
                     scale: 1 + root.thinkingBlend * (0.04 + thinkPulse * 0.24)
-                    Rectangle {
-                        objectName: "aquaDroplet2D"
-                        anchors.fill: parent
-                        visible: root.bubble2DMode
-                        radius: width * 0.5
-                        border.width: width >= 8 ? 0.85 : 0.6
-                        border.color: Qt.alpha(root.reflectionColor, 0.78)
-                        gradient: Gradient {
-                            GradientStop { position: 0.0; color: Qt.alpha(root.reflectionColor, 0.88) }
-                            GradientStop { position: 0.42; color: Qt.alpha(root.liquidAccent, 0.42) }
-                            GradientStop { position: 1.0; color: Qt.alpha(root.liquidAccent, 0.82) }
-                        }
-                        Rectangle {
-                            visible: parent.width >= 6
-                            width: Math.max(1.6, parent.width * 0.26)
-                            height: width
-                            x: parent.width * 0.22
-                            y: parent.height * 0.18
-                            radius: width * 0.5
-                            color: Qt.alpha("#ffffff", 0.72)
-                        }
-                    }
-                    ShaderEffect {
+                    Item {
                         id: droplet3d
                         objectName: "aquaDroplet3D"
                         anchors.fill: parent
-                        visible: !root.bubble2DMode && !root.softwareFallback && status !== ShaderEffect.Error && material.status !== ShaderEffect.Error
-                        property color accent: root.thinkingBlend > 0.001 && root.effectsEnabled
-                            ? root.mixColor(root.liquidAccent, root.thinkingBubbleColor, root.thinkingBlend * (0.35 + 0.50 * floatingDroplet.thinkPulse))
-                            : root.liquidAccent
-                        property color specular: root.thinkingBlend > 0.001 && root.effectsEnabled
-                            ? root.mixColor(root.reflectionColor, "#ffffff", root.thinkingBlend * (0.30 + 0.55 * floatingDroplet.thinkPulse))
-                            : root.reflectionColor
-                        property vector4d motion: root.dropletMotionUniform
-                        property vector4d optics: root.dropletOpticsUniform
-                        property vector4d rendering: root.smallMaterialRenderingUniform
-                        property vector4d pose: root.zeroPoseUniform
-                        fragmentShader: Qt.resolvedUrl("WaterDropletMaterial.frag.qsb")
+                        visible: !root.softwareFallback && orbitalBubbleMaster.status !== ShaderEffect.Error
+                            && material.status !== ShaderEffect.Error
+                            && (liveDropletLoader.item?.status !== ShaderEffect.Error)
+                        ShaderEffect {
+                            id: cachedDropletSprite
+                            anchors.fill: parent
+                            visible: !floatingDroplet._useLiveThinkingShader && orbitalBubbleAtlas.sourceItem !== null
+                            property var source: orbitalBubbleAtlas
+                        }
+                        Loader {
+                            id: liveDropletLoader
+                            anchors.fill: parent
+                            active: floatingDroplet._useLiveThinkingShader && !root.softwareFallback && material.status !== ShaderEffect.Error
+                            sourceComponent: ShaderEffect {
+                                anchors.fill: parent
+                                property color accent: root.mixColor(root.liquidAccent, root.thinkingBubbleColor, root.thinkingBlend * (0.35 + 0.50 * floatingDroplet.thinkPulse))
+                                property color specular: root.mixColor(root.reflectionColor, "#ffffff", root.thinkingBlend * (0.30 + 0.55 * floatingDroplet.thinkPulse))
+                                property vector4d motion: root.dropletMotionUniform
+                                property vector4d optics: root.dropletOpticsUniform
+                                property vector4d rendering: root.smallMaterialRenderingUniform
+                                property vector4d pose: root.zeroPoseUniform
+                                fragmentShader: Qt.resolvedUrl("WaterDropletMaterial.frag.qsb")
+                            }
+                        }
                     }
                     Loader {
                         objectName: "aquaDropletFallback"
                         anchors.fill: parent
-                        active: !root.bubble2DMode && (root.softwareFallback || droplet3d.status === ShaderEffect.Error || material.status === ShaderEffect.Error)
+                        active: root.softwareFallback || orbitalBubbleMaster.status === ShaderEffect.Error
+                            || material.status === ShaderEffect.Error
+                            || (liveDropletLoader.item?.status === ShaderEffect.Error)
                         sourceComponent: Shape {
                             antialiasing: true
                             preferredRendererType: Shape.CurveRenderer
@@ -582,12 +886,15 @@ Item {
                 }
                 WaterDropletFace {
                     width: parent.width; height: parent.height
-                    y: root.octopus ? -7 : 0
-                    scale: root.octopus ? .9 : 1
+                    y: root.octopus ? -7 : Cast.meta(root.character).faceOffsetY
+                    scale: root.octopus ? .9 : Cast.meta(root.character).faceScale
                     transformOrigin: Item.TopLeft
-                    transform: Translate {x:root.octopus ? 3.8 : 0;y:root.octopus ? 5.4 : 0}
-                    expression: root.expression
-                    cheeksVisible: !root.octopus
+                    transform: Translate {
+                        x: Cast.meta(root.character).faceOffsetX
+                        y: root.octopus ? 5.4 : 0
+                    }
+                    expression: (root.tentacleGrip && !root.octopus && root.gripWrapAmount > 0.25 && !root.effectiveExpression) ? "surprised" : root.effectiveExpression
+                    cheeksVisible: root.tentacleGrip ? true : !root.octopus
                     viewYaw: root.modelYaw
                     accent: root.liquidAccent
                     eyeOpen: root.coworkPose?.eyeOpen !== undefined ? root.eyeOpen * root.coworkPose.eyeOpen : root.eyeOpen
@@ -595,17 +902,17 @@ Item {
                     // Pointer feedback is interpolated locally, never streamed over IPC.
                     // The actor projects observed coordinates into this face's
                     // orientation, including sideways and upper water rims.
-                    gazeX: root.gazeX
-                    gazeY: root.gazeY
+                    gazeX: root.effectiveGazeX
+                    gazeY: root.effectiveGazeY
                     microX: (root.thinking && root.motionEnabled && !root.traveling && !root.hovered)
-                        ? (root.ambientProp === "book"
+                        ? (root.effectiveAmbientProp === "book"
                             ? Math.sin(root.thinkingPhase * Math.PI * 2) * 0.42
                             : root.coworkPropVisible
                                 ? Math.sin(root.thinkingPhase * Math.PI * 2) * 0.36
                                 : Math.sin(root.thinkingPhase * Math.PI * 2) * 0.38)
                         : (root.motionEnabled && !root.traveling ? root.sway * .16 : 0)
                     microY: (root.thinking && root.motionEnabled && !root.traveling && !root.hovered)
-                        ? (root.ambientProp === "book"
+                        ? (root.effectiveAmbientProp === "book"
                             ? 0.34 + 0.08 * Math.cos(root.thinkingPhase * Math.PI * 4)
                             : root.coworkPropVisible
                                 ? 0.26
@@ -619,6 +926,53 @@ Item {
                     motionEnabled: root.motionEnabled
                     qualityLevel: root.qualityLevel
                 }
+                // Chomp's mini fangs ride the face plane so they stay under the
+                // grin in both the 3D volume and the flat 2D style.
+                Loader {
+                    objectName: "sharkGrinFangs"
+                    active: root.sharkGrin
+                    anchors.fill: parent
+                    sourceComponent: Shape {
+                        antialiasing: true
+                        preferredRendererType: Shape.CurveRenderer
+                        ShapePath {
+                            strokeWidth: 0; fillColor: "#ffffff"
+                            startX: 31; startY: 60.5
+                            PathLine { x: 33.2; y: 64.2 }
+                            PathLine { x: 35.4; y: 60.5 }
+                        }
+                        ShapePath {
+                            strokeWidth: 0; fillColor: "#ffffff"
+                            startX: 40.6; startY: 60.5
+                            PathLine { x: 42.8; y: 64.2 }
+                            PathLine { x: 45; y: 60.5 }
+                        }
+                    }
+                }
+                // Face-plane accessories (glasses, sunglasses, monocle, goggles,
+                // star_glasses, mask) share WaterDropletFace's exact offset/scale
+                // inside faceOverlay so they follow 3D yaw, pitch, and fade naturally.
+                Loader {
+                    id: wardrobeAccessoryFaceLoader
+                    active: root.equippedAccessory !== "none" || root.accessoryVisualOverride !== null
+                    anchors.fill: parent
+                    sourceComponent: Item {
+                        width: faceOverlay.width; height: faceOverlay.height
+                        y: root.octopus ? -7 : Cast.meta(root.character).faceOffsetY
+                        scale: root.octopus ? .9 : Cast.meta(root.character).faceScale
+                        transformOrigin: Item.TopLeft
+                        transform: Translate {
+                            x: Cast.meta(root.character).faceOffsetX
+                            y: root.octopus ? 5.4 : 0
+                        }
+                        WardrobeAccessory {
+                            body: root
+                            itemId: root.equippedAccessory
+                            visualOverride: root.accessoryVisualOverride
+                            renderLayer: "face"
+                        }
+                    }
+                }
             }
         }
     }
@@ -631,8 +985,8 @@ Item {
             readonly property real progress: Math.max(0, Math.min(1, (root.swallowPhase - index * 0.07) / 0.76))
             readonly property real flightT: Math.min(1, progress / 0.72)
             readonly property real bellyT: Math.max(0, (progress - 0.72) / 0.28)
-            readonly property real mouthX: 38 + (root.octopus ? 3.8 : 0)
-            readonly property real mouthY: 60.5 + (root.octopus ? -1.6 : 0) + root.effectiveGaitLift + root.reactionLift * root.motionAmount
+            readonly property real mouthX: 38 + Cast.meta(root.character).faceOffsetX
+            readonly property real mouthY: (root.octopus ? -1.6 : Cast.meta(root.character).faceOffsetY) + 62 * (root.octopus ? 0.9 : Cast.meta(root.character).faceScale) + root.effectiveGaitLift + root.reactionLift * root.motionAmount
             readonly property real bellyX: 38 + (root.octopus ? 2.0 : 0)
             readonly property real bellyY: 74 + (root.octopus ? -2.0 : 0) + root.effectiveGaitLift
             readonly property real originX: root.swallowStartX + (index - (root.swallowCount - 1) * 0.5) * 9
@@ -712,11 +1066,11 @@ Item {
     Loader {
         id: ambientPropLoader
         objectName: "aquaAmbientPropLoader"
-        active: root.ambientProp !== "" && !root.coworkPropVisible && !root.walking && !root.flying && !root.dragging && !root.traveling
+        active: root.effectiveAmbientProp !== "" && !root.coworkPropVisible && !root.walking && !root.flying && !root.dragging && !root.traveling
         z: 3
         sourceComponent: AquaAmbientProp {
             body: root
-            propKind: root.ambientProp
+            propKind: root.effectiveAmbientProp
             accentColor: root.liquidAccent
             specularColor: root.reflectionColor
             shimmer: root.shimmer
@@ -819,13 +1173,19 @@ Item {
     }
     onMotionEnabledChanged: {
         if (!motionEnabled) {
-            squashBurst.stop(); reactionBounce.stop(); shineBurst.stop(); tapBurst.stop(); swallowBurst.stop()
+            squashBurst.stop(); reactionBounce.stop(); shineBurst.stop(); tapBurst.stop(); swallowBurst.stop(); actionPlayer.stop(); wardrobeEffect.stop()
             squash = 0; bob = 0; sway = 0; orbitPhase = 0; thinkingPhase = 0; thinkingDriftPhase = 0; reactionPhase = 1; reactionRipple = 0; shine = 0; tapPhase = 1; tapPulse = 0; swallowPhase = 1; chompPhase = 0
+        }
+    }
+    onLeavingChanged: {
+        if (leaving) {
+            squashBurst.stop(); reactionBounce.stop(); tapBurst.stop(); shineBurst.stop(); actionPlayer.stop()
+            squash = 0; reactionPhase = 1; reactionRipple = 0; tapPhase = 1; tapPulse = 0; shine = 0
         }
     }
     onThinkingChanged: if (!thinking) thinkingPhase = 0
     onExpressionChanged: {
-        if (motionEnabled && ["happy", "excited", "surprised", "alert"].includes(expression)) {
+        if (motionEnabled && !root.leaving && !actionPlayer.active && ["happy", "excited", "surprised", "alert"].includes(expression)) {
             reactionBounce.restart()
             if (["happy", "excited"].includes(expression) && effectsEnabled) shineBurst.restart()
         }
@@ -868,13 +1228,13 @@ Item {
         NumberAnimation { target: root; property: "swallowPhase"; from: 0; to: 1; duration: 680; easing.type: Easing.InOutQuad }
         SequentialAnimation {
             PauseAnimation { duration: 240 }
-            NumberAnimation { target: root; property: "chompPhase"; from: 0; to: 1.5; duration: 420; easing.type: Easing.InOutSine }
-            PropertyAction { target: root; property: "chompPhase"; value: 0 }
+            NumberAnimation { target: root; property: "chompPhase"; from: 0; to: 1.0; duration: 360; easing.type: Easing.InOutSine }
+            NumberAnimation { target: root; property: "chompPhase"; to: 0; duration: 80; easing.type: Easing.OutQuad }
         }
     }
     readonly property bool powerSaverActive: root.powerProfile === "power-saver" || Boolean(Config.options?.performance?.lowPower ?? false)
     readonly property bool _windowVisible: root.Window.window ? root.Window.window.visible : true
-    readonly property bool burstActive: squashBurst.running || tapBurst.running || reactionBounce.running || shineBurst.running || swallowBurst.running
+    readonly property bool burstActive: squashBurst.running || tapBurst.running || reactionBounce.running || shineBurst.running || swallowBurst.running || actionPlayer.active || wardrobeEffect.playing
     readonly property bool idleLoopPaused: !root._windowVisible || root.motionAmount <= 0.001 || (root.quietSettled && !root.thinking && !root.burstActive && !root.hovered && !root.dragging && !root.walking && !root.flying && !root.traveling && !root.pocketDragActive)
     readonly property bool effectiveNearbyInteraction: root._windowVisible && (root.nearbyInteraction || root.thinking || root.hovered || root.dragging || root.walking || root.flying || root.traveling || root.pocketDragActive || root.burstActive)
     NumberAnimation on thinkingPhase {
@@ -883,48 +1243,58 @@ Item {
         loops: Animation.Infinite
     }
     NumberAnimation on thinkingDriftPhase {
-        running: root.motionEnabled && root.visible && root.bubblesEnabled && !root.bubble2DMode
+        running: root.motionEnabled && root.visible && root.bubblesEnabled
         paused: running && (!root.thinking || !root._windowVisible || root.motionAmount <= 0.001)
         from: 0; to: 1; duration: 96000
         loops: Animation.Infinite
     }
     SequentialAnimation on bob {
         running: root.motionEnabled && root.visible && !gait.active && !(root.powerSaverActive && root.idleLoopPaused); paused: root.idleLoopPaused && running; loops: Animation.Infinite
-        NumberAnimation { to: -1.2 - root.energy * 2.4; duration: 1570; easing.type: Easing.InOutSine }
-        NumberAnimation { to: 0.6 + root.energy * 1.2; duration: 2110; easing.type: Easing.InOutSine }
+        NumberAnimation { to: -1.2 - root.effectiveEnergy * 2.4; duration: 1570; easing.type: Easing.InOutSine }
+        NumberAnimation { to: 0.6 + root.effectiveEnergy * 1.2; duration: 2110; easing.type: Easing.InOutSine }
     }
     SequentialAnimation on sway {
         running: root.motionEnabled && root.visible && !gait.active && !(root.powerSaverActive && root.idleLoopPaused); paused: root.idleLoopPaused && running; loops: Animation.Infinite
-        NumberAnimation { to: 0.45 + root.energy; duration: 2390; easing.type: Easing.InOutSine }
-        NumberAnimation { to: -0.3 - root.energy * 0.7; duration: 3170; easing.type: Easing.InOutSine }
+        NumberAnimation { to: 0.45 + root.effectiveEnergy; duration: 2390; easing.type: Easing.InOutSine }
+        NumberAnimation { to: -0.3 - root.effectiveEnergy * 0.7; duration: 3170; easing.type: Easing.InOutSine }
     }
     SequentialAnimation on shimmer {
         running: root.motionEnabled && root.visible && root.effectsEnabled && !(root.powerSaverActive && root.idleLoopPaused); paused: root.idleLoopPaused && running; loops: Animation.Infinite
         NumberAnimation { to: 1; duration: 2800; easing.type: Easing.InOutSine }
         NumberAnimation { to: 0; duration: 4300; easing.type: Easing.InOutSine }
     }
-    readonly property bool _orbitEligible: root.motionEnabled && root.visible && root.bubblesEnabled
-        && !root.bubble2DMode && root._windowVisible && root.motionAmount > 0.001
-    // Full vsync smoothness while interacting/thinking; when idle in performance
-    // profile, step via a low-frequency Timer instead of waking Qt's 60 Hz
-    // animation loop on every frame.
+    readonly property bool auraActive: (root.equippedAura !== "none" || root.auraVisualOverride !== null) && root.effectsEnabled
+    property real auraBlend: root.auraActive ? 1 : 0
+    Behavior on auraBlend { enabled: root.motionEnabled; NumberAnimation { duration: 380; easing.type: Easing.InOutCubic } }
+    property real auraPhase: 0.12
+    readonly property real _auraTargetSpeed: (!root.auraActive || !root.motionEnabled || !root.visible || !root._windowVisible || root.motionAmount <= 0.001 || root.idleLoopPaused || (root.powerSaverActive && !root.effectiveNearbyInteraction))
+        ? 0 : (root.powerSaverActive ? 0.65 : 1.0)
+    property real auraSpeed: _auraTargetSpeed
+    Behavior on auraSpeed { enabled: root.motionEnabled; NumberAnimation { duration: 750; easing.type: Easing.InOutSine } }
     FrameAnimation {
-        id: orbitInteractiveAnim
-        running: root._orbitEligible && root.effectiveNearbyInteraction
+        id: auraAnim
+        running: root.auraActive && root.motionEnabled && root.visible && root._windowVisible && (root.auraSpeed > 0.0005 || root._auraTargetSpeed > 0)
         onTriggered: {
-            const dur = Math.max(1000, curves.clips.orbit.duration || 24000)
-            const dtMs = Math.max(16, Math.min(100, frameTime * 1000))
-            root.orbitPhase = (root.orbitPhase + dtMs / dur) % 1
+            const dtMs = Math.max(0, Math.min(100, frameTime * 1000))
+            root.auraPhase = (root.auraPhase + dtMs * root.auraSpeed / 9000) % 1
         }
     }
-    Timer {
-        id: orbitIdlePerformanceTimer
-        interval: 180
-        repeat: true
-        running: root._orbitEligible && !root.effectiveNearbyInteraction && root.powerProfile === "performance"
+    readonly property bool _orbitEligible: root.motionEnabled && root.visible && root.bubblesEnabled
+        && root._windowVisible && root.motionAmount > 0.001
+    // Orbit velocity eases between moving and resting (never a hard stop or a
+    // low-rate step timer). It rests only when the companion is settled, or
+    // idle in Power Saver; otherwise bubbles glide at full frame rate.
+    readonly property real _orbitTargetSpeed: !root._orbitEligible || root.idleLoopPaused
+        || (root.powerSaverActive && !root.effectiveNearbyInteraction) ? 0 : (root.thinking ? root.orbitSpeedFactor : 1)
+    property real orbitSpeed: _orbitTargetSpeed
+    Behavior on orbitSpeed { enabled: root.motionEnabled; NumberAnimation { duration: 900; easing.type: Easing.InOutSine } }
+    FrameAnimation {
+        id: orbitAnim
+        running: root._orbitEligible && (root.orbitSpeed > 0.0005 || root._orbitTargetSpeed > 0)
         onTriggered: {
             const dur = Math.max(1000, curves.clips.orbit.duration || 24000)
-            root.orbitPhase = (root.orbitPhase + interval / dur) % 1
+            const dtMs = Math.max(0, Math.min(100, frameTime * 1000))
+            root.orbitPhase = (root.orbitPhase + dtMs * root.orbitSpeed / dur) % 1
         }
     }
 }

@@ -1,3 +1,4 @@
+pub mod daemon_client;
 pub mod pocket;
 
 use std::io::{self, BufRead};
@@ -207,6 +208,7 @@ pub enum EventKind {
     Error,
     Sleep,
     Wake,
+    IdlePause,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,7 +326,7 @@ fn parse_request_line(line: &[u8], last_sequence: Option<u64>) -> Result<Request
             if last_sequence.is_some_and(|last| seq <= last) {
                 return Err(ProtocolError::NonMonotonicSequence);
             }
-            if event == EventKind::Hover && active.is_none() {
+            if matches!(event, EventKind::Hover | EventKind::IdlePause) && active.is_none() {
                 return Err(ProtocolError::MissingActive);
             }
             Ok(Request::Event(SemanticEvent { seq, event, active }))
@@ -479,6 +481,7 @@ pub struct Engine {
     session_visible: bool,
     hovered: bool,
     task_active: bool,
+    idle_paused: bool,
     presence: Option<PresenceDeadline>,
     // An optional semantic AI reaction is a bounded overlay. It cannot erase
     // a task, revive a hidden host, or own the animation clock.
@@ -499,6 +502,7 @@ impl Engine {
             session_visible: false,
             hovered: false,
             task_active: false,
+            idle_paused: false,
             presence: None,
             rng_state: if seed == 0 {
                 0x9e37_79b9_7f4a_7c15
@@ -535,7 +539,9 @@ impl Engine {
         self.last_input_seq = Some(request.sequence());
         match request {
             Request::Event(event) => {
-                self.restore_intent();
+                if event.event != EventKind::IdlePause {
+                    self.restore_intent();
+                }
                 self.apply_event(event, now_ms);
             }
             Request::Intent(intent) => self.apply_intent(intent, now_ms),
@@ -634,7 +640,20 @@ impl Engine {
             }
             ScheduledAction::EndIntent => {
                 self.restore_intent();
-                if self.scheduled.is_some_and(|s| s.at_ms <= now_ms) {
+                if self.idle_paused
+                    && matches!(
+                        self.scheduled.map(|s| s.action),
+                        Some(
+                            ScheduledAction::BlinkClose
+                                | ScheduledAction::IdleCuriosity
+                                | ScheduledAction::Wander
+                        )
+                    )
+                {
+                    self.scheduled = None;
+                } else if self.scheduled.is_none()
+                    || self.scheduled.is_some_and(|s| s.at_ms <= now_ms)
+                {
                     self.schedule_idle(now_ms);
                 }
             }
@@ -644,6 +663,29 @@ impl Engine {
     }
 
     fn apply_event(&mut self, event: SemanticEvent, now_ms: u64) {
+        if event.event == EventKind::IdlePause {
+            let paused = event.active.unwrap_or(false);
+            self.idle_paused = paused;
+            if paused {
+                if matches!(
+                    self.scheduled.map(|s| s.action),
+                    Some(
+                        ScheduledAction::BlinkClose
+                            | ScheduledAction::IdleCuriosity
+                            | ScheduledAction::Wander
+                    )
+                ) {
+                    self.scheduled = None;
+                }
+            } else if self.state.visibility == Visibility::Present
+                && !self.hovered
+                && !self.task_active
+                && self.scheduled.is_none()
+            {
+                self.schedule_idle(now_ms);
+            }
+            return;
+        }
         if event.event == EventKind::Hover && self.task_active {
             self.hovered = event.active.unwrap_or(false);
             return;
@@ -658,6 +700,9 @@ impl Engine {
                 self.session_visible = true;
                 self.hovered = false;
                 self.task_active = false;
+                if event.event == EventKind::Wake {
+                    self.idle_paused = false;
+                }
                 self.state.visibility = Visibility::Present;
                 self.state.settle();
                 self.phase = Phase::Idle;
@@ -667,6 +712,7 @@ impl Engine {
                 self.session_visible = false;
                 self.hovered = false;
                 self.task_active = false;
+                self.idle_paused = false;
                 self.presence = None;
                 self.state = StateSnapshot::dormant();
                 self.phase = Phase::Dormant;
@@ -777,6 +823,7 @@ impl Engine {
                 self.state.pulse = 0.0;
                 self.scheduled = None;
             }
+            EventKind::IdlePause => {}
         }
         self.state.expression = match self.state.activity {
             Activity::Thinking => Expression::Thinking,
@@ -961,7 +1008,11 @@ impl Engine {
     }
 
     fn schedule_idle(&mut self, now_ms: u64) {
-        if self.state.visibility != Visibility::Present || self.hovered || self.task_active {
+        if self.state.visibility != Visibility::Present
+            || self.hovered
+            || self.task_active
+            || self.idle_paused
+        {
             self.scheduled = None;
             return;
         }
@@ -1471,5 +1522,138 @@ mod tests {
         assert_eq!(engine.apply_line(
             br#"{"v":1,"seq":1,"type":"intent","expression":"happy","intensity":0.5,"ttl_ms":500}"#, 0),
             Err(ProtocolError::NonMonotonicSequence));
+    }
+
+    #[test]
+    fn idle_pause_holds_present_without_retraction_and_resumes_cleanly() {
+        assert_eq!(
+            parse_event_line(br#"{"v":1,"seq":1,"type":"event","event":"idle_pause"}"#, None),
+            Err(ProtocolError::MissingActive)
+        );
+        let mut engine = Engine::new(77);
+        engine
+            .apply_line(br#"{"v":1,"seq":1,"type":"event","event":"show"}"#, 0)
+            .unwrap();
+        assert_eq!(engine.state().visibility, Visibility::Present);
+        assert!(engine.next_deadline_ms().is_some());
+        let before = engine.state().clone();
+
+        let paused = engine
+            .apply_line(
+                br#"{"v":1,"seq":2,"type":"event","event":"idle_pause","active":true}"#,
+                100,
+            )
+            .unwrap();
+        assert_eq!(paused.state.visibility, Visibility::Present);
+        assert_eq!(paused.state, before);
+        assert_eq!(engine.next_deadline_ms(), None);
+        assert!(engine.tick(3_600_000).is_none());
+
+        // Resuming schedules normal idle ticks again without retracting.
+        let resumed = engine
+            .apply_line(
+                br#"{"v":1,"seq":3,"type":"event","event":"idle_pause","active":false}"#,
+                3_600_000,
+            )
+            .unwrap();
+        assert_eq!(resumed.state.visibility, Visibility::Present);
+        assert!(engine.next_deadline_ms().is_some());
+
+        // Mid-blink idle_pause allows BlinkOpen to complete, then stops scheduling.
+        let mut blink_engine = Engine::new(3);
+        blink_engine
+            .apply_line(br#"{"v":1,"seq":1,"type":"event","event":"show"}"#, 0)
+            .unwrap();
+        let mut t = 0;
+        let mut closed = false;
+        for _ in 0..40 {
+            t = blink_engine.next_deadline_ms().unwrap();
+            let msg = blink_engine.tick(t).unwrap();
+            if msg.state.face.eye < 0.5 {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "expected blink close tick");
+        blink_engine
+            .apply_line(
+                br#"{"v":1,"seq":2,"type":"event","event":"idle_pause","active":true}"#,
+                t + 10,
+            )
+            .unwrap();
+        let open_at = blink_engine
+            .next_deadline_ms()
+            .expect("blink open should still finish");
+        let opened = blink_engine.tick(open_at).unwrap();
+        assert_eq!(opened.state.face.eye, 1.0);
+        assert_eq!(blink_engine.state().visibility, Visibility::Present);
+        assert_eq!(blink_engine.next_deadline_ms(), None);
+
+        // Background hover hold (e.g. ambient prop/cowork) while idle_paused must not
+        // clear idle_paused or leak idle ticks after hover(false).
+        let mut hover_engine = Engine::new(78);
+        hover_engine
+            .apply_line(br#"{"v":1,"seq":1,"type":"event","event":"show"}"#, 0)
+            .unwrap();
+        hover_engine
+            .apply_line(
+                br#"{"v":1,"seq":2,"type":"event","event":"idle_pause","active":true}"#,
+                100,
+            )
+            .unwrap();
+        assert_eq!(hover_engine.next_deadline_ms(), None);
+        hover_engine
+            .apply_line(
+                br#"{"v":1,"seq":3,"type":"event","event":"hover","active":true}"#,
+                200,
+            )
+            .unwrap();
+        hover_engine
+            .apply_line(
+                br#"{"v":1,"seq":4,"type":"event","event":"hover","active":false}"#,
+                300,
+            )
+            .unwrap();
+        assert_eq!(hover_engine.next_deadline_ms(), None);
+        assert!(hover_engine.tick(3_600_000).is_none());
+        hover_engine
+            .apply_line(
+                br#"{"v":1,"seq":5,"type":"event","event":"idle_pause","active":false}"#,
+                3_600_100,
+            )
+            .unwrap();
+        assert!(hover_engine.next_deadline_ms().is_some());
+
+        // Resuming idle_pause(false) during an active intent must schedule idle once EndIntent expires.
+        let mut intent_engine = Engine::new(79);
+        intent_engine
+            .apply_line(br#"{"v":1,"seq":1,"type":"event","event":"show"}"#, 0)
+            .unwrap();
+        intent_engine
+            .apply_line(
+                br#"{"v":1,"seq":2,"type":"event","event":"idle_pause","active":true}"#,
+                100,
+            )
+            .unwrap();
+        assert_eq!(intent_engine.next_deadline_ms(), None);
+        intent_engine
+            .apply_line(
+                br#"{"v":1,"seq":3,"type":"intent","expression":"alert","intensity":0.6,"ttl_ms":1000}"#,
+                200,
+            )
+            .unwrap();
+        assert_eq!(intent_engine.next_deadline_ms(), Some(1200));
+        intent_engine
+            .apply_line(
+                br#"{"v":1,"seq":4,"type":"event","event":"idle_pause","active":false}"#,
+                400,
+            )
+            .unwrap();
+        assert_eq!(intent_engine.next_deadline_ms(), Some(1200));
+        intent_engine.tick(1200).unwrap();
+        assert!(
+            intent_engine.next_deadline_ms().is_some(),
+            "idle ticks must resume when EndIntent expires after idle_pause(false)"
+        );
     }
 }

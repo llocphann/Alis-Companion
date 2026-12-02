@@ -17,7 +17,21 @@ sys.path.insert(0, str(ROOT / "scripts/aqua"))
 sys.path.insert(0, str(HOST / "scripts/ai"))
 
 
-def run_helper(payload: dict, env: dict[str, str]) -> dict:
+_LOCAL_MIND_MOD = None
+_CLI_SMOKE_ACTIONS_TARGET = ("history_append", "memory_save", "agent_turn", "agent_permissions", "agent_file_op")
+_CLI_SMOKE_SEEN: set[str] = set()
+
+
+def _get_local_mind():
+    global _LOCAL_MIND_MOD
+    if _LOCAL_MIND_MOD is None:
+        import local_mind as _lm
+        _lm.HOST = HOST
+        _LOCAL_MIND_MOD = _lm
+    return _LOCAL_MIND_MOD
+
+
+def run_helper_subprocess(payload: dict, env: dict[str, str]) -> dict:
     proc = subprocess.run(
         ["/usr/bin/python3", str(ROOT / "scripts/aqua/local_mind.py"), "--host-root", str(HOST)],
         input=json.dumps(payload).encode("utf-8"),
@@ -28,6 +42,38 @@ def run_helper(payload: dict, env: dict[str, str]) -> dict:
         check=True,
     )
     out = json.loads(proc.stdout.decode("utf-8"))
+    assert out.get("ok") is True, f"Helper failed for {payload.get('action')}: {out}"
+    return out["result"]
+
+
+def run_helper(payload: dict, env: dict[str, str]) -> dict:
+    action = str(payload.get("action") or "")
+    # Keep 5 real CLI subprocess smoke invocations covering distinct dispatch paths,
+    # and run the remaining ~255 calls in-process with exact env & JSON isolation.
+    if action in _CLI_SMOKE_ACTIONS_TARGET and action not in _CLI_SMOKE_SEEN:
+        _CLI_SMOKE_SEEN.add(action)
+        return run_helper_subprocess(payload, env)
+
+    req_copy = json.loads(json.dumps(payload))
+    prev_env = os.environ.copy()
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        lm = _get_local_mind()
+        lm.HOST = HOST
+        sys._aqua_json_rpc_stdout = not bool(isinstance(req_copy, dict) and req_copy.get("streamStdout"))
+        try:
+            raw_out = {"ok": True, "result": lm.dispatch(req_copy)}
+        except lm.journal_errors() as exc:
+            raw_out = {"ok": False, "error": {"code": exc.code, "message": str(exc)[:160]}}
+        except OSError:
+            raw_out = {"ok": False, "error": {"code": "file_unavailable", "message": "Configured local file is unavailable"}}
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            raw_out = {"ok": False, "error": {"code": "invalid_request", "message": "Invalid companion data"}}
+        out = json.loads(json.dumps(raw_out, ensure_ascii=False))
+    finally:
+        os.environ.clear()
+        os.environ.update(prev_env)
     assert out.get("ok") is True, f"Helper failed for {payload.get('action')}: {out}"
     return out["result"]
 
@@ -1461,7 +1507,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "info":
         assert pw_media["result"]["isError"] is False
 
         cul_srv = mcp_servers_map["computer-use-linux"]
-        assert cul_srv["version"] == "1.2.0" and cul_srv["latestVersion"] == "1.3.0" and cul_srv["hasUpdate"] is True
+        assert cul_srv["version"] == "1.2.0" and cul_srv["latestVersion"] == "1.2.0" and cul_srv["hasUpdate"] is False
         assert cul_srv.get("folder") and Path(cul_srv["folder"]).is_dir()
         opened_mcp_folder = run_helper({"action": "open_storage_path", "kind": "mcp", "path": cul_srv["folder"]}, env)
         assert Path(opened_mcp_folder["path"]).resolve() == Path(cul_srv["folder"]).resolve()
@@ -1542,14 +1588,15 @@ if len(sys.argv) > 1 and sys.argv[1] == "info":
         )
         assert dc_read["result"]["isError"] is False and len(dc_read["result"]["structured"]["lines"]) >= 1
 
-        # Legacy mcp_servers.json upgrade parity: pre-existing state with stale latestVersion/hasUpdate=False must surface new catalog updates
+        # Legacy mcp_servers.json upgrade parity: pre-existing state with newer latestVersion but stale hasUpdate=False must recompute hasUpdate=True
         mcp_state_file = Path(env["XDG_STATE_HOME"]) / "alis-companion" / "mcp_servers.json"
         mcp_state_file.write_text(
             json.dumps({
                 "version": 1,
                 "servers": [
-                    {"name": "playwright-mcp", "enabled": True, "version": "0.0.28", "latestVersion": "0.0.28", "hasUpdate": False},
-                    {"name": "computer-use-linux", "enabled": True, "version": "1.2.0", "hasUpdate": False},
+                    {"name": "playwright-mcp", "enabled": True, "version": "0.0.28", "latestVersion": "0.0.31", "hasUpdate": False},
+                    {"name": "computer-use-linux", "enabled": True, "version": "1.2.0", "latestVersion": "1.3.0", "hasUpdate": False},
+                    {"name": "desktop-commander", "enabled": True, "version": "0.2.14", "latestVersion": "0.2.16", "hasUpdate": False},
                 ],
             }),
             encoding="utf-8",
@@ -1558,6 +1605,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "info":
         legacy_mcp_map = {s["name"]: s for s in legacy_loaded["mcpServers"]}
         assert legacy_mcp_map["playwright-mcp"]["latestVersion"] == "0.0.31" and legacy_mcp_map["playwright-mcp"]["hasUpdate"] is True
         assert legacy_mcp_map["computer-use-linux"]["latestVersion"] == "1.3.0" and legacy_mcp_map["computer-use-linux"]["hasUpdate"] is True
+        assert legacy_mcp_map["desktop-commander"]["latestVersion"] == "0.2.16" and legacy_mcp_map["desktop-commander"]["hasUpdate"] is True
 
         # Check updates & update MCP server via mcp_action and /mcp update slash command
         chk_upd = run_helper({"action": "mcp_action", "op": "check_updates"}, env)

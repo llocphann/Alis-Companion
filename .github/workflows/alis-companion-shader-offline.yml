@@ -35,6 +35,7 @@ on:
       - 'modules/abyss/companion/WaterDropletMaterial.frag'
       - 'modules/abyss/companion/OctoTentacle.frag'
       - 'modules/abyss/companion/WaterDropletContact.frag'
+      - 'modules/abyss/companion/MarineCompanion3D.frag'
       - '.github/workflows/alis-companion-shader-offline.yml'
   pull_request:
     paths:
@@ -69,6 +70,7 @@ on:
       - 'modules/abyss/companion/WaterDropletMaterial.frag'
       - 'modules/abyss/companion/OctoTentacle.frag'
       - 'modules/abyss/companion/WaterDropletContact.frag'
+      - 'modules/abyss/companion/MarineCompanion3D.frag'
   workflow_dispatch:
 
 permissions:
@@ -200,12 +202,12 @@ jobs:
                   hashes[name] = hashlib.sha256(data).hexdigest()
                   print("QSB_SMOKE_BAKED", name, "SHA256", hashes[name])
               assert hashes["baseline"] != hashes["negative"]
-              for filename in ("OctoTentacle.frag", "WaterDropletContact.frag"):
+              for filename in ("OctoTentacle.frag", "WaterDropletContact.frag", "MarineCompanion3D.frag"):
                   src = root / "modules/abyss/companion" / filename
                   qsb = wd / (filename + ".qsb")
                   subprocess.run([os.environ["QSB"], *flags, "-o", str(qsb), str(src)], check=True)
                   assert qsb.is_file() and qsb.stat().st_size > 0
                   subprocess.check_output([os.environ["QSB"], "-d", str(qsb)])
                   print("QSB_SMOKE_OWNED", filename, hashlib.sha256(qsb.read_bytes()).hexdigest())
-              print("QSB_SMOKE_PASS baseline/negative/bubble-candidate/Octo/contact compiled independently")
+              print("QSB_SMOKE_PASS baseline/negative/bubble-candidate/Octo/contact/marine compiled independently")
           PY

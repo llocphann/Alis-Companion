@@ -19,10 +19,17 @@ Item {
     // into a whole-body revolution or send non-finite angles to the shaders.
     readonly property real poseDirection: Number.isFinite(direction) ? Math.max(-1,Math.min(1,direction)) : 1
     property real phase: 0
-    readonly property string clip: action && curves.clips[action] ? action : walking ? "walk" : flying ? "fly" : "float"
+    readonly property string _desiredClip: action && curves.clips[action] ? action : walking ? "walk" : flying ? "fly" : "float"
+    property string _heldClip: "float"
+    readonly property string clip: active ? _desiredClip : _heldClip
     readonly property real sampledPhase: progress >= 0 ? progress : phase
     readonly property bool active: (action !== "" || walking || flying) && motionEnabled && visible
     property real weight: 0
+    onActiveChanged: {
+        if (active) _heldClip = _desiredClip
+        synchronizeWeight()
+    }
+    on_DesiredClipChanged: if (active) _heldClip = _desiredClip
     readonly property real lift: sample("lift")
     readonly property real roll: sample("roll") * poseDirection
     readonly property real pitch: sample("pitch")
@@ -38,10 +45,12 @@ Item {
         if (!motionEnabled || !visible) {weight=0;return}
         weightBlend.from=weight;weightBlend.to=active ? 1 : 0;weightBlend.start()
     }
-    onActiveChanged: synchronizeWeight()
     onMotionEnabledChanged: synchronizeWeight()
     onVisibleChanged: synchronizeWeight()
-    Component.onCompleted: synchronizeWeight()
+    Component.onCompleted: {
+        if (active) _heldClip = _desiredClip
+        synchronizeWeight()
+    }
     NumberAnimation {id:weightBlend;target:root;property:"weight";duration:140}
     NumberAnimation on phase {
         running: root.active && root.progress < 0

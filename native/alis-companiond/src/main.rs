@@ -132,6 +132,9 @@ fn main() {
     if args.iter().any(|arg| arg == "--pocket") {
         std::process::exit(alis_companiond::pocket::run_cli());
     }
+    if args.iter().any(|arg| arg == "--call-daemon") {
+        std::process::exit(alis_companiond::daemon_client::run_cli(&args));
+    }
 
     let (tx, rx) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
     spawn_stdin_reader(tx);

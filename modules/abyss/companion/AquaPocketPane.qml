@@ -15,6 +15,8 @@ Item {
     id:root
     property Item actor: null
     property bool embeddedMode: false
+    property bool _destroyed: false
+    Component.onDestruction: _destroyed = true
     property bool confirmClear:false
     property string searchQuery: ""
     readonly property var pinnedPaths: AquaPocket.pinnedPaths
@@ -73,8 +75,15 @@ Item {
     )
     implicitHeight: layoutCol.implicitHeight
     focus:true
-    Component.onCompleted: Qt.callLater(() => { if (root.visible) root.forceActiveFocus() })
-    onVisibleChanged: if (!root.visible) picker.close()
+    Component.onCompleted: Qt.callLater(() => { if (!root._destroyed && root.visible) root.forceActiveFocus() })
+    onVisibleChanged: {
+        if (!root.visible) {
+            picker.close()
+            root.searchQuery = ""
+            if (pocketSearchInput.text.length > 0)
+                pocketSearchInput.text = ""
+        }
+    }
     Keys.onEscapePressed: root.closePane()
     HoverHandler {
         id: pocketPaneHover
@@ -82,11 +91,25 @@ Item {
     }
     DropArea {
         id: paneDrop
+        objectName: "aquaPocketPaneDropArea"
         anchors.fill:parent
         enabled:AquaPocket.canSelect
+        function extractUrls(event): var {
+            if (!event)
+                return []
+            if (event.hasUrls && event.urls && event.urls.length > 0)
+                return Array.from(event.urls, value => String(value)).filter(Boolean)
+            if (event.source && Array.isArray(event.source.dragFileUrls))
+                return event.source.dragFileUrls.map(value => String(value)).filter(Boolean)
+            if (event.source && Array.isArray(event.source.dragUrls) && (!Array.isArray(event.source.dragPaths) || event.source.dragPaths.length === 0))
+                return event.source.dragUrls.map(value => String(value)).filter(Boolean)
+            return []
+        }
         function accepts(event): bool {
-            return enabled && event.hasUrls && (event.supportedActions & Qt.CopyAction)!==0
-                && event.urls.length>0 && event.urls.length<=8
+            if (!enabled || !event || (event.supportedActions & Qt.CopyAction) === 0)
+                return false
+            const urls = extractUrls(event)
+            return urls.length > 0 && urls.length <= 32
         }
         function syncActorDrag(drag, active): void {
             if (!root.actor) return
@@ -119,7 +142,13 @@ Item {
         onDropped:drop=> {
             drop.accepted=false
             syncActorDrag(null, false)
-            if (accepts(drop) && AquaPocket.addFiles(Array.from(drop.urls,value=>String(value)),"drop"))
+            if (!accepts(drop))
+                return
+            const urls = extractUrls(drop)
+            const ok = urls.length <= 8
+                ? AquaPocket.addFiles(urls, "drop", !root.embeddedMode)
+                : AquaPocket.addFilesBatched(urls, "drop", !root.embeddedMode)
+            if (ok)
                 drop.accept(Qt.CopyAction)
         }
     }
@@ -248,6 +277,38 @@ Item {
                         color: Appearance.colors.colSubtext
                     }
                 }
+                RippleButton {
+                    id: pocketSearchClearBtn
+                    objectName: "aquaPocketSearchClear"
+                    visible: pocketSearchInput.text.length > 0 || root.searchQuery.length > 0
+                    Layout.preferredWidth: 18
+                    Layout.preferredHeight: 18
+                    implicitWidth: 18
+                    implicitHeight: 18
+                    leftPadding: 0
+                    rightPadding: 0
+                    topPadding: 0
+                    bottomPadding: 0
+                    buttonRadius: 9
+                    focusPolicy: Qt.NoFocus
+                    Accessible.name: Translation.tr("Clear search")
+                    onClicked: {
+                        pocketSearchInput.text = ""
+                        root.searchQuery = ""
+                    }
+                    StyledToolTip {
+                        extraVisibleCondition: pocketSearchClearBtn.buttonHovered
+                        text: Translation.tr("Clear search")
+                    }
+                    contentItem: Item {
+                        MaterialSymbol {
+                            anchors.centerIn: parent
+                            text: "close"
+                            iconSize: 12
+                            color: Appearance.colors.colSubtext
+                        }
+                    }
+                }
             }
         }
         Rectangle {
@@ -277,7 +338,10 @@ Item {
                     focusPolicy: Qt.NoFocus
                     colBackground: Qt.alpha(AbyssStyle.accent, 0.24)
                     onClicked: {
-                        const urls = root.undoClearPaths.map(p => p.startsWith("file://") ? p : ("file://" + p))
+                        const urls = root.undoClearPaths.map(p => {
+                            const s = String(p ?? "")
+                            return s.startsWith("file://") ? s : ("file://" + encodeURI(s).replace(/#/g, "%23").replace(/\?/g, "%3F"))
+                        })
                         root.undoClearPaths = []
                         undoClearTimer.stop()
                         AquaPocket.addFilesBatched(urls, "picker", false)
@@ -411,7 +475,12 @@ Item {
                         buttonRadius:13
                         enabled:!!row.modelData.path
                         Accessible.name:"Open"
-                        onClicked:Quickshell.execDetached(["xdg-open",row.modelData.path])
+                        onClicked: {
+                            if (typeof ShellExec !== "undefined" && ShellExec && typeof ShellExec.execDetachedArgs === "function")
+                                ShellExec.execDetachedArgs(["xdg-open", row.modelData.path], "Open Pocket Item");
+                            else
+                                Quickshell.execDetached(["xdg-open", row.modelData.path]);
+                        }
                         StyledToolTip {
                             extraVisibleCondition:openItemBtn.buttonHovered
                             text:"Open"
@@ -419,6 +488,33 @@ Item {
                         contentItem:MaterialSymbol {
                             anchors.centerIn:parent
                             text:"open_in_new"
+                            iconSize:15
+                            color:Appearance.colors.colSubtext
+                        }
+                    }
+                    RippleButton {
+                        id:revealItemBtn
+                        Layout.preferredWidth:26;Layout.preferredHeight:26
+                        implicitWidth:26;implicitHeight:26
+                        buttonRadius:13
+                        enabled:!!row.modelData.path
+                        Accessible.name:"Reveal in Alis Files"
+                        onClicked: {
+                            const fp = String(row.modelData.path ?? "").trim();
+                            if (!fp) return;
+                            const af = (typeof AlisIntergration !== "undefined" ? (AlisIntergration?.alisFiles ?? null) : null);
+                            if (af && typeof af.revealPath === "function")
+                                af.revealPath(fp);
+                            else
+                                Quickshell.execDetached(["alis", "ipc", "alis-files", "revealPath", fp]);
+                        }
+                        StyledToolTip {
+                            extraVisibleCondition:revealItemBtn.buttonHovered
+                            text:"Reveal in Alis Files"
+                        }
+                        contentItem:MaterialSymbol {
+                            anchors.centerIn:parent
+                            text:"folder_open"
                             iconSize:15
                             color:Appearance.colors.colSubtext
                         }
@@ -447,13 +543,57 @@ Item {
             }
             ColumnLayout {
                 anchors.centerIn:parent
-                visible:!AquaPocket.busy && AquaPocket.items.length===0
+                visible:!AquaPocket.busy && (AquaPocket.items.length===0 || root.visibleItems.length===0)
                 spacing:4
                 MaterialSymbol {
                     Layout.alignment:Qt.AlignHCenter
-                    text:"place_item"
+                    text: AquaPocket.items.length===0 ? "place_item" : "search_off"
                     iconSize:26
                     color:Qt.alpha(AbyssStyle.textColorMuted, 0.7)
+                }
+                StyledText {
+                    visible: AquaPocket.items.length > 0 && root.visibleItems.length === 0
+                    Layout.alignment: Qt.AlignHCenter
+                    horizontalAlignment: Text.AlignHCenter
+                    text: Translation.tr("No matching files")
+                    font.pixelSize: Appearance.font.pixelSize.smaller
+                    color: AbyssStyle.textColorMuted
+                }
+            }
+        }
+    }
+    Rectangle {
+        id: pocketDropOverlay
+        objectName: "aquaPocketDropOverlay"
+        anchors.fill: parent
+        z: 30
+        visible: paneDrop.containsDrag
+        radius: 12
+        color: Qt.alpha(AbyssStyle.accent, 0.10)
+        border.width: 2
+        border.color: AbyssStyle.accent
+        Rectangle {
+            anchors.centerIn: parent
+            height: 30
+            width: Math.min(parent.width - 20, pocketDropPillRow.implicitWidth + 20)
+            radius: 15
+            color: root.colBoxLayer
+            border.width: 1
+            border.color: AbyssStyle.accent
+            RowLayout {
+                id: pocketDropPillRow
+                anchors.centerIn: parent
+                spacing: 6
+                MaterialSymbol {
+                    text: "inventory_2"
+                    iconSize: 15
+                    color: AbyssStyle.accent
+                }
+                StyledText {
+                    text: Translation.tr("Drop files to save in Pocket")
+                    font.pixelSize: Appearance.font.pixelSize.smaller
+                    font.weight: Font.DemiBold
+                    color: AbyssStyle.textColor
                 }
             }
         }
@@ -471,5 +611,12 @@ Item {
         target:AquaPocket
         function onPermittedChanged():void {if(!AquaPocket.permitted)picker.close()}
         function onOpenedChanged():void {if(!root.embeddedMode && !AquaPocket.opened)picker.close()}
+        function onItemsChanged():void {
+            if (!Array.isArray(AquaPocket.items) || AquaPocket.items.length <= 1) {
+                root.searchQuery = ""
+                if (pocketSearchInput.text.length > 0)
+                    pocketSearchInput.text = ""
+            }
+        }
     }
 }

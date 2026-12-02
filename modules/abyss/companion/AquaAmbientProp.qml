@@ -15,7 +15,7 @@ Item {
     readonly property real thinkingWave: thinking ? (0.5 - 0.5 * Math.cos(thinkingPhase * Math.PI * 2)) : 0
     width: 76
     height: 92
-    visible: propKind === "book" || propKind === "coffee" || propKind === "thought"
+    visible: ["book", "coffee", "thought", "headphones", "folder", "terminal", "magnifying_glass", "sparkle", "umbrella", "moon", "palette"].includes(propKind)
 
     readonly property color bookCoverLight: Qt.lighter(root.accentColor, 1.15)
     readonly property color bookCoverMid: Qt.darker(root.accentColor, 1.25)
@@ -30,6 +30,9 @@ Item {
     readonly property var bookAnchor: (body && propKind === "book") ? body.project(-2, -23, 21) : ({ x: -2, y: -23, z: 21, scale: 1 })
     readonly property var coffeeAnchor: (body && propKind === "coffee") ? body.project(14, -14, 19) : ({ x: 14, y: -14, z: 19, scale: 1 })
     readonly property var thoughtAnchor: (body && propKind === "thought") ? body.project(23, 24, 14) : ({ x: 23, y: 24, z: 14, scale: 1 })
+    readonly property var headPropAnchor: (body && (propKind === "headphones" || propKind === "umbrella")) ? body.project(0, 14, 14) : ({ x: 0, y: 14, z: 14, scale: 1 })
+    readonly property var sidePropAnchor: (body && ["folder", "terminal", "magnifying_glass", "palette"].includes(propKind)) ? body.project(-14, -12, 20) : ({ x: -14, y: -12, z: 20, scale: 1 })
+    readonly property var skyPropAnchor: (body && (propKind === "sparkle" || propKind === "moon")) ? body.project(20, 22, 14) : ({ x: 20, y: 22, z: 14, scale: 1 })
 
     Item {
         id: bookProp
@@ -298,6 +301,303 @@ Item {
                         opacity: root.thinking ? (0.4 + 0.6 * Math.max(0, Math.sin((root.thinkingPhase + index * 0.25) * Math.PI * 2))) : 1.0
                     }
                 }
+            }
+        }
+    }
+
+    Item {
+        id: headphonesProp
+        objectName: "aquaAmbientHeadphones"
+        visible: root.propKind === "headphones"
+        width: 44
+        height: 26
+        x: 38 + root.headPropAnchor.x - width * 0.5
+        y: visible ? 33 - root.headPropAnchor.y * 0.65 + root.lift + (root.shimmer - 0.5) * 1.4 : 0
+        scale: Math.max(0.9, Math.min(1.18, root.headPropAnchor.scale ?? 1.0))
+        Shape {
+            anchors.fill: parent
+            antialiasing: true
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 2.4
+                strokeColor: root.bookRimStroke
+                fillColor: "transparent"
+                capStyle: ShapePath.RoundCap
+                startX: 6
+                startY: 16
+                PathCubic { x: 38; y: 16; control1X: 8; control1Y: 1; control2X: 36; control2Y: 1 }
+            }
+            ShapePath {
+                strokeWidth: 1.1
+                strokeColor: root.bookRimStroke
+                fillColor: root.bookCoverLight
+                startX: 3
+                startY: 13
+                PathLine { x: 8.5; y: 13 }
+                PathLine { x: 8.5; y: 23 }
+                PathLine { x: 3; y: 23 }
+                PathLine { x: 3; y: 13 }
+            }
+            ShapePath {
+                strokeWidth: 1.1
+                strokeColor: root.bookRimStroke
+                fillColor: root.bookCoverLight
+                startX: 35.5
+                startY: 13
+                PathLine { x: 41; y: 13 }
+                PathLine { x: 41; y: 23 }
+                PathLine { x: 35.5; y: 23 }
+                PathLine { x: 35.5; y: 13 }
+            }
+        }
+    }
+
+    Item {
+        id: folderProp
+        objectName: "aquaAmbientFolder"
+        visible: root.propKind === "folder"
+        width: 28
+        height: 22
+        x: 38 + root.sidePropAnchor.x - width * 0.5
+        y: visible ? 46.14 - root.sidePropAnchor.y - height * 0.5 + root.lift + (root.shimmer - 0.5) * 1.4 : 0
+        scale: Math.max(0.88, Math.min(1.18, root.sidePropAnchor.scale ?? 1.0))
+        Shape {
+            anchors.fill: parent
+            antialiasing: true
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 1.1
+                strokeColor: root.bookRimStroke
+                fillColor: root.bookCoverLight
+                startX: 2
+                startY: 5
+                PathLine { x: 10.5; y: 5 }
+                PathLine { x: 13; y: 7.5 }
+                PathLine { x: 26; y: 7.5 }
+                PathLine { x: 26; y: 19.5 }
+                PathLine { x: 2; y: 19.5 }
+                PathLine { x: 2; y: 5 }
+            }
+            ShapePath {
+                strokeWidth: 0.7
+                strokeColor: root.specularColor
+                fillColor: "#fff9ec"
+                startX: 4.5
+                startY: 8.5
+                PathLine { x: 23.5; y: 8.5 }
+                PathLine { x: 23.5; y: 11.2 }
+                PathLine { x: 4.5; y: 11.2 }
+                PathLine { x: 4.5; y: 8.5 }
+            }
+        }
+    }
+
+    Item {
+        id: terminalProp
+        objectName: "aquaAmbientTerminal"
+        visible: root.propKind === "terminal"
+        width: 30
+        height: 22
+        x: 38 + root.sidePropAnchor.x - width * 0.5
+        y: visible ? 46.14 - root.sidePropAnchor.y - height * 0.5 + root.lift + (root.shimmer - 0.5) * 1.4 : 0
+        scale: Math.max(0.88, Math.min(1.18, root.sidePropAnchor.scale ?? 1.0))
+        Shape {
+            anchors.fill: parent
+            antialiasing: true
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 1.1
+                strokeColor: root.bookRimStroke
+                fillColor: root.bookSpineFill
+                startX: 2
+                startY: 3
+                PathLine { x: 28; y: 3 }
+                PathLine { x: 28; y: 19 }
+                PathLine { x: 2; y: 19 }
+                PathLine { x: 2; y: 3 }
+            }
+            ShapePath {
+                strokeWidth: 1.4
+                strokeColor: root.specularColor
+                fillColor: "transparent"
+                capStyle: ShapePath.RoundCap
+                startX: 6
+                startY: 8
+                PathLine { x: 10.5; y: 11 }
+                PathLine { x: 6; y: 14 }
+                PathMove { x: 13; y: 14 }
+                PathLine { x: 21; y: 14 }
+            }
+        }
+    }
+
+    Item {
+        id: magProp
+        objectName: "aquaAmbientMagnifyingGlass"
+        visible: root.propKind === "magnifying_glass"
+        width: 26
+        height: 26
+        x: 38 + root.sidePropAnchor.x - width * 0.5
+        y: visible ? 46.14 - root.sidePropAnchor.y - height * 0.5 + root.lift + (root.shimmer - 0.5) * 1.5 : 0
+        scale: Math.max(0.88, Math.min(1.18, root.sidePropAnchor.scale ?? 1.0))
+        Shape {
+            anchors.fill: parent
+            antialiasing: true
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 1.8
+                strokeColor: root.bookRimStroke
+                fillColor: Qt.alpha(root.specularColor, 0.25)
+                startX: 11
+                startY: 4
+                PathArc { x: 11; y: 17; radiusX: 6.5; radiusY: 6.5; useLargeArc: false }
+                PathArc { x: 11; y: 4; radiusX: 6.5; radiusY: 6.5; useLargeArc: false }
+            }
+            ShapePath {
+                strokeWidth: 2.4
+                strokeColor: root.bookCoverLight
+                fillColor: "transparent"
+                capStyle: ShapePath.RoundCap
+                startX: 16
+                startY: 16
+                PathLine { x: 22.5; y: 22.5 }
+            }
+        }
+    }
+
+    Item {
+        id: sparkleProp
+        objectName: "aquaAmbientSparkle"
+        visible: root.propKind === "sparkle"
+        width: 24
+        height: 24
+        x: 38 + root.skyPropAnchor.x - width * 0.5
+        y: visible ? 46.14 - root.skyPropAnchor.y - height * 0.5 + root.lift + (root.shimmer - 0.5) * 2.0 : 0
+        scale: 0.92 + 0.14 * Math.sin(root.shimmer * Math.PI * 2)
+        Shape {
+            anchors.fill: parent
+            antialiasing: true
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 0.9
+                strokeColor: root.specularColor
+                fillColor: "#fff8d6"
+                startX: 12
+                startY: 2
+                PathQuad { x: 21; y: 11; controlX: 13.5; controlY: 9.5 }
+                PathQuad { x: 12; y: 20; controlX: 13.5; controlY: 12.5 }
+                PathQuad { x: 3; y: 11; controlX: 10.5; controlY: 12.5 }
+                PathQuad { x: 12; y: 2; controlX: 10.5; controlY: 9.5 }
+            }
+        }
+    }
+
+    Item {
+        id: umbrellaProp
+        objectName: "aquaAmbientUmbrella"
+        visible: root.propKind === "umbrella"
+        width: 34
+        height: 28
+        x: 38 + root.headPropAnchor.x - width * 0.5
+        y: visible ? 22 - root.headPropAnchor.y * 0.4 + root.lift + (root.shimmer - 0.5) * 1.4 : 0
+        Shape {
+            anchors.fill: parent
+            antialiasing: true
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 1.1
+                strokeColor: root.bookRimStroke
+                fillColor: root.bookCoverLight
+                startX: 3
+                startY: 14
+                PathCubic { x: 31; y: 14; control1X: 7; control1Y: 2; control2X: 27; control2Y: 2 }
+                PathQuad { x: 21.5; y: 14; controlX: 26.5; controlY: 11.8 }
+                PathQuad { x: 12.5; y: 14; controlX: 17; controlY: 11.8 }
+                PathQuad { x: 3; y: 14; controlX: 7.5; controlY: 11.8 }
+            }
+            ShapePath {
+                strokeWidth: 1.5
+                strokeColor: root.specularColor
+                fillColor: "transparent"
+                capStyle: ShapePath.RoundCap
+                startX: 17
+                startY: 13
+                PathLine { x: 17; y: 23 }
+                PathArc { x: 13; y: 23; radiusX: 2; radiusY: 2; useLargeArc: false; direction: PathArc.Counterclockwise }
+            }
+        }
+    }
+
+    Item {
+        id: moonProp
+        objectName: "aquaAmbientMoon"
+        visible: root.propKind === "moon"
+        width: 24
+        height: 24
+        x: 38 + root.skyPropAnchor.x - width * 0.5
+        y: visible ? 46.14 - root.skyPropAnchor.y - height * 0.5 + root.lift + (root.shimmer - 0.5) * 1.6 : 0
+        Shape {
+            anchors.fill: parent
+            antialiasing: true
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 0.9
+                strokeColor: root.specularColor
+                fillColor: "#ffe999"
+                startX: 14.5
+                startY: 3.5
+                PathCubic { x: 16.5; y: 20.5; control1X: 3.5; control1Y: 4.5; control2X: 4.5; control2Y: 19.5 }
+                PathCubic { x: 14.5; y: 3.5; control1X: 10.5; control1Y: 16.5; control2X: 10.0; control2Y: 7.5 }
+            }
+        }
+    }
+
+    Item {
+        id: paletteProp
+        objectName: "aquaAmbientPalette"
+        visible: root.propKind === "palette"
+        width: 28
+        height: 22
+        x: 38 + root.sidePropAnchor.x - width * 0.5
+        y: visible ? 46.14 - root.sidePropAnchor.y - height * 0.5 + root.lift + (root.shimmer - 0.5) * 1.4 : 0
+        Shape {
+            anchors.fill: parent
+            antialiasing: true
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 1.0
+                strokeColor: root.bookRimStroke
+                fillColor: "#fff4de"
+                startX: 14
+                startY: 3
+                PathCubic { x: 25; y: 11.5; control1X: 22; control1Y: 3; control2X: 25; control2Y: 7 }
+                PathCubic { x: 13; y: 19; control1X: 25; control1Y: 16.5; control2X: 18; control2Y: 19 }
+                PathCubic { x: 3; y: 11.5; control1X: 7; control1Y: 19; control2X: 3; control2Y: 15.5 }
+                PathCubic { x: 14; y: 3; control1X: 3; control1Y: 6.5; control2X: 8; control2Y: 3 }
+            }
+            ShapePath {
+                strokeWidth: 0
+                fillColor: root.accentColor
+                startX: 10
+                startY: 7
+                PathArc { x: 10; y: 10.5; radiusX: 1.75; radiusY: 1.75 }
+                PathArc { x: 10; y: 7; radiusX: 1.75; radiusY: 1.75 }
+            }
+            ShapePath {
+                strokeWidth: 0
+                fillColor: "#ff7e8d"
+                startX: 16.5
+                startY: 6.5
+                PathArc { x: 16.5; y: 10; radiusX: 1.75; radiusY: 1.75 }
+                PathArc { x: 16.5; y: 6.5; radiusX: 1.75; radiusY: 1.75 }
+            }
+            ShapePath {
+                strokeWidth: 0
+                fillColor: "#78e08f"
+                startX: 19.5
+                startY: 11.5
+                PathArc { x: 19.5; y: 15; radiusX: 1.75; radiusY: 1.75 }
+                PathArc { x: 19.5; y: 11.5; radiusX: 1.75; radiusY: 1.75 }
             }
         }
     }

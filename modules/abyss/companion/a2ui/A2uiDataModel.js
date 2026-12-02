@@ -51,11 +51,11 @@ var SAFE_INSTANT_CLIENT_ACTIONS = _makeAllowMap([
 ])
 
 var ALLOWED_FUNCTION_CALLS = _makeAllowMap([
-    "openUrl", "clientAction", "copyText", "openFile"
+    "openUrl", "clientAction", "copyText", "openFile", "revealFile"
 ])
 
 var PRIVILEGED_FUNCTION_CALLS = _makeAllowMap([
-    "openFile"
+    "openFile", "revealFile"
 ])
 
 var ALLOWED_SERVER_EVENTS = _makeAllowMap([

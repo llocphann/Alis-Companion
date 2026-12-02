@@ -10,6 +10,7 @@ Permissions and path model:
   8-line or 10-line truncation.
 """
 from __future__ import annotations
+import base64
 import difflib
 import hashlib
 import json
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from urllib.parse import quote as _url_quote
 
 from code_tools import retrieve_rag
 from sandbox_runner import SandboxError, run_sandboxed, run_user_command
@@ -674,11 +676,10 @@ def _file_sha256(path: Path) -> str:
         return ""
 
 
-def _atomic_write_text(target: Path, content: str) -> str:
+def _atomic_write_bytes(target: Path, payload: bytes) -> str:
     if target.is_symlink():
         target = target.resolve(strict=False)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = content.encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -698,6 +699,80 @@ def _atomic_write_text(target: Path, content: str) -> str:
     if after_sha != expected_sha:
         raise ToolError("readback_mismatch", "After-write readback digest did not match written bytes.")
     return after_sha
+
+
+def _atomic_write_text(target: Path, content: str) -> str:
+    return _atomic_write_bytes(target, content.encode("utf-8"))
+
+
+def _capture_file_backup(target: Path) -> tuple[str | None, str | None]:
+    """Capture reversible backup as (text, b64) without corrupting binary files."""
+    if not target.is_file():
+        return None, None
+    try:
+        size = target.stat().st_size
+    except OSError:
+        return None, None
+    if target.suffix.lower() in (".docx", ".pdf", ".xlsx"):
+        if size <= 262144:
+            try:
+                import code_tools
+                return code_tools.read_file(target).get("text", ""), None
+            except Exception:
+                pass
+    if size > 2 * 1024 * 1024:
+        return None, None
+    try:
+        raw = target.read_bytes()
+    except OSError:
+        return None, None
+    if b"\x00" not in raw and len(raw) <= 262144:
+        try:
+            return raw.decode("utf-8"), None
+        except UnicodeDecodeError:
+            pass
+    return None, base64.b64encode(raw).decode("ascii")
+
+
+def _move_to_freedesktop_trash(target: Path, now_ms: int) -> tuple[str, str]:
+    """Move file/directory to FreeDesktop Trash ($XDG_DATA_HOME/Trash) returning (trash_file, trash_info)."""
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")).expanduser().resolve(strict=False)
+    trash_root = xdg_data / "Trash"
+    files_dir = trash_root / "files"
+    info_dir = trash_root / "info"
+    files_dir.mkdir(parents=True, exist_ok=True)
+    info_dir.mkdir(parents=True, exist_ok=True)
+    base_name = target.name or "item"
+    stem = target.stem if target.suffix and not target.is_dir() else base_name
+    suffix = target.suffix if (not target.is_dir() and target.suffix) else ""
+    dt_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now_ms / 1000.0))
+    orig_encoded = _url_quote(str(target), safe="/-._~")
+    cand_name = base_name
+    info_path: Path | None = None
+    dest_path: Path | None = None
+    for idx in range(0, 1000):
+        cand_name = base_name if idx == 0 else f"{stem}.{now_ms}.{idx}{suffix}"
+        ip = info_dir / f"{cand_name}.trashinfo"
+        dp = files_dir / cand_name
+        if dp.exists() or ip.exists():
+            continue
+        try:
+            fd = os.open(str(ip), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f"[Trash Info]\nPath={orig_encoded}\nDeletionDate={dt_str}\n")
+            info_path = ip
+            dest_path = dp
+            break
+        except FileExistsError:
+            continue
+    if info_path is None or dest_path is None:
+        raise OSError("Unable to allocate unique FreeDesktop Trash slot.")
+    try:
+        shutil.move(str(target), str(dest_path))
+    except Exception:
+        info_path.unlink(missing_ok=True)
+        raise
+    return str(dest_path), str(info_path)
 
 
 def _file_receipt_dir() -> Path:
@@ -740,6 +815,9 @@ def _record_file_receipt(
     now: int,
     *,
     new_content: str | None = None,
+    backup_b64: str | None = None,
+    trash_path: str = "",
+    trash_info_path: str = "",
 ) -> str:
     core = {
         "op": op,
@@ -757,6 +835,7 @@ def _record_file_receipt(
         Path(target_path).name or "file",
     )
     safe_backup = backup_text if (backup_text is not None and len(backup_text) <= 262144) else None
+    safe_b64 = backup_b64 if (backup_b64 is not None and len(backup_b64) <= 2_800_000) else None
     entry = {
         **core,
         "receiptId": rid,
@@ -765,7 +844,10 @@ def _record_file_receipt(
         "beforeExisted": before_existed,
         "existedBefore": before_existed,
         "backupText": safe_backup,
+        "backupB64": safe_b64,
         "oldContent": safe_backup,
+        "trashPath": str(trash_path or ""),
+        "trashInfoPath": str(trash_info_path or ""),
         "addedLines": diff_metrics["addedLines"],
         "removedLines": diff_metrics["removedLines"],
         "diffPreview": diff_metrics["diffPreview"],
@@ -886,10 +968,16 @@ def rollback_file_receipt(
     existed_before = bool(matched.get("beforeExisted", matched.get("existedBefore", False)))
     backup = matched.get("backupText") if "backupText" in matched else matched.get("oldContent")
 
+    backup_b64 = matched.get("backupB64")
+    trash_path_raw = str(matched.get("trashPath") or "").strip()
+    trash_info_raw = str(matched.get("trashInfoPath") or "").strip()
+
     if rop in ("edit", "create", "patch", "write", "append", "replace_lines", "apply_patch"):
         if not existed_before:
             if tpath.is_file() and not tpath.is_symlink():
                 tpath.unlink()
+        elif backup_b64:
+            _atomic_write_bytes(tpath, base64.b64decode(backup_b64.encode("ascii")))
         elif backup is not None:
             if tpath.suffix.lower() in (".docx", ".pdf", ".xlsx"):
                 import code_tools
@@ -901,7 +989,18 @@ def rollback_file_receipt(
                 raise ToolError("rollback_unavailable", "Backup payload not available for this file receipt.")
             return {"ok": False, "error": "Backup payload not available for this file receipt."}
     elif rop == "delete":
-        if backup is not None:
+        t_src = Path(trash_path_raw) if trash_path_raw else None
+        if t_src is not None and t_src.exists() and not tpath.exists():
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(t_src), str(tpath))
+            if trash_info_raw:
+                try:
+                    Path(trash_info_raw).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        elif backup_b64:
+            _atomic_write_bytes(tpath, base64.b64decode(backup_b64.encode("ascii")))
+        elif backup is not None:
             if tpath.suffix.lower() in (".docx", ".pdf", ".xlsx"):
                 import code_tools
                 code_tools.convert_or_create_document(str(backup), tpath)
@@ -911,10 +1010,19 @@ def rollback_file_receipt(
             if raise_on_missing:
                 raise ToolError("rollback_unavailable", "Deleted directory or binary file cannot be restored.")
             return {"ok": False, "error": "Deleted directory or binary file cannot be restored."}
-    elif rop == "copy" and dpath and dpath.is_file() and not dpath.is_symlink():
-        dpath.unlink()
+    elif rop == "copy" and dpath:
+        if existed_before and backup_b64:
+            _atomic_write_bytes(dpath, base64.b64decode(backup_b64.encode("ascii")))
+        elif existed_before and backup is not None:
+            _atomic_write_text(dpath, str(backup))
+        elif dpath.is_file() and not dpath.is_symlink():
+            dpath.unlink()
     elif rop == "cut" and dpath and dpath.exists() and not tpath.exists():
         shutil.move(str(dpath), str(tpath))
+        if existed_before and backup_b64:
+            _atomic_write_bytes(dpath, base64.b64decode(backup_b64.encode("ascii")))
+        elif existed_before and backup is not None:
+            _atomic_write_text(dpath, str(backup))
 
     matched["rolledBack"] = True
     rid = str(matched.get("receiptId") or req_id)
@@ -1711,11 +1819,14 @@ def agent_file_op(options: dict) -> dict:
             raise ToolError("content_too_large", "Edit content exceeds the 65536-character limit.")
 
         is_rich_doc_out = target.suffix.lower() in (".docx", ".pdf", ".xlsx")
+        edit_backup_b64 = None
         if is_rich_doc_out and before_existed:
             import code_tools
             existing = code_tools.read_file(target).get("text", "")
         else:
             existing = target.read_text(encoding="utf-8", errors="replace") if before_existed else ""
+            if before_existed:
+                _bt, edit_backup_b64 = _capture_file_backup(target)
         if mode == "append":
             sep = "\n" if existing and not existing.endswith("\n") else ""
             updated = existing + sep + content + ("\n" if not content.endswith("\n") else "")
@@ -1811,10 +1922,11 @@ def agent_file_op(options: dict) -> dict:
             dest_path="",
             before_sha=before_sha,
             after_sha=after_sha,
-            backup_text=existing if before_existed else None,
+            backup_text=existing if (before_existed and not edit_backup_b64) else None,
             before_existed=before_existed,
             now=now,
             new_content=updated,
+            backup_b64=edit_backup_b64,
         )
         rcpt_entry = store["fileReceipts"][-1]
         _save_store(store)
@@ -1852,7 +1964,7 @@ def agent_file_op(options: dict) -> dict:
 
         before_sha = _file_sha256(src) if src.is_file() else ""
         dst_existed = dst.is_file()
-        dst_backup = dst.read_text(encoding="utf-8", errors="replace") if (dst_existed and dst.stat().st_size <= 262144) else None
+        dst_backup, dst_b64 = _capture_file_backup(dst) if dst_existed else (None, None)
         dst.parent.mkdir(parents=True, exist_ok=True)
         if op == "copy":
             if src.is_dir():
@@ -1872,7 +1984,7 @@ def agent_file_op(options: dict) -> dict:
             shutil.move(str(src), str(dst))
             verb = "Moved (cut)"
         after_sha = _file_sha256(dst) if dst.is_file() else ""
-        dst_new_text = dst.read_text(encoding="utf-8", errors="replace") if (dst.is_file() and dst.stat().st_size <= 262144) else None
+        dst_new_text, _dst_new_b64 = _capture_file_backup(dst) if dst.is_file() else (None, None)
         rid = _record_file_receipt(
             store,
             op=op,
@@ -1884,6 +1996,7 @@ def agent_file_op(options: dict) -> dict:
             before_existed=dst_existed,
             now=now,
             new_content=dst_new_text,
+            backup_b64=dst_b64,
         )
         rcpt_entry = store["fileReceipts"][-1]
         _save_store(store)
@@ -1940,44 +2053,58 @@ def agent_file_op(options: dict) -> dict:
         if int(pending_del.get("stage", 0)) < 2:
             raise ToolError("second_confirmation_required", "Delete requires 2 confirmations (step 1 before step 2).")
         before_sha = _file_sha256(target) if target.is_file() else ""
-        backup_text = None
-        if target.is_file() and target.stat().st_size <= 262144:
-            if target.suffix.lower() in (".docx", ".pdf", ".xlsx"):
-                import code_tools
-                backup_text = code_tools.read_file(target).get("text", "")
+        backup_text, backup_b64 = _capture_file_backup(target)
+        use_permanent = options.get("permanent") is True
+        trash_path = ""
+        trash_info_path = ""
+        trashed = False
+        if not use_permanent:
+            try:
+                trash_path, trash_info_path = _move_to_freedesktop_trash(target, now)
+                trashed = True
+            except OSError:
+                trashed = False
+        if not trashed:
+            if target.is_dir():
+                shutil.rmtree(target)
             else:
-                backup_text = target.read_text(encoding="utf-8", errors="replace")
-        if target.is_dir():
-            shutil.rmtree(target)
-        else:
-            target.unlink()
+                target.unlink()
         proposals.pop("delete_pending", None)
         rid = _record_file_receipt(
             store,
             op="delete",
             target_path=str(target),
-            dest_path="",
+            dest_path=trash_path,
             before_sha=before_sha,
             after_sha="",
             backup_text=backup_text,
             before_existed=True,
             now=now,
             new_content="",
+            backup_b64=backup_b64,
+            trash_path=trash_path,
+            trash_info_path=trash_info_path,
         )
         rcpt_entry = store["fileReceipts"][-1]
         _save_store(store)
+        verb_msg = (
+            f"Moved '{target.name}' to Trash after 2x confirmation (receipt {rid})."
+            if trashed
+            else f"Deleted '{target.name}' after 2x confirmation (receipt {rid})."
+        )
         return {
             "op": "delete",
             "status": "completed",
             "confirmStage": 2,
             "targetPath": str(target),
-            "destPath": "",
+            "destPath": trash_path,
+            "trashed": trashed,
             "receiptId": rid,
             "addedLines": rcpt_entry["addedLines"],
             "removedLines": rcpt_entry["removedLines"],
             "diffPreview": rcpt_entry["diffPreview"],
-            "summary": _clean_line(f"Deleted '{target.name}' after 2x confirmation (receipt {rid}).", 240),
-            "lines": [_clean_line(f"Removed: {target}", 180)],
+            "summary": _clean_line(verb_msg, 240),
+            "lines": [_clean_line(f"Moved to Trash: {trash_path}" if trashed else f"Removed: {target}", 180)],
         }
     raise ToolError("invalid_confirm_step", "Invalid delete confirmation step.")
 

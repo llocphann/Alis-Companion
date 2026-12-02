@@ -948,6 +948,45 @@ def _resolve_som_or_semantic_element(
     return None
 
 
+def _ocr_image_tesseract(image_path: str, *, max_lines: int = 16) -> list[str]:
+    """Run local `tesseract` OCR as a semantic fallback when AT-SPI is empty or Vision is off."""
+    tess = shutil.which("tesseract")
+    p = Path(str(image_path or "").strip())
+    if not tess or not p.is_file():
+        return []
+    try:
+        ocr_env = dict(os.environ)
+        ocr_env.setdefault("OMP_THREAD_LIMIT", str(max(1, min(2, (os.cpu_count() or 4) // 4))))
+        proc = subprocess.run(
+            [tess, str(p), "stdout", "--psm", "6", "-l", "eng+vie"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=4.0,
+            check=False,
+            env=ocr_env,
+        )
+        if proc.returncode != 0:
+            proc = subprocess.run(
+                [tess, str(p), "stdout", "--psm", "6"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=3.5,
+                check=False,
+                env=ocr_env,
+            )
+        raw = proc.stdout.decode("utf-8", errors="replace")
+        out: list[str] = []
+        for raw_ln in raw.splitlines():
+            clean = " ".join(raw_ln.split()).strip()
+            if len(clean) >= 2 and clean not in out:
+                out.append(clean[:160])
+                if len(out) >= max_lines:
+                    break
+        return out
+    except Exception:
+        return []
+
+
 def observe_active_window(
     allow_screenshot=False,
     previous_window_id=None,
@@ -1033,7 +1072,15 @@ def observe_active_window(
             if ln not in lines:
                 lines.append(ln[:180])
 
-    if screenshot_path:
+    if not skip_ocr and screenshot_path and len(atspi_elements) < 3 and not fixture_lines:
+        ocr_lines = _ocr_image_tesseract(screenshot_path)
+        if ocr_lines:
+            source = "niri+vision+ocr"
+            for ln in ocr_lines:
+                if ln not in lines:
+                    lines.append(ln[:160])
+
+    if screenshot_path and "+ocr" not in source:
         source = "niri+vision"
 
     if not lines:
@@ -1220,6 +1267,39 @@ def _execute_atspi_headless(resolved_elem: dict, action_type: str, text: str = "
     except Exception:
         pass
     return {"executed": False}
+
+
+def _post_action_delta_verify(
+    before_obs: dict,
+    *,
+    live_input: bool,
+    executed_ok: bool,
+    current_win_id,
+    now_ms=None,
+) -> tuple[dict, object, str]:
+    """Perform a lightweight post-action window/AT-SPI readback delta after live GUI actions."""
+    if not live_input or not executed_ok:
+        return before_obs, current_win_id, "dry-run" if not live_input else "unexecuted"
+    try:
+        time.sleep(0.05)
+        after = observe_active_window(
+            allow_screenshot=False,
+            previous_window_id=current_win_id,
+            now_ms=now_ms,
+        )
+        after_obs = after.get("observation") if isinstance(after.get("observation"), dict) else before_obs
+        after_win_id = after_obs.get("windowId", current_win_id)
+        before_cnt = len(before_obs.get("elements") or [])
+        after_cnt = len(after_obs.get("elements") or [])
+        win_changed = str(after_win_id) != str(current_win_id)
+        delta_note = (
+            f"window changed {current_win_id}->{after_win_id}"
+            if win_changed
+            else f"title='{str(after_obs.get('title') or '')[:48]}', elements={before_cnt}->{after_cnt}"
+        )
+        return after_obs, after_win_id, delta_note
+    except Exception:
+        return before_obs, current_win_id, "delta_readback_skipped"
 
 
 def _emit_cursor_event(
@@ -1720,6 +1800,13 @@ def perform_gui_action(
             backend=backend,
             now_ms=now_ms,
         )
+        final_obs, after_win_id, delta_note = _post_action_delta_verify(
+            obs,
+            live_input=bool(live_input),
+            executed_ok=executed_ok,
+            current_win_id=current_win_id,
+            now_ms=now_ms,
+        )
         res_payload = {
             "ok": executed_ok,
             "actionType": effective_act,
@@ -1730,10 +1817,12 @@ def perform_gui_action(
             "backend": backend,
             "cursorEvent": cursor_event,
             "beforeWindowId": current_win_id,
-            "afterWindowId": current_win_id,
+            "afterWindowId": after_win_id,
+            "focusChanged": str(after_win_id) != str(current_win_id),
+            "deltaSummary": delta_note,
             "verified": executed_ok,
             "summary": summary,
-            "observation": obs,
+            "observation": final_obs,
         }
         if resolved_elem:
             if m_id is not None:

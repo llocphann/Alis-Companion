@@ -221,11 +221,12 @@ ShellRoot {
                 root.require(auraLoader.active === false && auraLoader.item === null, tag + "aura did not unload after thinking ended")
                 root.require(body.thinkingPhase === 0, tag + "thinkingPhase must reset to 0 after thinking")
                 root.require(glint.visible === false, tag + "eye thinking glint must hide after thinking ended")
-                if (body.thinkingBlend > 0.01 && ++root.waitTicks < 14) return
-                root.require(body.thinkingBlend <= 0.01, tag + "thinkingBlend did not blend cleanly back to idle")
+                if (body.thinkingBlend > 0 && ++root.waitTicks < 24) return
+                root.require(body.thinkingBlend <= 0.001, tag + "thinkingBlend did not blend cleanly back to idle")
 
                 if (root.charIndex + 1 < root.castList.length) {
                     root.charIndex++
+                    root.waitTicks = 0
                     root.phaseStep = 0
                 } else {
                     console.log("AQUA_THINKING_IMMERSION_PASS")

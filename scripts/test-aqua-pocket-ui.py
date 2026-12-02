@@ -98,6 +98,20 @@ FloatingWindow {
     verify(AquaPocket.show());tryCompare(AquaPocket,"busy",false,3000)
     AquaMind.conversationOpen=true;wait(40)
     verify(!AquaPocket.opened && cloud.editing)
+    // Switching to Pocket remains allowed while Companion is actively thinking.
+    AquaMind.busy=true;wait(20)
+    const pocketTab=root.named(cloud,"aquaUnifiedPocketTab")
+    const chatTab=root.named(cloud,"aquaUnifiedChatTab")
+    verify(pocketTab && pocketTab.visible && chatTab && chatTab.visible)
+    mouseClick(pocketTab)
+    tryVerify(()=>cloud.pocketOpen && !cloud.editing,3000)
+    verify(AquaMind.busy===true)
+    const thinkingDot=root.named(cloud,"aquaChatThinkingDot")
+    verify(thinkingDot && thinkingDot.visible)
+    mouseClick(chatTab)
+    tryVerify(()=>cloud.editing && !cloud.pocketOpen,3000)
+    verify(AquaMind.busy===true)
+    AquaMind.busy=false
     AquaMind.dismiss()
     AquaPocket.hostAvailable=false
     console.log("COMPANION_POCKET_UI_PASS cast2 edge4 defaultOff pickerCallback typedHelper stableIds clearConfirmation revoke noModel")

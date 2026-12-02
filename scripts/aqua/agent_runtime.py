@@ -37,6 +37,7 @@ import context_policy
 import lmstudio_watchdog as _lms_wd
 import spill_store
 import thinking_router
+import viet_text
 from code_tools import (
     CodeToolError,
     build_repo_map,
@@ -158,6 +159,7 @@ class _TurnState:
     last_lmstudio_error: str = ""
     last_lmstudio_loaded_model: str = ""
     live_gui_control: bool = False
+    active_voice_tts_stream: object | None = None
 
 
 _TURN_STATE_VAR: contextvars.ContextVar[_TurnState | None] = contextvars.ContextVar(
@@ -362,7 +364,7 @@ def _sanitize_english_status_text(summary: str, default_english: str = "Processi
     if not text:
         return default_english
     # If any Vietnamese diacritics or common Vietnamese status phrases appear, map to clean English
-    if re.search(r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]", text) or re.search(
+    if viet_text.has_vietnamese_diacritics(text) or re.search(
         r"\b(?:dang\s+thu\s+thap|dang\s+phan\s+tich|dang\s+thuc\s+thi|dang\s+kiem\s+tra|dang\s+xu\s+ly|thu\s+thap\s+du\s+lieu|lap\s+ke\s+hoach)\b",
         text.lower(),
     ):
@@ -679,10 +681,12 @@ def _ensure_lmstudio_server_listening() -> None:
         lms_bin = shutil.which("lms") or str(Path.home() / ".lmstudio" / "bin" / "lms")
         if Path(lms_bin).is_file():
             try:
+                from process_scope import clean_child_env, scope_cmd
                 subprocess.run(
-                    [lms_bin, "server", "start"],
+                    scope_cmd([lms_bin, "server", "start"], "LM Studio Server"),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=clean_child_env(),
                     timeout=14,
                     check=False,
                 )
@@ -819,10 +823,76 @@ def _urlopen_local(url_or_req, timeout: float = 5.0):
     return urllib.request.urlopen(url_or_req, timeout=timeout)
 
 
+def _detect_api_format(endpoint_url: str, api_format: str = "") -> str:
+    fmt = str(api_format or "").strip().lower()
+    ep = str(endpoint_url or "").strip().lower()
+    if fmt == "gemini" and "/openai/" in ep:
+        return "openai"
+    if fmt in ("anthropic", "gemini", "openai", "openai-response"):
+        return fmt
+    if "anthropic.com" in ep or ep.rstrip("/").endswith("/messages"):
+        return "anthropic"
+    if "generativelanguage.googleapis.com" in ep and "/openai/" not in ep:
+        return "gemini"
+    return "openai"
+
+
+def _build_llm_headers(api_format: str, api_key: str = "") -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    key = str(api_key or "").strip()
+    if not key:
+        return headers
+    if api_format == "anthropic":
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+    elif api_format == "gemini":
+        headers["x-goog-api-key"] = key
+    else:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def _normalize_remote_endpoint(llm_ep: str, clean_model: str, api_format: str = "") -> str:
+    ep = str(llm_ep or "").strip()
+    if not ep:
+        return ""
+    fmt = _detect_api_format(ep, api_format)
+    if fmt == "anthropic":
+        if "/messages" in ep:
+            return ep
+        return ep.rstrip("/") + "/v1/messages"
+    if fmt == "gemini":
+        if "{model}" in ep:
+            return ep.replace("{model}", clean_model or "gemini-2.5-flash")
+        if ":generatecontent" in ep.lower() or ":streamgeneratecontent" in ep.lower():
+            return ep
+        stripped = ep.rstrip("/")
+        if stripped.endswith("/models"):
+            return f"{stripped}/{clean_model or 'gemini-2.5-flash'}:generateContent"
+        if "/v1beta" in stripped or "/v1" in stripped:
+            return f"{stripped}/models/{clean_model or 'gemini-2.5-flash'}:generateContent"
+        return f"{stripped}/v1beta/models/{clean_model or 'gemini-2.5-flash'}:generateContent"
+    if ep.endswith(("/chat/completions", "/responses")):
+        return ep
+    if "/v1" in ep or "/openai" in ep:
+        return ep.rstrip("/") + "/chat/completions"
+    return ep.rstrip("/") + "/v1/chat/completions"
+
+
 def _resolve_live_llm(options: dict) -> tuple[str, str]:
-    _ensure_lmstudio_runtime_ready()
     llm_ep = str(options.get("endpoint") or os.environ.get("AQUA_LLM_ENDPOINT") or "").strip()
     llm_model = str(options.get("model") or os.environ.get("AQUA_LLM_MODEL") or "").strip()
+    api_format = str(options.get("apiFormat") or options.get("api_format") or "").strip().lower()
+    is_loopback = (
+        not llm_ep
+        or llm_ep.startswith("http://127.0.0.1")
+        or llm_ep.startswith("http://localhost")
+        or llm_ep.startswith("http://[::1]")
+    )
+    if llm_ep and not is_loopback and llm_model:
+        clean_model = re.sub(r"^(?:lmstudio-|ollama-|gguf:|openrouter:|anthropic:|gemini:|openai:)", "", llm_model)
+        return _normalize_remote_endpoint(llm_ep, clean_model, api_format), clean_model
+    _ensure_lmstudio_runtime_ready()
     is_isolated_test = bool(os.environ.get("ALIS_TEST_ISOLATED")) and not bool(options.get("endpoint"))
     is_fixture = bool(os.environ.get("AQUA_TEST_ENDPOINT") or os.environ.get("AI_FIXTURE_URL"))
     need_probe = (
@@ -880,11 +950,7 @@ def _resolve_live_llm(options: dict) -> tuple[str, str]:
                 except Exception:
                     pass
     if llm_ep and ("/v1/" in llm_ep or ":1234" in llm_ep):
-        plan_endpoint = (
-            llm_ep
-            if llm_ep.endswith("/chat/completions")
-            else (llm_ep.rstrip("/") + "/v1/chat/completions" if "/v1" not in llm_ep else llm_ep.rstrip("/") + "/chat/completions")
-        )
+        plan_endpoint = _normalize_remote_endpoint(llm_ep, llm_model, api_format)
         clean_model = re.sub(r"^(?:lmstudio-|ollama-|gguf:)", "", llm_model)
         return plan_endpoint, clean_model
     return "", ""
@@ -900,24 +966,30 @@ def _call_chat_completion_text(
     session_id: str = "",
     prompt_for_cancel: str = "",
     persist_cancelled: bool = False,
+    api_key: str = "",
+    api_format: str = "",
 ) -> str:
-    """Call an OpenAI-compatible chat completions endpoint using SSE streaming (with JSON fallback) so multi-paragraph responses never hit socket header timeouts."""
+    """Call an OpenAI/Anthropic/Gemini completion endpoint using SSE streaming (or JSON fallback) cleanly."""
     _tctx().last_cancelled_stream_prefix = None
-    if not _ensure_lmstudio_runtime_ready(endpoint, str(payload.get("model") or "")):
-        return ""
-    should_stream_stdout = (
-        (not bool(getattr(threading.current_thread(), "_aqua_json_rpc_stdout", getattr(sys, "_aqua_json_rpc_stdout", False))))
-        if stream_stdout is None
-        else bool(stream_stdout)
-    )
     is_live_lms = (
         ":1234" in str(endpoint or "")
         and not os.environ.get("ALIS_TEST_ISOLATED")
         and not os.environ.get("AQUA_TEST_ENDPOINT")
         and not os.environ.get("AI_FIXTURE_URL")
     )
+    if is_live_lms and not _ensure_lmstudio_runtime_ready(endpoint, str(payload.get("model") or "")):
+        return ""
+    eff_key = str(api_key or getattr(_tctx(), "active_turn_api_key", "") or os.environ.get("AQUA_API_KEY") or "").strip()
+    eff_fmt = _detect_api_format(endpoint, api_format or getattr(_tctx(), "active_turn_api_format", ""))
+    should_stream_stdout = (
+        (not bool(getattr(threading.current_thread(), "_aqua_json_rpc_stdout", getattr(sys, "_aqua_json_rpc_stdout", False))))
+        if stream_stdout is None
+        else bool(stream_stdout)
+    )
     req_body = dict(payload)
-    if _tctx().last_lmstudio_loaded_model:
+    req_body.pop("_apiKey", None)
+    req_body.pop("_apiFormat", None)
+    if is_live_lms and _tctx().last_lmstudio_loaded_model:
         req_body["model"] = _tctx().last_lmstudio_loaded_model
     if isinstance(req_body.get("messages"), list):
         req_body["messages"], _ = context_policy.compact_messages_for_route(
@@ -929,11 +1001,54 @@ def _call_chat_completion_text(
             context_window=req_body.pop("companionContextWindow", None),
             tools=req_body.get("tools") if isinstance(req_body.get("tools"), list) else None,
         )
+    if eff_fmt in ("anthropic", "gemini"):
+        raw_msgs = req_body.get("messages") or []
+        sys_txt, anth_msgs, gem_contents = _convert_openai_messages_to_provider(raw_msgs)
+        if eff_fmt == "anthropic":
+            p_body: dict = {
+                "model": str(req_body.get("model") or "claude-sonnet-4-20250514"),
+                "max_tokens": int(req_body.get("max_tokens") or 1536),
+                "messages": anth_msgs,
+            }
+            if sys_txt:
+                p_body["system"] = sys_txt
+            if isinstance(req_body.get("temperature"), (int, float)):
+                p_body["temperature"] = float(req_body["temperature"])
+        else:
+            p_body = {
+                "contents": gem_contents,
+                "generationConfig": {
+                    "maxOutputTokens": int(req_body.get("max_tokens") or 1536),
+                    **({"temperature": float(req_body["temperature"])} if isinstance(req_body.get("temperature"), (int, float)) else {}),
+                },
+            }
+            if sys_txt:
+                p_body["systemInstruction"] = {"parts": [{"text": sys_txt}]}
+        req_cloud = urllib.request.Request(
+            endpoint,
+            data=json.dumps(p_body).encode("utf-8"),
+            headers=_build_llm_headers(eff_fmt, eff_key),
+            method="POST",
+        )
+        try:
+            with _urlopen_local(req_cloud, timeout=chunk_timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return _extract_provider_text(data, eff_fmt)
+        except Exception:
+            return ""
+    parsed_ep_host = (urllib.parse.urlparse(str(endpoint or "")).hostname or "").lower()
+    is_local_ep = parsed_ep_host in ("127.0.0.1", "localhost", "::1")
+    if not is_live_lms and not is_local_ep:
+        req_body.pop("chat_template_kwargs", None)
+        if ":11434" not in str(endpoint or ""):
+            req_body.pop("reasoning_effort", None)
+            req_body.pop("repeat_penalty", None)
+            req_body.pop("repetition_penalty", None)
     req_body["stream"] = True
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(req_body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=_build_llm_headers("openai", eff_key),
         method="POST",
     )
     t0 = time.time()
@@ -1033,6 +1148,13 @@ def _call_chat_completion_text(
                         if c_piece:
                             c_str = str(c_piece)
                             content_parts.append(c_str)
+                            if should_stream_stdout:
+                                v_stream = getattr(_tctx(), "active_voice_tts_stream", None)
+                                if v_stream is not None:
+                                    try:
+                                        v_stream.push_delta(c_str)
+                                    except Exception:
+                                        pass
                             if should_stream_stdout:
                                 try:
                                     sys.stdout.write(json.dumps({"streamDelta": c_str}, ensure_ascii=False) + "\n")
@@ -1467,9 +1589,7 @@ _GENERIC_LIST_TARGETS = frozenset((
 
 
 def _fold_ascii(text: str) -> str:
-    norm = unicodedata.normalize("NFD", str(text or "").strip().lower())
-    norm = re.sub(r"[\u0300-\u036f]", "", norm).replace("đ", "d")
-    return re.sub(r"\s+", " ", norm)
+    return viet_text.fold_ascii(text)
 
 
 _DETECT_VI_MARKER_RE = re.compile(
@@ -1485,7 +1605,7 @@ _DETECT_VI_MARKER_RE = re.compile(
 
 def detect_language(prompt: str) -> str:
     text = str(prompt or "").strip()
-    if re.search(r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]", text):
+    if viet_text.has_vietnamese_diacritics(text):
         return "vi"
     folded = _fold_ascii(text)
     if _DETECT_VI_MARKER_RE.search(folded):
@@ -1860,22 +1980,23 @@ def resolve_file_attachments_and_mentions(
             seen_str.add(str(p))
             candidate_paths.append(p)
 
-    # Extract inline @file and @context mentions (e.g. @selection, @clipboard, @screen, @pocket, @git-diff, @README.md)
+    # Extract inline @file and @context mentions (e.g. @selection, @clipboard, @clip, @screen, @pocket, @git-diff, @files, @README.md)
     raw_prompt = str(prompt or "")
     missing_mentions: list[str] = []
     special_mention_sections: list[str] = []
     seen_special: set[str] = set()
-    for m in re.finditer(r"(?:^|(?<=\s))@((?:~/|/|\./|\.\./)?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*)", raw_prompt):
+    for m in re.finditer(r"(?:^|(?<=\s))@((?:~/|/|\./|\.\./)?[A-Za-z0-9_.\-:]+(?:/[A-Za-z0-9_.\-]+)*)", raw_prompt):
         token = m.group(1).rstrip(".,;:!?)]}\"'`")
         if not token or len(token) < 2:
             continue
         tok_low = token.lower()
-        if tok_low in ("selection", "clipboard", "screen", "pocket", "git-diff"):
+        if tok_low in ("selection", "clipboard", "screen", "pocket", "git-diff", "files", "selected", "split", "trash") or re.match(r"^clip(?::\d+)?$", tok_low):
             if tok_low in seen_special:
                 continue
             seen_special.add(tok_low)
             try:
                 import desktop_control
+                import native_host_bridge
                 if tok_low == "selection":
                     sel_info = desktop_control.primary_selection_get()
                     sel_txt = str(sel_info.get("text") or ctx.get("primarySelection") or "").strip()[:3200]
@@ -1888,6 +2009,22 @@ def resolve_file_attachments_and_mentions(
                     special_mention_sections.append(
                         f"### Clipboard (`@clipboard`)\n```text\n{clip_txt or '(Clipboard is empty)'}\n```"
                     )
+                elif tok_low == "clip" or tok_low.startswith("clip:"):
+                    c_hist = native_host_bridge.clipboard_history(limit=10)
+                    if ":" in tok_low:
+                        c_idx = max(1, int(tok_low.split(":", 1)[1])) - 1
+                        if 0 <= c_idx < len(c_hist):
+                            decoded = native_host_bridge.clipboard_decode(c_hist[c_idx]["id"]) or c_hist[c_idx]["preview"]
+                            special_mention_sections.append(
+                                f"### Clipboard Entry (`@{tok_low}`)\n```text\n{decoded[:3200]}\n```"
+                            )
+                        else:
+                            special_mention_sections.append(f"### Clipboard Entry (`@{tok_low}`)\n(Entry index out of range; {len(c_hist)} stored)")
+                    else:
+                        c_lines = [f"- `@clip:{i}` (`{e['id']}`): {e['preview']}" for i, e in enumerate(c_hist, start=1)]
+                        special_mention_sections.append(
+                            "### Clipboard History (`@clip`)\n" + ("\n".join(c_lines) if c_lines else "(Clipboard history is empty)")
+                        )
                 elif tok_low == "screen":
                     win_info = desktop_control.manage_desktop("list_windows")
                     win_lines = win_info.get("lines") or [win_info.get("summary") or "(No active window info)"]
@@ -1924,6 +2061,55 @@ def resolve_file_attachments_and_mentions(
                     special_mention_sections.append(
                         f"### Workspace Git Diff (`@git-diff` in `{git_dir}`)\n```diff\n{git_out or '(Working tree clean)'}\n```"
                     )
+                elif tok_low in ("files", "selected", "split", "trash"):
+                    import alis_files_bridge
+                    snap_files = ((_tctx().current_turn_live_snapshot or {}).get("files") or {})
+                    if not snap_files:
+                        snap_files = (alis_local_bridge.load_live_snapshot().get("files") or {})
+                    cur_dir = str(snap_files.get("currentPath") or ctx.get("lastDirectory") or os.path.expanduser("~"))
+                    sec_dir = str(snap_files.get("secondaryPath") or "")
+                    sel_paths = list(snap_files.get("selectedPaths") or [])
+                    if tok_low == "files":
+                        lst = alis_files_bridge.dispatch("list", {"path": cur_dir})
+                        names = [
+                            f"{'[DIR] ' if e.get('is_dir') else ''}{e.get('name')} ({e.get('size_label') or ''})"
+                            for e in (lst.get("entries") or [])[:16]
+                        ]
+                        special_mention_sections.append(
+                            f"### Alis Files (`@files` in `{cur_dir}`)\n"
+                            + ("\n".join(f"- {n}" for n in names) if names else "(Directory empty)")
+                        )
+                    elif tok_low == "selected":
+                        sel_lines = []
+                        for sp in sel_paths[:6]:
+                            sel_lines.append(f"- `{sp}`")
+                            rp = _safe_resolved_attachment(Path(str(sp)), check_sensitive=True)
+                            if rp is not None and rp.is_file() and str(rp) not in seen_str:
+                                seen_str.add(str(rp))
+                                candidate_paths.append(rp)
+                        special_mention_sections.append(
+                            "### Alis Files Selection (`@selected`)\n"
+                            + ("\n".join(sel_lines) if sel_lines else "(No files currently selected in Alis Files)")
+                        )
+                    elif tok_low == "split":
+                        p1 = alis_files_bridge.dispatch("list", {"path": cur_dir})
+                        split_on = bool(snap_files.get("splitOpen"))
+                        lines_sp = [f"Primary: `{cur_dir}` ({len(p1.get('entries') or [])} items)"]
+                        if split_on and sec_dir:
+                            p2 = alis_files_bridge.dispatch("list", {"path": sec_dir})
+                            lines_sp.append(f"Secondary: `{sec_dir}` ({len(p2.get('entries') or [])} items)")
+                        else:
+                            lines_sp.append("Secondary: (Split view closed)")
+                        special_mention_sections.append("### Alis Files Split Panes (`@split`)\n" + "\n".join(f"- {x}" for x in lines_sp))
+                    elif tok_low == "trash":
+                        trash_dir = os.path.expanduser("~/.local/share/Trash/files")
+                        tr = alis_files_bridge.dispatch("list", {"path": trash_dir}) if os.path.isdir(trash_dir) else {"entries": []}
+                        tr_entries = tr.get("entries") or []
+                        tr_lines = [f"- `{e.get('name')}` ({e.get('size_label') or ''})" for e in tr_entries[:12]]
+                        special_mention_sections.append(
+                            f"### Alis Files Trash (`@trash`, {len(tr_entries)} item(s))\n"
+                            + ("\n".join(tr_lines) if tr_lines else "(Trash is empty)")
+                        )
             except Exception:
                 pass
             continue
@@ -2084,7 +2270,7 @@ def classify_intent(prompt: str, session_ctx: dict | None = None) -> dict:
             return {"kind": "clarification_reply", "language": lang}
 
     perm_state = inspect_permissions()
-    if perm_state.get("latestPending") or ctx.get("pendingDeletePath") or ctx.get("pendingMemoryForget") or ctx.get("pendingClientAction") or ctx.get("pendingDesktopControl"):
+    if perm_state.get("latestPending") or ctx.get("pendingDeletePath") or ctx.get("pendingMemoryForget") or ctx.get("pendingClientAction") or ctx.get("pendingDesktopControl") or str(ctx.get("pendingConfirmId") or "").strip():
         latest = perm_state.get("latestPending")
         if latest and latest.get("actionKind") == "system_sudo_op" and not raw.startswith("/"):
             return {"kind": "sudo_password_reply", "language": lang}
@@ -3037,6 +3223,109 @@ def classify_prompt_model_role(prompt: str, options: dict | None = None) -> dict
 classify_task_type = classify_prompt_model_role
 
 
+def _convert_openai_messages_to_provider(raw_msgs: list[dict]) -> tuple[str, list[dict], list[dict]]:
+    """Translate OpenAI chat/tool messages into Anthropic and Gemini payload structures."""
+    sys_parts: list[str] = []
+    anth_msgs: list[dict] = []
+    gem_contents: list[dict] = []
+    call_id_to_name: dict[str, str] = {}
+
+    def _gem_parts_from_content(cval) -> list[dict]:
+        if isinstance(cval, list):
+            parts_out: list[dict] = []
+            for item in cval:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "text":
+                    parts_out.append({"text": str(item.get("text") or "")})
+                elif item.get("type") == "image_url":
+                    u = str((item.get("image_url") or {}).get("url") or "")
+                    if u.startswith("data:") and ";base64," in u:
+                        hdr, b64 = u.split(";base64,", 1)
+                        mime = hdr.replace("data:", "", 1) or "image/jpeg"
+                        parts_out.append({"inlineData": {"mimeType": mime, "data": b64}})
+            return parts_out or [{"text": ""}]
+        return [{"text": str(cval or "")}]
+
+    for m in raw_msgs:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user").strip().lower()
+        content = m.get("content")
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                sys_parts.append(content.strip())
+            continue
+        if role == "assistant":
+            tcs = m.get("tool_calls") or []
+            a_blocks: list[dict] = []
+            g_parts: list[dict] = []
+            if isinstance(content, str) and content.strip():
+                a_blocks.append({"type": "text", "text": content})
+                g_parts.append({"text": content})
+            for tc in tcs:
+                fn = tc.get("function") or {}
+                cname = str(fn.get("name") or tc.get("name") or "").strip()
+                cid = str(tc.get("id") or f"call_{len(call_id_to_name)+1}")
+                raw_args = fn.get("arguments")
+                try:
+                    cargs = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, dict) else {})
+                except Exception:
+                    cargs = {}
+                if cname:
+                    call_id_to_name[cid] = cname
+                    a_blocks.append({"type": "tool_use", "id": cid, "name": cname, "input": cargs})
+                    g_parts.append({"functionCall": {"name": cname, "args": cargs}})
+            if a_blocks:
+                anth_msgs.append({"role": "assistant", "content": a_blocks})
+            if g_parts:
+                gem_contents.append({"role": "model", "parts": g_parts})
+            continue
+        if role == "tool":
+            cid = str(m.get("tool_call_id") or "")
+            tname = str(m.get("name") or call_id_to_name.get(cid) or "tool")
+            res_text = str(content or "")
+            anth_msgs.append({
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": cid or tname, "content": res_text}],
+            })
+            gem_contents.append({
+                "role": "user",
+                "parts": [{"functionResponse": {"name": tname, "response": {"content": res_text}}}],
+            })
+            continue
+        if isinstance(content, list):
+            a_user: list[dict] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "text":
+                    a_user.append({"type": "text", "text": str(item.get("text") or "")})
+                elif item.get("type") == "image_url":
+                    u = str((item.get("image_url") or {}).get("url") or "")
+                    if u.startswith("data:") and ";base64," in u:
+                        hdr, b64 = u.split(";base64,", 1)
+                        mime = hdr.replace("data:", "", 1) or "image/jpeg"
+                        a_user.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
+            anth_msgs.append({"role": "user", "content": a_user or [{"type": "text", "text": ""}]})
+        else:
+            anth_msgs.append({"role": "user", "content": str(content or "")})
+        gem_contents.append({"role": "user", "parts": _gem_parts_from_content(content)})
+    return "\n\n".join(sys_parts), anth_msgs, gem_contents
+
+
+def _extract_provider_text(data: dict, fmt: str) -> str:
+    if fmt == "anthropic":
+        parts = [str(b.get("text") or "") for b in (data.get("content") or []) if isinstance(b, dict) and b.get("type") == "text"]
+        return "\n".join(p for p in parts if p).strip()
+    if fmt == "gemini":
+        cands = data.get("candidates") or []
+        parts = ((cands[0].get("content") or {}).get("parts") or []) if cands and isinstance(cands[0], dict) else []
+        txt_parts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
+        return "\n".join(txt_parts).strip()
+    return ""
+
+
 def _call_local_model_tool_turn(
     endpoint_url: str,
     model_name: str,
@@ -3051,19 +3340,23 @@ def _call_local_model_tool_turn(
     provider: str = "",
     context_window: int | None = None,
     turn_idx: int = 0,
+    api_key: str = "",
+    api_format: str = "",
 ) -> dict | None:
-    """Optional structured tool-call query against the active local OpenAI/Ollama endpoint.
-
-    Strictly parses structured `tool_calls` from the API response object; never
-    executes JSON or commands found inside plain assistant prose.
-    """
+    """Structured tool-call query against local OpenAI/Ollama OR remote Cloud (OpenAI/Anthropic/Gemini) endpoints."""
     if not endpoint_url or not model_name:
         return None
-    if not (endpoint_url.startswith("http://127.0.0.1:") or endpoint_url.startswith("http://localhost:")):
+    is_live_lms = (
+        ":1234" in endpoint_url
+        and not os.environ.get("ALIS_TEST_ISOLATED")
+        and not os.environ.get("AQUA_TEST_ENDPOINT")
+        and not os.environ.get("AI_FIXTURE_URL")
+    )
+    if is_live_lms and not _ensure_lmstudio_runtime_ready(endpoint_url, model_name):
         return None
-    if not _ensure_lmstudio_runtime_ready(endpoint_url, model_name):
-        return None
-    effective_model_name = _tctx().last_lmstudio_loaded_model or model_name
+    eff_key = str(api_key or getattr(_tctx(), "active_turn_api_key", "") or os.environ.get("AQUA_API_KEY") or "").strip()
+    eff_fmt = _detect_api_format(endpoint_url, api_format or getattr(_tctx(), "active_turn_api_format", ""))
+    effective_model_name = (_tctx().last_lmstudio_loaded_model if is_live_lms else None) or model_name
     effective_user_prompt = user_prompt[:1800]
     if in_chat_directive and in_chat_directive not in effective_user_prompt:
         effective_user_prompt = f"{in_chat_directive}\n{effective_user_prompt}"
@@ -3073,32 +3366,139 @@ def _call_local_model_tool_turn(
         if isinstance(temperature, (int, float))
         else (0.7 if effective_mtp else 0.1)
     )
-    is_live_lms = (
-        ":1234" in endpoint_url
-        and not os.environ.get("ALIS_TEST_ISOLATED")
-        and not os.environ.get("AQUA_TEST_ENDPOINT")
-        and not os.environ.get("AI_FIXTURE_URL")
-    )
     t0 = time.time()
     watchdog_stop = _start_lmstudio_gtt_watchdog() if is_live_lms else None
     try:
-        if "/v1/" in endpoint_url:
-            active_schemas = tools if isinstance(tools, list) else AGENT_TOOL_SCHEMAS
-            if isinstance(messages, list) and messages:
-                req_messages, _ = context_policy.compact_messages_for_route(
-                    messages,
-                    provider=provider,
-                    model=effective_model_name,
-                    endpoint=endpoint_url,
-                    reserved_output=2048 if enable_thinking else 1536,
-                    context_window=context_window,
-                    tools=active_schemas,
-                )
-            else:
-                req_messages = [
-                    {"role": "system", "content": system_prompt[:2400]},
-                    {"role": "user", "content": effective_user_prompt[:1860]},
-                ]
+        active_schemas = tools if isinstance(tools, list) else AGENT_TOOL_SCHEMAS
+        if isinstance(messages, list) and messages:
+            req_messages, _ = context_policy.compact_messages_for_route(
+                messages,
+                provider=provider,
+                model=effective_model_name,
+                endpoint=endpoint_url,
+                reserved_output=2048 if enable_thinking else 1536,
+                context_window=context_window,
+                tools=active_schemas,
+            )
+        else:
+            req_messages = [
+                {"role": "system", "content": system_prompt[:2400]},
+                {"role": "user", "content": effective_user_prompt[:1860]},
+            ]
+
+        if eff_fmt == "anthropic":
+            sys_txt, anth_msgs, _ = _convert_openai_messages_to_provider(req_messages)
+            anth_tools = []
+            for sch in active_schemas:
+                fn = sch.get("function") if isinstance(sch, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    anth_tools.append({
+                        "name": str(fn["name"]),
+                        "description": str(fn.get("description") or "")[:500],
+                        "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                    })
+            abody = {
+                "model": effective_model_name,
+                "max_tokens": 2048 if enable_thinking else 1536,
+                "messages": anth_msgs,
+                "temperature": eff_temp,
+            }
+            if sys_txt:
+                abody["system"] = sys_txt
+            if anth_tools:
+                abody["tools"] = anth_tools
+            req = urllib.request.Request(
+                endpoint_url,
+                data=json.dumps(abody).encode("utf-8"),
+                headers=_build_llm_headers("anthropic", eff_key),
+                method="POST",
+            )
+            with _urlopen_local(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            txt_parts = []
+            tcs = []
+            for idx_b, blk in enumerate(data.get("content") or []):
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("type") == "text":
+                    txt_parts.append(str(blk.get("text") or ""))
+                elif blk.get("type") == "tool_use":
+                    tname = str(blk.get("name") or "").strip()
+                    if tname:
+                        tcs.append({
+                            "toolCallId": str(blk.get("id") or f"call_a{int(turn_idx)}_{idx_b}"),
+                            "name": tname,
+                            "args": blk.get("input") if isinstance(blk.get("input"), dict) else {},
+                        })
+            usage = data.get("usage") or {}
+            return {
+                "text": "\n".join(p for p in txt_parts if p).strip(),
+                "toolCalls": tcs,
+                "rawMessage": {"role": "assistant", "content": "\n".join(txt_parts).strip()},
+                "tokenUsage": {
+                    "inputTokens": int(usage.get("input_tokens") or 0),
+                    "outputTokens": int(usage.get("output_tokens") or 0),
+                },
+            }
+
+        if eff_fmt == "gemini":
+            sys_txt, _, gem_contents = _convert_openai_messages_to_provider(req_messages)
+            gem_decls = []
+            for sch in active_schemas:
+                fn = sch.get("function") if isinstance(sch, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    gem_decls.append({
+                        "name": str(fn["name"]),
+                        "description": str(fn.get("description") or "")[:500],
+                        "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                    })
+            gbody: dict = {
+                "contents": gem_contents,
+                "generationConfig": {
+                    "maxOutputTokens": 2048 if enable_thinking else 1536,
+                    "temperature": eff_temp,
+                },
+            }
+            if sys_txt:
+                gbody["systemInstruction"] = {"parts": [{"text": sys_txt}]}
+            if gem_decls:
+                gbody["tools"] = [{"functionDeclarations": gem_decls}]
+            req = urllib.request.Request(
+                endpoint_url,
+                data=json.dumps(gbody).encode("utf-8"),
+                headers=_build_llm_headers("gemini", eff_key),
+                method="POST",
+            )
+            with _urlopen_local(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            cands = data.get("candidates") or []
+            parts = ((cands[0].get("content") or {}).get("parts") or []) if cands and isinstance(cands[0], dict) else []
+            txt_parts = []
+            tcs = []
+            for idx_p, part in enumerate(parts):
+                if not isinstance(part, dict):
+                    continue
+                if part.get("text"):
+                    txt_parts.append(str(part["text"]))
+                fc = part.get("functionCall")
+                if isinstance(fc, dict) and fc.get("name"):
+                    tcs.append({
+                        "toolCallId": f"call_g{int(turn_idx)}_{idx_p}",
+                        "name": str(fc["name"]).strip(),
+                        "args": fc.get("args") if isinstance(fc.get("args"), dict) else {},
+                    })
+            usage = data.get("usageMetadata") or {}
+            return {
+                "text": "\n".join(p for p in txt_parts if p).strip(),
+                "toolCalls": tcs,
+                "rawMessage": {"role": "assistant", "content": "\n".join(txt_parts).strip()},
+                "tokenUsage": {
+                    "inputTokens": int(usage.get("promptTokenCount") or 0),
+                    "outputTokens": int(usage.get("candidatesTokenCount") or 0),
+                },
+            }
+
+        if "/v1/" in endpoint_url or "/v1beta/" in endpoint_url or "/chat/completions" in endpoint_url:
             body = {
                 "model": effective_model_name,
                 "messages": req_messages,
@@ -3106,17 +3506,20 @@ def _call_local_model_tool_turn(
                 "tool_choice": "auto",
                 "temperature": eff_temp,
                 "max_tokens": 2048 if enable_thinking else 1536,
-                "reasoning_effort": "high" if enable_thinking else "none",
-                "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
                 "stream": True,
             }
-            if effective_mtp:
-                body["repetition_penalty"] = 1.0
-                body["repeat_penalty"] = 1.0
+            is_local_loopback = endpoint_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+            if is_local_loopback or ":11434" in endpoint_url:
+                body["reasoning_effort"] = "high" if enable_thinking else "none"
+                if is_local_loopback:
+                    body["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+                if effective_mtp:
+                    body["repetition_penalty"] = 1.0
+                    body["repeat_penalty"] = 1.0
             req = urllib.request.Request(
                 endpoint_url,
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=_build_llm_headers("openai", eff_key),
             )
             req_timeout = 90 if is_live_lms else 25
             emit_live_steps = (
@@ -3232,6 +3635,12 @@ def _call_local_model_tool_turn(
                                         "kind": "stream_delta",
                                         "status": "running",
                                     })
+                                    v_stream = getattr(_tctx(), "active_voice_tts_stream", None)
+                                    if v_stream is not None:
+                                        try:
+                                            v_stream.push_delta(c_str)
+                                        except Exception:
+                                            pass
                                 if "</think" in low_c:
                                     in_inline_think = False
                         fr = ch_list[0].get("finish_reason")
@@ -3249,6 +3658,14 @@ def _call_local_model_tool_turn(
                     if _is_turn_cancelled():
                         return None
                     assembled_tcs = [raw_tc_map[k] for k in sorted(raw_tc_map.keys())]
+                    if assembled_tcs:
+                        v_stream = getattr(_tctx(), "active_voice_tts_stream", None)
+                        if v_stream is not None:
+                            try:
+                                v_stream.cancel()
+                            except Exception:
+                                pass
+                            _tctx().active_voice_tts_stream = None
                     msg = {
                         "role": "assistant",
                         "content": "".join(content_parts),
@@ -4019,6 +4436,131 @@ def _execute_llm_tool_call(tc: dict, session_ctx: dict, companion_root: Path, no
         out = alis_local_bridge.format_live_state(snap, topic=topic, query=q, lang=detect_language(q or "vi"))
         return str(out.get("markdown") or "")[:3000]
 
+    if name == "alis_files":
+        import alis_files_bridge
+        act = str(args.get("action") or "list").strip().lower()
+        params = {k: v for k, v in args.items() if k != "action" and v is not None}
+        if not params.get("path") and not params.get("paths") and act in ("list", "search", "disk_usage", "find_duplicates"):
+            snap = _tctx().current_turn_live_snapshot or alis_local_bridge.load_live_snapshot()
+            params["path"] = str(((snap.get("files") or {}).get("currentPath")) or os.path.expanduser("~"))
+        perm_af = alis_files_bridge.check_alis_files_permission(
+            act,
+            params,
+            permission_checker=check_permission,
+            source="agent_step",
+            now_ms=now_ms,
+        )
+        if not perm_af.get("allowed"):
+            return json.dumps({
+                "ok": False,
+                "error": perm_af.get("reason") or "Permission denied",
+                "category": perm_af.get("category") or "file_write",
+                "targetPath": perm_af.get("targetPath") or "",
+                "requiresConfirmation": bool(perm_af.get("requiresConfirmation")),
+                "requiresSudo": bool(perm_af.get("requiresSudo")),
+            }, ensure_ascii=False)
+        res_af = alis_files_bridge.dispatch(act, params)
+        if act in ("find_duplicates", "bulk_rename_preview", "disk_usage") and res_af.get("ok"):
+            session_ctx["_pendingFileOpsUiData"] = {"kind": act, "data": res_af}
+        return json.dumps(res_af, ensure_ascii=False)[:4200]
+
+    if name == "shell_session":
+        import shell_session
+        op = str(args.get("op") or "run").strip().lower()
+        cmd = str(args.get("command") or "")
+        cwd = str(args.get("cwd") or session_ctx.get("lastDirectory") or os.path.expanduser("~"))
+        if op in ("open", "run", "read", "interrupt"):
+            resolved_cwd = str(Path(cwd).expanduser().resolve(strict=False))
+            if op in ("open", "run") and (is_sensitive_path(cwd) or is_sensitive_path(resolved_cwd)):
+                return json.dumps({"ok": False, "error": f"sensitive_cwd_blocked: {cwd}"}, ensure_ascii=False)
+            perm = check_permission(
+                "shell_run",
+                target_path=resolved_cwd if op in ("open", "run") else "",
+                explicit_prompt_target=False,
+                source="agent_step",
+                now_ms=now_ms,
+            )
+            if not perm.get("allowed"):
+                return json.dumps({"ok": False, "error": perm.get("reason") or "Permission denied"}, ensure_ascii=False)
+        res_ss = shell_session.dispatch(
+            op,
+            session_id=str(args.get("session_id") or "default"),
+            command=cmd,
+            cwd=cwd,
+            timeout=float(args.get("timeout") or 15.0),
+        )
+        if res_ss.get("cwd"):
+            session_ctx["lastDirectory"] = str(res_ss["cwd"])
+            save_session_context(session_ctx, now_ms=now_ms)
+        return json.dumps(res_ss, ensure_ascii=False)[:4200]
+
+    if name == "routine_manage":
+        import alis_files_bridge
+        import routine_store
+        act = str(args.get("action") or "list").strip().lower()
+        if act == "list":
+            items = routine_store.list_routines()
+            return json.dumps({"ok": True, "routines": items}, ensure_ascii=False)[:4200]
+        if act == "save":
+            steps_in = list(args.get("steps") or [])
+            for st_idx, st_obj in enumerate(steps_in, start=1):
+                if not isinstance(st_obj, dict):
+                    continue
+                st_kind = str(st_obj.get("kind") or "client_action").strip().lower()
+                if st_kind == "alis_files":
+                    perm_st = alis_files_bridge.check_alis_files_permission(
+                        str(st_obj.get("action") or "list"),
+                        st_obj.get("params") if isinstance(st_obj.get("params"), dict) else {},
+                        permission_checker=check_permission,
+                        source="agent_step",
+                        now_ms=now_ms,
+                    )
+                    if not perm_st.get("allowed"):
+                        return json.dumps({
+                            "ok": False,
+                            "error": f"Step {st_idx} (alis_files) denied: {perm_st.get('reason') or 'permission_denied'}",
+                        }, ensure_ascii=False)
+                elif st_kind == "desktop":
+                    perm_st = routine_store.check_desktop_step_permission(
+                        str(st_obj.get("action") or ""),
+                        str(st_obj.get("target") or ""),
+                        str(st_obj.get("value") or ""),
+                        permission_checker=check_permission,
+                        source="agent_step",
+                        now_ms=now_ms,
+                    )
+                    if not perm_st.get("allowed"):
+                        return json.dumps({
+                            "ok": False,
+                            "error": f"Step {st_idx} (desktop) denied: {perm_st.get('reason') or 'permission_denied'}",
+                        }, ensure_ascii=False)
+            ent = routine_store.upsert_routine(
+                str(args.get("name") or args.get("routine_id") or "Custom Routine"),
+                steps_in,
+                routine_id=str(args.get("routine_id") or ""),
+                description=str(args.get("description") or ""),
+            )
+            return json.dumps({"ok": True, "routine": ent}, ensure_ascii=False)
+        if act == "delete":
+            deleted = routine_store.delete_routine(str(args.get("routine_id") or args.get("name") or ""))
+            return json.dumps({"ok": deleted, "deleted": deleted}, ensure_ascii=False)
+        if act == "run":
+            res_rt = routine_store.run_routine(
+                str(args.get("routine_id") or args.get("name") or ""),
+                desktop_mod=desktop_control,
+                files_mod=alis_files_bridge,
+                permission_checker=check_permission,
+                source="agent_step",
+                now_ms=now_ms,
+            )
+            if isinstance(res_rt.get("clientActions"), list) and res_rt["clientActions"]:
+                q = session_ctx.get("queuedClientActions") if isinstance(session_ctx.get("queuedClientActions"), list) else []
+                q.extend(res_rt["clientActions"])
+                session_ctx["queuedClientActions"] = q
+                save_session_context(session_ctx, now_ms=now_ms)
+            return json.dumps(res_rt, ensure_ascii=False)[:4200]
+        return json.dumps({"ok": False, "error": f"Unknown routine action: {act}"})
+
     if name == "nexus_knowledge":
         act = str(args.get("action") or "search").strip().lower()
         v_override = _tctx().current_turn_nexus_vault
@@ -4410,7 +4952,7 @@ def delegate_subagent(
     sub_turns_used = 0
     if (
         pinned_endpoint
-        and (pinned_endpoint.startswith("http://127.0.0.1:") or pinned_endpoint.startswith("http://localhost:"))
+        and (pinned_endpoint.startswith("http://") or pinned_endpoint.startswith("https://"))
         and opts.get("useSubagentLlm") is not False
     ):
         for sub_turn in range(1, max_sub_turns + 1):
@@ -4971,6 +5513,10 @@ def run_swarm_mission(
         layer_buckets.setdefault(lyr, []).append((idx, worker))
 
     def _run_layer_worker(idx: int, worker: dict, layer_hint: str) -> tuple[str, dict | None]:
+        cancel_ev = getattr(threading.current_thread(), "_aqua_cancel_event", None)
+        if cancel_ev is not None and cancel_ev.is_set():
+            stopped_now = swarm_store.load_state(int(time.time() * 1000))
+            return "stopped", stopped_now
         fresh_state = swarm_store.load_state(int(time.time() * 1000))
         if fresh_state.get("status") == "stopped":
             return "stopped", fresh_state
@@ -4980,8 +5526,21 @@ def run_swarm_mission(
         with state_lock:
             swarm_store.mark_worker_working(state, wid, now_ms=int(time.time() * 1000), emit=True)
         worker_opts = dict(options)
-        if is_local_swarm:
-            with _SWARM_LOCAL_SEMAPHORE:
+        try:
+            if is_local_swarm:
+                with _SWARM_LOCAL_SEMAPHORE:
+                    sub_res = delegate_subagent(
+                        role=wrole,
+                        task=wtask,
+                        context_hint=layer_hint,
+                        options=worker_opts,
+                        session_ctx=dict(ctx),
+                        companion_root=companion_root,
+                        subagent_index=idx,
+                        subagent_total=total_w,
+                        now_ms=int(time.time() * 1000),
+                    )
+            else:
                 sub_res = delegate_subagent(
                     role=wrole,
                     task=wtask,
@@ -4993,20 +5552,17 @@ def run_swarm_mission(
                     subagent_total=total_w,
                     now_ms=int(time.time() * 1000),
                 )
-        else:
-            sub_res = delegate_subagent(
-                role=wrole,
-                task=wtask,
-                context_hint=layer_hint,
-                options=worker_opts,
-                session_ctx=dict(ctx),
-                companion_root=companion_root,
-                subagent_index=idx,
-                subagent_total=total_w,
-                now_ms=int(time.time() * 1000),
-            )
+        except Exception as exc:
+            sub_res = {
+                "role": wrole,
+                "status": "error",
+                "summary": f"Worker error: {exc}",
+                "rawSummary": f"Worker error: {exc}",
+                "toolCount": 0,
+                "elapsedMs": 0,
+            }
         fresh_after = swarm_store.load_state(int(time.time() * 1000))
-        if fresh_after.get("status") == "stopped":
+        if fresh_after.get("status") == "stopped" or (cancel_ev is not None and cancel_ev.is_set()):
             return "stopped", fresh_after
         with state_lock:
             swarm_store.record_worker_completion(state, wid, sub_res, now_ms=int(time.time() * 1000), emit=True)
@@ -5168,25 +5724,49 @@ def execute_swarm_action(payload: dict, companion_root: Path, host_root: Path | 
             if targets:
                 ctx = load_session_context()
                 state["status"] = "running"
-                for idx, target_m in enumerate(targets[:4], start=1):
-                    wid = str(target_m["id"])
-                    clean_inst = re.sub(rf"@{re.escape(wid)}\b", "", text, flags=re.IGNORECASE).strip() or target_m.get("task") or text
-                    target_m["task"] = clean_inst[:360]
-                    swarm_store.mark_worker_working(state, wid, now_ms=int(time.time() * 1000), emit=True)
-                    sub_res = delegate_subagent(
-                        role=str(target_m.get("role") or "researcher"),
-                        task=str(clean_inst),
-                        context_hint=str(state.get("goal") or ""),
-                        options=payload,
-                        session_ctx=ctx,
-                        companion_root=companion_root,
-                        subagent_index=idx,
-                        subagent_total=len(targets[:4]),
-                        now_ms=int(time.time() * 1000),
-                    )
-                    state = swarm_store.record_worker_completion(state, wid, sub_res, now_ms=int(time.time() * 1000), emit=True)
-                state["status"] = "completed"
                 state = swarm_store.save_state(state, emit=True, now_ms=int(time.time() * 1000))
+                aborted = False
+                try:
+                    for idx, target_m in enumerate(targets[:4], start=1):
+                        if swarm_store.load_state(int(time.time() * 1000)).get("status") == "stopped":
+                            aborted = True
+                            break
+                        wid = str(target_m["id"])
+                        clean_inst = re.sub(rf"@{re.escape(wid)}\b", "", text, flags=re.IGNORECASE).strip() or target_m.get("task") or text
+                        target_m["task"] = clean_inst[:360]
+                        swarm_store.mark_worker_working(state, wid, now_ms=int(time.time() * 1000), emit=True)
+                        try:
+                            sub_res = delegate_subagent(
+                                role=str(target_m.get("role") or "researcher"),
+                                task=str(clean_inst),
+                                context_hint=str(state.get("goal") or ""),
+                                options=payload,
+                                session_ctx=ctx,
+                                companion_root=companion_root,
+                                subagent_index=idx,
+                                subagent_total=len(targets[:4]),
+                                now_ms=int(time.time() * 1000),
+                            )
+                        except Exception as exc:
+                            sub_res = {
+                                "role": str(target_m.get("role") or "researcher"),
+                                "status": "error",
+                                "summary": f"Worker error: {exc}",
+                                "rawSummary": f"Worker error: {exc}",
+                                "toolCount": 0,
+                                "elapsedMs": 0,
+                            }
+                        if swarm_store.load_state(int(time.time() * 1000)).get("status") == "stopped":
+                            aborted = True
+                            break
+                        state = swarm_store.record_worker_completion(state, wid, sub_res, now_ms=int(time.time() * 1000), emit=True)
+                finally:
+                    latest = swarm_store.load_state(int(time.time() * 1000))
+                    if aborted or latest.get("status") == "stopped":
+                        state = latest
+                    elif state.get("status") == "running":
+                        state["status"] = "completed"
+                        state = swarm_store.save_state(state, emit=True, now_ms=int(time.time() * 1000))
         return {"op": "post", "swarm": state}
     raise SwarmStoreError("invalid_swarm_op", f"Unsupported swarm operation: {op}")
 
@@ -5472,6 +6052,12 @@ def run_react_tool_loop(
         or "chat_default"
     ).strip() or "chat_default"
     eff_provider = str(opts.get("provider") or route_meta.get("provider") or "").strip()
+    eff_api_key = str(opts.get("apiKey") or getattr(_tctx(), "active_turn_api_key", "") or "").strip()
+    eff_api_fmt = str(opts.get("apiFormat") or opts.get("api_format") or getattr(_tctx(), "active_turn_api_format", "") or "").strip()
+    if eff_api_key:
+        _tctx().active_turn_api_key = eff_api_key
+    if eff_api_fmt:
+        _tctx().active_turn_api_format = eff_api_fmt
     eff_ctx_window = opts.get("contextWindow")
 
     import prompt_assembler
@@ -5487,7 +6073,8 @@ def run_react_tool_loop(
         untrusted_react_blocks.append(("attached_or_rag_context", attached_ctx[:2800]))
     if opts.get("memoryEnabled") is True:
         try:
-            char_key = "octo" if str(opts.get("character") or "").lower() == "octo" else "aqua"
+            raw_char = str(opts.get("character") or "").lower()
+            char_key = raw_char if raw_char in ("aqua", "octo", "dolphin", "whale", "manta", "shark") else "aqua"
             vis_mems = memory_store.search_visible(char_key, eff_prompt, now_ms=ts_ms, limit=6)
             mem_lines = [
                 f"- [{m.get('scope', 'shared')}] {str(m.get('text') or '')[:200]}"
@@ -5555,6 +6142,8 @@ def run_react_tool_loop(
             provider=eff_provider,
             context_window=eff_ctx_window,
             turn_idx=turn_idx,
+            api_key=eff_api_key,
+            api_format=eff_api_fmt,
         )
         if not llm_turn:
             break
@@ -5569,7 +6158,7 @@ def run_react_tool_loop(
                 ctx.pop("_pendingTurnUiSurface", None)
                 if (
                     turn_text
-                    and ":1234" in str(eff_endpoint or "")
+                    and str(eff_endpoint or "").startswith(("http://", "https://"))
                     and not os.environ.get("ALIS_TEST_ISOLATED")
                     and not os.environ.get("AQUA_TEST_ENDPOINT")
                     and not os.environ.get("AI_FIXTURE_URL")
@@ -5755,6 +6344,7 @@ def run_react_tool_loop(
     )
     pending_ca = ctx.pop("_pendingTurnClientActions", [])
     pending_surf = ctx.pop("_pendingTurnUiSurface", None)
+    pending_file_ops = ctx.pop("_pendingFileOpsUiData", None)
     pending_sched = ctx.pop("_pendingScheduleJobs", None)
     pending_sched_total = ctx.pop("_pendingScheduleTotal", None)
     ctx.pop("_a2uiGenerativeAllowed", None)
@@ -5803,6 +6393,7 @@ def run_react_tool_loop(
         "confirmId": pending_conf_id,
         **({"scheduleJobs": pending_sched} if (not taint_blocked and isinstance(pending_sched, list) and pending_sched) else {}),
         **({"scheduleTotalCount": int(pending_sched_total)} if (not taint_blocked and isinstance(pending_sched, list) and pending_sched and pending_sched_total is not None) else {}),
+        **({"fileOpsUiData": pending_file_ops} if isinstance(pending_file_ops, dict) else {}),
         **({"uiSurface": pending_surf} if isinstance(pending_surf, dict) else {}),
     }
 
@@ -5821,6 +6412,8 @@ def _call_local_model_turn_react_step(
     provider: str = "",
     context_window: int | None = None,
     turn_idx: int = 0,
+    api_key: str = "",
+    api_format: str = "",
 ) -> dict | None:
     return _call_local_model_tool_turn(
         endpoint_url,
@@ -5836,6 +6429,8 @@ def _call_local_model_turn_react_step(
         provider=provider,
         context_window=context_window,
         turn_idx=turn_idx,
+        api_key=api_key,
+        api_format=api_format,
     )
 
 
@@ -6279,8 +6874,13 @@ def _run_screen_observe_core(
         and effective_allow_ss
         and ep_url
         and mdl_name
-        and "/v1/" in ep_url
-        and (ep_url.startswith("http://127.0.0.1:") or ep_url.startswith("http://localhost:"))
+        and ep_url.startswith(("http://", "https://"))
+        and (
+            "/v1/" in ep_url
+            or "/v1beta/" in ep_url
+            or "/messages" in ep_url
+            or "generativelanguage.googleapis.com" in ep_url
+        )
         and any(
             k in mdl_lower
             for k in (
@@ -6299,6 +6899,15 @@ def _run_screen_observe_core(
                 "gemma3",
                 "minicpm",
                 "internvl",
+                "gpt-4o",
+                "gpt-4.1",
+                "gpt-4.5",
+                "gemini",
+                "claude-3",
+                "claude-4",
+                "claude-sonnet-4",
+                "claude-opus-4",
+                "claude-haiku-4",
             )
         )
     )
@@ -6319,7 +6928,7 @@ def _run_screen_observe_core(
                 "previousWindowId": prev_win,
                 "nowMs": now_ms,
                 "captureImage": need_capture_img,
-                "skipOcr": True,
+                "skipOcr": bool(has_live_vlm),
                 "annotateSom": wants_som,
             },
             companion_root=companion_root,
@@ -6330,7 +6939,7 @@ def _run_screen_observe_core(
             previous_window_id=prev_win,
             now_ms=now_ms,
             capture_image=need_capture_img,
-            skip_ocr=True,
+            skip_ocr=bool(has_live_vlm),
             annotate_som=wants_som,
         )
     except McpError:
@@ -6339,7 +6948,7 @@ def _run_screen_observe_core(
             previous_window_id=prev_win,
             now_ms=now_ms,
             capture_image=need_capture_img,
-            skip_ocr=True,
+            skip_ocr=bool(has_live_vlm),
             annotate_som=wants_som,
         )
     obs = obs_res["observation"]
@@ -6421,7 +7030,7 @@ def _run_screen_observe_core(
                 compact_headings.append(el_line)
     lines_preview = "\n".join(compact_headings)
     source_badge = str(obs.get("source") or "niri+vision")
-    vlm_img_path = screenshot_path if (screenshot_path and Path(screenshot_path).is_file()) else primary_img
+    vlm_img_path = primary_img if (primary_img and Path(primary_img).is_file()) else screenshot_path
     wants_detail = bool(
         re.search(
             r"\b(?:detail|detailed|as detail as possible|in detail|thorough|everything|all visible|chi tiet|ky luong|day du|tat ca|toan bo)\b",
@@ -6436,9 +7045,9 @@ def _run_screen_observe_core(
     )
     vlm_succeeded = False
     vlm_prompt = str(vlm_prompt_override or prompt).strip()
-    if allow_vlm_call and ep_url and mdl_name and "/v1/" in ep_url and (ep_url.startswith("http://127.0.0.1:") or ep_url.startswith("http://localhost:")):
+    if allow_vlm_call and has_live_vlm and vlm_img_path and Path(vlm_img_path).is_file():
         try:
-            if has_live_vlm and vlm_img_path and Path(vlm_img_path).is_file():
+            if True:
                 import native_host_bridge
 
                 _emit_activity_step(
@@ -6532,6 +7141,8 @@ def _run_screen_observe_core(
                     chunk_timeout=125.0,
                     max_wall_sec=195.0,
                     stream_stdout=False,
+                    api_key=_tctx().active_turn_api_key,
+                    api_format=_tctx().active_turn_api_format,
                 ).strip()
                 ai_txt = re.sub(r"<think(?:ing)?>[\s\S]*?</think(?:ing)?>", "", ai_txt, flags=re.IGNORECASE).strip()
                 if ai_txt:
@@ -6679,6 +7290,9 @@ def _prompt_for_system_sudo(
 
 def execute_agent_turn(options: dict, companion_root: Path, host_root: Path) -> dict:
     """Execute a natural-language desktop agent turn with full Home access, active Project binding, and sudo-gated System access."""
+    import sandbox_runner
+    if str(options.get("runSource") or "interactive") == "interactive":
+        sandbox_runner.clear_global_cancel()
     now_ms = int(options.get("nowMs") or int(time.time() * 1000))
     req_tid = str(options.get("threadId") or "").strip()
     pending_ctx_updates = options.get("pendingContextUpdates")
@@ -6748,72 +7362,103 @@ def execute_agent_turn(options: dict, companion_root: Path, host_root: Path) -> 
         _emit_activity_step("Stage 1/2 · Gathering UI & Desktop context ›", kind="step_hybrid_ui", status="running")
 
     prev_tid = _tctx().current_turn_thread_id
+    prev_api_key = getattr(_tctx(), "active_turn_api_key", "")
+    prev_api_fmt = getattr(_tctx(), "active_turn_api_format", "")
+    prev_voice_stream = getattr(_tctx(), "active_voice_tts_stream", None)
     _tctx().current_turn_thread_id = req_tid or None
+    _tctx().active_turn_api_key = str(options.get("apiKey") or prev_api_key or "")
+    _tctx().active_turn_api_format = str(options.get("apiFormat") or options.get("api_format") or prev_api_fmt or "")
+    turn_is_voice = bool(
+        options.get("fromVoice")
+        or options.get("fromVoiceInput")
+        or options.get("voiceMode")
+        or options.get("voiceInputTurn")
+    )
+    if turn_is_voice and options.get("streamVoiceTts", True) is not False and not is_hybrid:
+        _tctx().active_voice_tts_stream = desktop_control.VoiceTtsStreamSession(
+            voice="en-US-AvaMultilingualNeural",
+            language=str(options.get("sttLanguage") or "auto"),
+            context_prompt=str(options.get("prompt") or ""),
+            local_only=bool(options.get("voiceLocalOnly", options.get("localOnly", False))),
+        )
+    else:
+        _tctx().active_voice_tts_stream = None
     try:
         result = _execute_agent_turn_inner(inner_options, companion_root, host_root)
+        if is_hybrid:
+            _emit_activity_step("Stage 1/2 · UI & Desktop context gathered ›", kind="step_hybrid_ui", status="completed")
+            stage1_text = str(result.get("text") or "").strip()
+            can_deep_stage2 = bool(
+                result.get("handled")
+                and stage1_text
+                and not result.get("requiresConfirmation")
+                and not result.get("requiresSudoPassword")
+                and result.get("intent") in (
+                    "screen_observe",
+                    "alis_local_info",
+                    "alis_service_control",
+                    "nexus_knowledge",
+                    "gui_action",
+                    "compound_task",
+                    "file_task",
+                    "shell_task",
+                    "web_task",
+                )
+            )
+            deep_txt = ""
+            if can_deep_stage2:
+                deep_txt = _run_deep_thinking_stage(
+                    str(options.get("prompt") or ""),
+                    stage1_text,
+                    str(result.get("language") or route_info.get("language") or "en"),
+                    effective_options,
+                    images=result.get("images") if isinstance(result.get("images"), list) else None,
+                    client_actions=result.get("clientActions") if isinstance(result.get("clientActions"), list) else None,
+                )
+                if deep_txt:
+                    result["stage1Observations"] = stage1_text
+                    result["text"] = deep_txt
+                    result["synthesized"] = True
+                    result["spokenText"] = desktop_control._clean_text_for_tts(
+                        deep_txt,
+                        context_prompt=str(options.get("prompt") or ""),
+                    )
+            if orig_persist and result.get("handled") and str(result.get("text") or "").strip() and not result.get("historySaved"):
+                u_id, a_id, saved = _persist_turn_to_history(
+                    str(options.get("prompt") or ""),
+                    str(result["text"]),
+                    thread_id=req_tid or None,
+                )
+                result["userMessageId"] = u_id
+                result["assistantMessageId"] = a_id
+                result["historySaved"] = saved
+            hst = route_info["hybridStages"]
+            result["hybridPipeline"] = {
+                "stages": ["ui_action", "deep_thinking"],
+                "uiIntent": str(result.get("intent") or ""),
+                "uiModel": str(hst.get("uiModel") or ""),
+                "thinkingModel": str(hst.get("thinkingModel") or ""),
+                "thinkingEffort": str(hst.get("thinkingEffort") or "medium"),
+                "deepExecuted": bool(deep_txt),
+            }
+    except BaseException:
+        active_voice_stream_err = getattr(_tctx(), "active_voice_tts_stream", None)
+        if active_voice_stream_err is not None:
+            try:
+                active_voice_stream_err.cancel()
+            except Exception:
+                pass
+        raise
     finally:
+        active_voice_stream_for_turn = getattr(_tctx(), "active_voice_tts_stream", None)
+        _tctx().active_voice_tts_stream = prev_voice_stream
         _tctx().current_turn_thread_id = prev_tid
+        _tctx().active_turn_api_key = prev_api_key
+        _tctx().active_turn_api_format = prev_api_fmt
         if is_hybrid:
             for meta_key in ("_domainRag", "_taskScale"):
                 if meta_key in inner_options:
                     effective_options[meta_key] = inner_options[meta_key]
-
-    if is_hybrid:
-        _emit_activity_step("Stage 1/2 · UI & Desktop context gathered ›", kind="step_hybrid_ui", status="completed")
-        stage1_text = str(result.get("text") or "").strip()
-        can_deep_stage2 = bool(
-            result.get("handled")
-            and stage1_text
-            and not result.get("requiresConfirmation")
-            and not result.get("requiresSudoPassword")
-            and result.get("intent") in (
-                "screen_observe",
-                "alis_local_info",
-                "alis_service_control",
-                "nexus_knowledge",
-                "gui_action",
-                "compound_task",
-                "file_task",
-                "shell_task",
-                "web_task",
-            )
-        )
-        deep_txt = ""
-        if can_deep_stage2:
-            deep_txt = _run_deep_thinking_stage(
-                str(options.get("prompt") or ""),
-                stage1_text,
-                str(result.get("language") or route_info.get("language") or "en"),
-                effective_options,
-                images=result.get("images") if isinstance(result.get("images"), list) else None,
-                client_actions=result.get("clientActions") if isinstance(result.get("clientActions"), list) else None,
-            )
-            if deep_txt:
-                result["stage1Observations"] = stage1_text
-                result["text"] = deep_txt
-                result["synthesized"] = True
-                result["spokenText"] = desktop_control._clean_text_for_tts(
-                    deep_txt,
-                    context_prompt=str(options.get("prompt") or ""),
-                )
-        if orig_persist and result.get("handled") and str(result.get("text") or "").strip() and not result.get("historySaved"):
-            u_id, a_id, saved = _persist_turn_to_history(
-                str(options.get("prompt") or ""),
-                str(result["text"]),
-                thread_id=req_tid or None,
-            )
-            result["userMessageId"] = u_id
-            result["assistantMessageId"] = a_id
-            result["historySaved"] = saved
-        hst = route_info["hybridStages"]
-        result["hybridPipeline"] = {
-            "stages": ["ui_action", "deep_thinking"],
-            "uiIntent": str(result.get("intent") or ""),
-            "uiModel": str(hst.get("uiModel") or ""),
-            "thinkingModel": str(hst.get("thinkingModel") or ""),
-            "thinkingEffort": str(hst.get("thinkingEffort") or "medium"),
-            "deepExecuted": bool(deep_txt),
-        }
     result["modelRoute"] = route_info
     result["routedModel"] = route_info.get("selectedModel", "")
     result["routedRole"] = route_info.get("role", "action")
@@ -6954,18 +7599,38 @@ def execute_agent_turn(options: dict, companion_root: Path, host_root: Path) -> 
                     and isinstance(result.get("voiceResult"), dict)
                     and result["voiceResult"].get("spoken")
                 ):
+                    if active_voice_stream_for_turn is not None:
+                        try:
+                            active_voice_stream_for_turn.cancel()
+                        except Exception:
+                            pass
                     tts_res = result["voiceResult"]
+                elif active_voice_stream_for_turn is not None and active_voice_stream_for_turn.has_started():
+                    stream_res = active_voice_stream_for_turn.finish()
+                    tts_res = stream_res if isinstance(stream_res, dict) else desktop_control.voice_tts(
+                        text=str(result.get("spokenText") or result.get("text") or ""),
+                        voice="en-US-AvaMultilingualNeural",
+                        language=str(options.get("sttLanguage") or "auto"),
+                        context_prompt=str(options.get("prompt") or ""),
+                        local_only=bool(options.get("voiceLocalOnly", options.get("localOnly", False))),
+                    )
                 else:
+                    if active_voice_stream_for_turn is not None:
+                        try:
+                            active_voice_stream_for_turn.cancel()
+                        except Exception:
+                            pass
                     tts_res = desktop_control.voice_tts(
                         text=str(result.get("spokenText") or result.get("text") or ""),
                         voice="en-US-AvaMultilingualNeural",
                         language=str(options.get("sttLanguage") or "auto"),
                         context_prompt=str(options.get("prompt") or ""),
-                        local_only=bool(options.get("localOnly", False)),
+                        local_only=bool(options.get("voiceLocalOnly", options.get("localOnly", False))),
                     )
                 result["voiceReply"] = {
                     "spoken": bool(tts_res.get("spoken", True)),
                     "transcriptAfterVoice": True,
+                    "streamedLive": bool(tts_res.get("streamedLive", False)),
                     "backend": str(tts_res.get("ttsBackend") or tts_res.get("backend") or "tts"),
                     "voice": str(tts_res.get("voice") or "en-US-AvaMultilingualNeural"),
                     "neuralVoice": str(tts_res.get("neuralVoice") or "en-US-AvaMultilingualNeural"),
@@ -6980,6 +7645,11 @@ def execute_agent_turn(options: dict, companion_root: Path, host_root: Path) -> 
                     "error": str(exc),
                 }
         else:
+            if active_voice_stream_for_turn is not None:
+                try:
+                    active_voice_stream_for_turn.cancel()
+                except Exception:
+                    pass
             result["voiceReply"] = {
                 "spoken": False,
                 "transcriptAfterVoice": False,
@@ -7088,6 +7758,69 @@ def _execute_agent_turn_inner(options: dict, companion_root: Path, host_root: Pa
         session_ctx["lastFile"] = attached_info["files"][0]["path"]
         session_ctx["lastDirectory"] = str(Path(attached_info["files"][0]["path"]).parent)
         save_session_context(session_ctx, now_ms=now_ms)
+
+    if prompt.lower().startswith("/routine"):
+        import alis_files_bridge
+        import routine_store
+        arg_str = prompt[len("/routine"):].strip()
+        lang_rt = detect_language(prompt)
+        if not arg_str or arg_str.lower() in ("list", "ls"):
+            r_list = routine_store.list_routines()
+            lines_rt = [f"- `{r['id']}` — **{r['name']}**: {r.get('description') or ''}" for r in r_list]
+            txt_rt = ("⚡ **Saved 0-Token Routines:**\n" if lang_rt != "vi" else "⚡ **Routines 0-token đã lưu:**\n") + "\n".join(lines_rt)
+            res_rt = {
+                **_format_reply(txt_rt, expression="happy", language=lang_rt, session_ctx=session_ctx),
+                "intent": "routine_fastpath",
+                "handled": True,
+                "zeroTokens": True,
+                "routines": r_list,
+            }
+        else:
+            q_id = arg_str[4:].strip() if arg_str.lower().startswith("run ") else arg_str
+            run_out = routine_store.run_routine(
+                q_id,
+                desktop_mod=desktop_control,
+                files_mod=alis_files_bridge,
+                permission_checker=check_permission,
+                source="user_prompt",
+                now_ms=now_ms,
+            )
+            if run_out.get("ok"):
+                steps_md = "\n".join(f"- {s}" for s in (run_out.get("steps") or []))
+                txt_rt = f"⚡ {run_out['summary']}\n{steps_md}".strip()
+                res_rt = {
+                    **_format_reply(txt_rt, expression="working", language=lang_rt, session_ctx=session_ctx),
+                    "intent": "routine_fastpath",
+                    "handled": True,
+                    "zeroTokens": True,
+                    "clientActions": run_out.get("clientActions") or [],
+                    "routine": run_out.get("routine"),
+                }
+            else:
+                if run_out.get("blockedSteps"):
+                    steps_md = "\n".join(f"- {s}" for s in (run_out.get("steps") or []))
+                    err_txt = f"⚠️ {run_out.get('summary') or run_out.get('error', 'Routine step denied')}\n{steps_md}".strip()
+                else:
+                    avail = ", ".join(str(x) for x in (run_out.get("available") or []))
+                    err_txt = f"⚠️ {run_out.get('error', 'Routine not found')}. Available: `{avail}`"
+                res_rt = {
+                    **_format_reply(
+                        err_txt,
+                        expression="thinking",
+                        language=lang_rt,
+                        session_ctx=session_ctx,
+                    ),
+                    "intent": "routine_fastpath",
+                    "handled": True,
+                    "zeroTokens": True,
+                    "blockedSteps": run_out.get("blockedSteps") or [],
+                }
+        if persist_history:
+            u_id, a_id, saved = _persist_turn_to_history(prompt, str(res_rt.get("text") or ""), thread_id=(options.get("threadId") or None), now_ms=now_ms)
+            res_rt["userMessageId"] = u_id
+            res_rt["assistantMessageId"] = a_id
+            res_rt["historySaved"] = saved
+        return res_rt
 
     detected_domains = domain_rag.detect_domains(prompt)
     if not detected_domains and (
@@ -7209,31 +7942,53 @@ def _execute_agent_turn_inner(options: dict, companion_root: Path, host_root: Pa
             emit=True,
         )
         auto_workers = [m for m in auto_swarm.get("members", []) if isinstance(m, dict) and m.get("id") != "coordinator"]
-        for idx_st, st in enumerate(subtasks):
-            wid = str(auto_workers[idx_st]["id"]) if idx_st < len(auto_workers) else f"{st.get('role', 'researcher')}-{idx_st + 1}"
-            swarm_store.mark_worker_working(auto_swarm, wid, now_ms=int(time.time() * 1000), emit=True)
-            sub_res = delegate_subagent(
-                role=str(st.get("role") or "researcher"),
-                task=str(st.get("task") or prompt),
-                context_hint=prev_summary,
-                options=options,
-                session_ctx=session_ctx,
-                companion_root=companion_root,
-                subagent_index=int(st.get("index") or 1),
-                subagent_total=int(st.get("total") or len(subtasks) or 1),
-                now_ms=now_ms,
-            )
-            auto_swarm = swarm_store.record_worker_completion(auto_swarm, wid, sub_res, now_ms=int(time.time() * 1000), emit=True)
-            prev_summary = str(sub_res.get("summary") or "")
-            if prev_summary:
-                sub_md_lines.append(f"- {prev_summary}")
-        swarm_store.finish_swarm_mission(
-            auto_swarm,
-            "\n".join(sub_md_lines) if sub_md_lines else "Delegated subtasks completed.",
-            status="completed",
-            now_ms=int(time.time() * 1000),
-            emit=True,
-        )
+        auto_aborted = False
+        try:
+            for idx_st, st in enumerate(subtasks):
+                cancel_ev = getattr(threading.current_thread(), "_aqua_cancel_event", None)
+                if (cancel_ev is not None and cancel_ev.is_set()) or swarm_store.load_state(int(time.time() * 1000)).get("status") == "stopped":
+                    auto_aborted = True
+                    break
+                wid = str(auto_workers[idx_st]["id"]) if idx_st < len(auto_workers) else f"{st.get('role', 'researcher')}-{idx_st + 1}"
+                swarm_store.mark_worker_working(auto_swarm, wid, now_ms=int(time.time() * 1000), emit=True)
+                try:
+                    sub_res = delegate_subagent(
+                        role=str(st.get("role") or "researcher"),
+                        task=str(st.get("task") or prompt),
+                        context_hint=prev_summary,
+                        options=options,
+                        session_ctx=session_ctx,
+                        companion_root=companion_root,
+                        subagent_index=int(st.get("index") or 1),
+                        subagent_total=int(st.get("total") or len(subtasks) or 1),
+                        now_ms=now_ms,
+                    )
+                except Exception as exc:
+                    sub_res = {
+                        "role": str(st.get("role") or "researcher"),
+                        "status": "error",
+                        "summary": f"Worker error: {exc}",
+                        "rawSummary": f"Worker error: {exc}",
+                        "toolCount": 0,
+                        "elapsedMs": 0,
+                    }
+                if swarm_store.load_state(int(time.time() * 1000)).get("status") == "stopped":
+                    auto_aborted = True
+                    break
+                auto_swarm = swarm_store.record_worker_completion(auto_swarm, wid, sub_res, now_ms=int(time.time() * 1000), emit=True)
+                prev_summary = str(sub_res.get("summary") or "")
+                if prev_summary:
+                    sub_md_lines.append(f"- {prev_summary}")
+        finally:
+            latest_auto = swarm_store.load_state(int(time.time() * 1000))
+            if not auto_aborted and latest_auto.get("status") != "stopped":
+                swarm_store.finish_swarm_mission(
+                    auto_swarm,
+                    "\n".join(sub_md_lines) if sub_md_lines else "Delegated subtasks completed.",
+                    status="completed",
+                    now_ms=int(time.time() * 1000),
+                    emit=True,
+                )
         if sub_md_lines:
             sub_block = "### Subagent Findings (Isolated Context)\n" + "\n".join(sub_md_lines)
             existing_md = str(attached_info.get("contextMarkdown") or "").strip()
@@ -7350,6 +8105,7 @@ def _execute_agent_turn_inner(options: dict, companion_root: Path, host_root: Pa
                     "ponytailMode": ponytail_mode,
                     "clientActions": react_res.get("clientActions") or [],
                     "taintSources": react_res.get("taintSources") or [],
+                    **({"fileOpsUiData": react_res["fileOpsUiData"]} if isinstance(react_res.get("fileOpsUiData"), dict) else {}),
                     **({"scheduleJobs": react_res["scheduleJobs"]} if isinstance(react_res.get("scheduleJobs"), list) else {}),
                     **({"uiSurface": react_res["uiSurface"]} if isinstance(react_res.get("uiSurface"), dict) else {}),
                     **res,
@@ -8442,7 +9198,7 @@ def _execute_agent_turn_inner(options: dict, companion_root: Path, host_root: Pa
             sub = str(intent.get("subkind") or "status")
             step_id = record_step_start(run_id, 1, f"voice_{sub}", side_effect=(sub == "tts"), now_ms=now_ms)
             voice_local_ep = str(options.get("localSttEndpoint") or "").strip()
-            voice_local_only = bool(options.get("localOnly", False))
+            voice_local_only = bool(options.get("voiceLocalOnly", options.get("localOnly", False)))
             if sub == "tts":
                 clean_tts = re.sub(
                     r"^(?:/tts\s+|/speak\s+|(?:hãy\s+|hay\s+|vui lòng\s+|vui long\s+|please\s+)?(?:đọc to|doc to|phát âm|phat am|nói to|noi to|speak aloud|read aloud|say out loud))\s*:?\s*",

@@ -19,6 +19,7 @@ Item {
     property bool requestedVisible: false
     property string personality: "balanced"
     property string appearanceFrequency: "always"
+    property bool idlePaused: false
     // Four bounded retries per unstable spell (500, 1000, 2000, 4000 ms).
     // Stable initial handshakes reset the budget only after 30 seconds.
     property int restartAttempts: 0
@@ -125,6 +126,7 @@ Item {
 
     onPersonalityChanged: root.sendPreferences()
     onAppearanceFrequencyChanged: root.sendPreferences()
+    onIdlePausedChanged: if (root.ready) root.sendEvent("idle_pause", root.idlePaused)
 
     // Called by a future local model adapter after its structured-output
     // validation. Only a finite expression vocabulary reaches the renderer.
@@ -203,6 +205,7 @@ Item {
             Qt.callLater(() => {
                 root.sendPreferences()
                 if (root.requestedVisible) root.sendEvent("show")
+                if (root.idlePaused) root.sendEvent("idle_pause", true)
             })
     }
 

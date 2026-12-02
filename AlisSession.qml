@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Wayland
 import qs
 import qs.services
+import qs.services.deferred
 import qs.modules.common
 import qs.modules.abyss.looks
 import "services"
@@ -61,7 +62,56 @@ Item {
     property string previewAmbientProp:""
     property bool previewLaptopActive:false
     property int _contextRevision:0
+    property bool _ambientEligible:false
+    property bool _destroying:false
+    function _syncAmbientEligible(): void {
+        if (root._destroying || typeof root.visualContext !== "function")
+            return
+        const nextEligible = Director.proposeAmbientExpression(
+            root.contextState.director,
+            root.visualContext(false),
+            {expression: "idle"},
+            Date.now()
+        ).accepted && !coworkController.active
+        if (root._ambientEligible !== nextEligible)
+            root._ambientEligible = nextEligible
+    }
+    Timer {
+        id: coworkPolicySyncTimer
+        interval: 0
+        repeat: false
+        onTriggered: if (!root._destroying) root.evaluateContext()
+    }
+    Timer {
+        id: ambientEligibleSyncTimer
+        interval: 0
+        repeat: false
+        onTriggered: if (!root._destroying) root._syncAmbientEligible()
+    }
+    readonly property string _coworkPolicyKey: [
+        root.companionEnabled, root.companionSessionVisible,
+        root.companionTargetOutput,
+        root.contextConnected, root.previewLaptopActive, root.previewAmbientProp,
+        GlobalStates.screenLocked, Appearance.gameModeMinimal,
+        GameMode.hasFullscreenOnOutput(root.companionTargetOutput),
+        Notifications.gameModeSuppressionActive,
+        root.companionPreferences.animationsEnabled, AbyssStyle.motionEnabled,
+        root.companionPreferences.contextEnabled, root.companionPreferences.contextFocusEnabled,
+        root.companionPreferences.contextAiEnabled,
+        root.companionCharacter
+    ].join("|")
+    on_CoworkPolicyKeyChanged: coworkPolicySyncTimer.restart()
+    readonly property string _ambientEligibilityKey: [
+        coworkController.active, AquaMind.hostIdle, root.readingFocusActive,
+        TimerService.pomodoroRunning, root.companionPreferences.ambientEnabled,
+        root.companionPreferences.ambientFocusEnabled,
+        root.companionPreferences.ambientBatteryEnabled,
+        root.companionPreferences.ambientMediaEnabled
+    ].join("|")
+    on_AmbientEligibilityKeyChanged: ambientEligibleSyncTimer.restart()
     function evaluateContext(): void {
+        if (root._destroying)
+            return
         if(contextConnected && !contextConnection) {
             if(!root.companionEnabled || !root.companionSessionVisible || !root.companionPreferences.contextEnabled
                     || (!root.companionPreferences.contextFocusEnabled && !root.companionPreferences.contextAiEnabled)
@@ -106,11 +156,12 @@ Item {
         }
         if(coworkController) {
             root._contextRevision += 1
-            coworkController.step()
+            coworkController.syncContext(root.contextState.director, root.coworkHostContext())
             if(coworkController.phase==="loop" && coworkController.hostContext
                     && Director.pollNeedsInput(contextState.director,coworkController.hostContext,Date.now()).eligible)
                 coworkController.triggerCue("alert")
         }
+        root._syncAmbientEligible()
         if(companionSessionVisible && root.previewAmbientProp.length===0
                 && (focusCategory==="editor" || focusCategory==="terminal" || hasAgent || previewLaptopActive)
                 && !coworkController.active && !contextSettle.running)
@@ -138,11 +189,25 @@ Item {
                     } catch(_err) {}
                 }
             }
+            const prevDir = root.contextState.director
+            const prevEpoch = prevDir?.epoch ?? -1
+            const prevFocus = prevDir?.focus ?? "none"
+            const prevSessions = Object.keys(prevDir?.sessions ?? ({})).length
+            const isHeartbeat = typeof normalizedPacket === "string"
+                && /"kind"\s*:\s*"heartbeat"/.test(normalizedPacket)
             const accepted=ContextProtocol.accept(root.contextState,normalizedPacket,trusted,Date.now())
             if(accepted.accepted){
-                root.evaluateContext()
-                if(accepted.finishedLong)coworkController.triggerCue("success")
-                contextSettle.restart()
+                const curDir = root.contextState.director
+                const curEpoch = curDir?.epoch ?? -1
+                const curFocus = curDir?.focus ?? "none"
+                const curSessions = Object.keys(curDir?.sessions ?? ({})).length
+                const stateChanged = curEpoch !== prevEpoch || curFocus !== prevFocus || curSessions !== prevSessions
+                if (!isHeartbeat || stateChanged || curSessions > 0) {
+                    root.evaluateContext()
+                    if(accepted.finishedLong)coworkController.triggerCue("success")
+                    if (!isHeartbeat || stateChanged)
+                        contextSettle.restart()
+                }
             }
             else if(!root.contextState.enabled){
                 root.disconnectContext()
@@ -157,7 +222,7 @@ Item {
     Timer {id:readingFocusSettle;interval:450;onTriggered:{root.readingFocusActive=true;if(root.companionSessionVisible && companionBridge.visibility!=="present")companionBridge.show()}}
     Timer {
         id:quietIdleSettle
-        interval:8000
+        interval:3000
         onTriggered:{
             root.companionMotionSettled=true
             root.quietIdle=!coworkController.active && !root.readingFocusActive
@@ -301,13 +366,38 @@ Item {
     readonly property bool companionCoworkPropVisible: coworkController.renderProp
     readonly property string companionCoworkClip: coworkController.clip
     readonly property string companionCoworkPhase: coworkController.phase
+    readonly property bool _waylandIdleSupported: Quickshell.env("QT_QPA_PLATFORM") !== "offscreen"
+        && String(Quickshell.env("WAYLAND_DISPLAY") ?? "").length > 0
+    Loader {
+        id: deepAfkIdleMonitorLoader
+        active: root.companionEnabled && root.companionSessionVisible && root._waylandIdleSupported
+        sourceComponent: Component {
+            IdleMonitor {
+                enabled: true
+                timeout: 180
+                respectInhibitors: true
+            }
+        }
+    }
+    readonly property bool deepAfkIdle: Boolean(deepAfkIdleMonitorLoader.item?.enabled && deepAfkIdleMonitorLoader.item?.isIdle)
+        && !AquaMind.conversationOpen && !AquaMind.isWorking && !AquaPocket.opened
+    IdleMonitor {
+        id: coworkIdleMonitor
+        enabled: root.companionEnabled && root.companionSessionVisible && coworkController.active
+        timeout: 60
+        respectInhibitors: false
+        onIsIdleChanged: {
+            if (!isIdle)
+                coworkController.markActivity()
+        }
+    }
+    readonly property bool coworkUserIdle: coworkIdleMonitor.enabled && coworkIdleMonitor.isIdle
     AquaCoworkController {
         id:coworkController
         objectName:"companionCoworkController"
         character:root.companionCharacter
-        directorState:root._contextRevision >= 0 ? root.contextState.director : null
-        hostContext:root._contextRevision >= 0 ? root.coworkHostContext() : null
         quietSettled:root.companionMotionSettled
+        userIdle:root.coworkUserIdle
         powerProfile: AbyssRenderPolicy.powerProfile
         powerSaver: AbyssRenderPolicy.powerSaver
         onActiveChanged:root.syncQuietIdle()
@@ -328,15 +418,59 @@ Item {
             ambientController.clearPerformance()
             return
         }
+        if(root.companionPreferences.soundEnabled && root.companionSessionVisible && !Notifications.gameModeSuppressionActive) {
+            try { Audio.playEvent(expression === "alert" ? "batteryLow" : "notification") } catch(_e) {}
+        }
         if(!gesture)return
         const target=root.outputHosts.find(window=>window.outputName===root.companionTargetOutput)?.extension
         if(target && !target.ambientBlocked)target.actor?.perform(gesture)
     }
     readonly property string companionAmbientProp: root.previewAmbientProp.length>0 ? root.previewAmbientProp : ambientController.activeProp
     readonly property string companionAmbientActivity: root.previewAmbientProp.length>0 ? root.previewAmbientProp : ambientController.activeActivity
+    property int _cavaSubId: 0
+    readonly property bool _targetOutputAmbientBlocked:
+        root.outputHosts.find(window => window.outputName === root.companionTargetOutput)?.extension?.ambientBlocked !== false
+    readonly property bool _musicBeatActive: root.companionEnabled && root.companionSessionVisible
+        && root.companionPreferences.ambientMediaEnabled && root.companionPreferences.animationsEnabled
+        && AbyssStyle.motionEnabled && !coworkController.active && !root._targetOutputAmbientBlocked
+        && Boolean(MprisController?.activePlayer?.isPlaying)
+    property real companionMusicBeatLevel: 0.0
+    function _refreshCompanionMusicBeat(): void {
+        let next = 0.0
+        if (root._musicBeatActive && typeof CavaService !== "undefined" && CavaService && CavaService.audioSignalActive) {
+            const pts = CavaService.points
+            if (Array.isArray(pts) && pts.length > 0) {
+                const take = Math.min(8, pts.length)
+                let sum = 0.0
+                for (let i = 0; i < take; ++i) sum += Number(pts[i] ?? 0)
+                next = Math.max(0.0, Math.min(1.0, (sum / take) / Math.max(20.0, Number(CavaService.normalizationCeiling ?? 100))))
+            }
+        }
+        const prev = root.companionMusicBeatLevel
+        if ((next === 0.0) !== (prev === 0.0) || Math.abs(next - prev) >= 0.015)
+            root.companionMusicBeatLevel = next
+    }
+    Connections {
+        target: typeof CavaService !== "undefined" ? CavaService : null
+        enabled: root._musicBeatActive
+        function onFramePublished(): void { root._refreshCompanionMusicBeat() }
+        function onAudioSignalActiveChanged(): void { root._refreshCompanionMusicBeat() }
+    }
+    on_MusicBeatActiveChanged: {
+        if (typeof CavaService !== "undefined" && CavaService) {
+            if (_musicBeatActive && _cavaSubId <= 0 && typeof CavaService.subscribe === "function")
+                _cavaSubId = CavaService.subscribe(12)
+            else if (!_musicBeatActive && _cavaSubId > 0 && typeof CavaService.unsubscribe === "function") {
+                CavaService.unsubscribe(_cavaSubId)
+                _cavaSubId = 0
+            }
+        }
+        root._refreshCompanionMusicBeat()
+    }
     AquaAmbientController {
         id:ambientController
         objectName:"companionAmbientController"
+        liveliness:root.companionPreferences.ambientLiveliness
         permitted:root.companionEnabled && root.companionPreferences.ambientEnabled
             && (root.companionPreferences.ambientFocusEnabled || root.companionPreferences.ambientBatteryEnabled
                 || root.companionPreferences.ambientMediaEnabled)
@@ -345,8 +479,7 @@ Item {
             && root.companionPreferences.animationsEnabled && AbyssStyle.motionEnabled
         consentKey:[root.companionPreferences.ambientFocusEnabled,
             root.companionPreferences.ambientBatteryEnabled,root.companionPreferences.ambientMediaEnabled].join(":")
-        eligible:Director.proposeAmbientExpression(root.contextState.director,
-            root.visualContext(false),{expression:"idle"},Date.now()).accepted && !coworkController.active
+        eligible:root._ambientEligible
         focusPhase:permitted && root.companionPreferences.ambientFocusEnabled
             ? TimerService.pomodoroRunning
                 ? (TimerService.pomodoroPaused ? "paused" : TimerService.pomodoroBreak ? "break" : "focus")
@@ -398,6 +531,7 @@ Item {
         useNativeDispatcher: root.companionEnabled
         personality: root.companionPreferences.personality
         appearanceFrequency: root.companionPreferences.appearanceFrequency
+        idlePaused: root.deepAfkIdle
     }
 function chat(): void {
     if (!root.companionSessionVisible || !root.companionInteractive || !AquaMind.talkEnabled) return
@@ -406,6 +540,35 @@ function chat(): void {
     companionBridge.sendEvent("hover",true)
     for (const window of root.outputHosts)
         if(window.outputName===root.companionTargetOutput)window.requestCompanionChat()
+}
+function voice(): void {
+    if (!root.companionSessionVisible || !root.companionInteractive || !AquaMind.talkEnabled) return
+    companionBridge.show()
+    companionBridge.sendEvent("hover",true)
+    if (!AquaMind.conversationOpen) {
+        for (const window of root.outputHosts)
+            if(window.outputName===root.companionTargetOutput)window.requestCompanionChat()
+    }
+    if (typeof AquaMind.openVoiceMode === "function") AquaMind.openVoiceMode(null, true)
+    else if (typeof AquaMind.toggleVoiceInput === "function") AquaMind.toggleVoiceInput(true)
+}
+function toggleVoice(): void {
+    if (AquaMind.ttsSpeaking || AquaMind.voiceReplySpeaking) {
+        AquaMind.stopVoiceTts()
+        return
+    }
+    if (AquaMind.voiceModeOpen || AquaMind.voiceRecording) {
+        AquaMind.cancelVoiceMode()
+        return
+    }
+    root.voice()
+}
+function stopSpeaking(): void {
+    if (typeof AquaMind.stopVoiceTts === "function") AquaMind.stopVoiceTts()
+}
+function panicStop(): void {
+    if (typeof AquaMind.panicStop === "function") AquaMind.panicStop()
+    companionBridge.sendEvent("hover", false)
 }
 function pocket(): void {
     if (!root.companionSessionVisible || !root.companionInteractive || !AquaPocket.permitted) return
@@ -416,7 +579,7 @@ function pocket(): void {
         if(window.outputName===root.companionTargetOutput && window.extension?.requestCompanionPocket)
             window.extension.requestCompanionPocket()
 }
-function sendFiles(pathsJson): void {
+function sendFiles(pathsJson, openFloating = true): void {
     const raw = String(pathsJson ?? "").trim()
     if (!raw) return
     let list = []
@@ -432,13 +595,97 @@ function sendFiles(pathsJson): void {
         .filter(p => p.length > 0)
         .map(p => p.startsWith("file://") ? p : ("file://" + p.split("/").map(seg => encodeURIComponent(seg)).join("/")))
     if (urls.length === 0) return
+    const revealFloating = openFloating !== false
+    if (revealFloating) {
+        companionBridge.show()
+        companionBridge.sendEvent("hover", true)
+    }
+    if (AquaPocket.permitted) {
+        AquaPocket.addFilesBatched(urls, revealFloating ? "picker" : "drop", revealFloating)
+        if (revealFloating) {
+            for (const window of root.outputHosts)
+                if (window.outputName === root.companionTargetOutput && window.extension?.requestCompanionPocket)
+                    window.extension.requestCompanionPocket()
+        }
+    }
+}
+function attachFiles(pathsJson, openFloating = true): void {
+    const revealFloating = openFloating !== false
+    if (revealFloating ? !root.companionSessionVisible : !root.companionEnabled) return
+    const raw = String(pathsJson ?? "").trim()
+    if (!raw) return
+    let list = []
+    try {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) list = parsed
+        else if (typeof parsed === "string" && parsed.trim().length > 0) list = [parsed]
+    } catch (_e) {
+        list = [raw]
+    }
+    let added = 0
+    for (const p of list) {
+        const clean = String(p ?? "").trim()
+        if (clean && typeof AquaMind.attachFile === "function" && AquaMind.attachFile(clean))
+            added++
+    }
+    if (added > 0 && revealFloating) {
+        companionBridge.show()
+        companionBridge.sendEvent("hover", true)
+        for (const window of root.outputHosts)
+            if (window.outputName === root.companionTargetOutput)
+                window.requestCompanionChat()
+    }
+}
+function askWithFiles(pathsJson, promptText): void {
+    if (!root.companionSessionVisible) return
+    const raw = String(pathsJson ?? "").trim()
+    let list = []
+    try {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) list = parsed
+        else if (typeof parsed === "string" && parsed.trim().length > 0) list = [parsed]
+    } catch (_e) {
+        if (raw.length > 0) list = [raw]
+    }
+    if (typeof AquaMind.askWithFiles === "function") {
+        AquaMind.askWithFiles(list, String(promptText ?? ""))
+    } else {
+        root.attachFiles(pathsJson)
+        if (String(promptText ?? "").trim().length > 0 && typeof AquaMind.sendMessage === "function")
+            AquaMind.sendMessage(String(promptText ?? "").trim())
+    }
     companionBridge.show()
     companionBridge.sendEvent("hover", true)
-    if (AquaPocket.permitted) {
-        AquaPocket.addFilesBatched(urls, "picker", true)
-        for (const window of root.outputHosts)
-            if (window.outputName === root.companionTargetOutput && window.extension?.requestCompanionPocket)
-                window.extension.requestCompanionPocket()
+    for (const window of root.outputHosts)
+        if (window.outputName === root.companionTargetOutput)
+            window.requestCompanionChat()
+}
+function previewTurn(): bool {
+    if (!root.companionSessionVisible) return false
+    companionBridge.show()
+    companionBridge.sendEvent("hover", true)
+    for (const window of root.outputHosts) {
+        if (window.outputName === root.companionTargetOutput && window.extension?.previewCompanionTurn)
+            return window.extension.previewCompanionTurn()
+    }
+    return false
+}
+function trick(kind = ""): bool {
+    if (!root.companionSessionVisible) return false
+    companionBridge.show()
+    companionBridge.sendEvent("hover", true)
+    for (const window of root.outputHosts) {
+        if (window.outputName === root.companionTargetOutput && window.extension?.triggerCompanionTrick)
+            return window.extension.triggerCompanionTrick(kind)
+    }
+    AquaGamification.triggerTrick(kind || root.companionCharacter)
+    return true
+}
+function celebrate(kind = "confetti"): void {
+    if (!root.companionSessionVisible) return
+    for (const window of root.outputHosts) {
+        if (window.outputName === root.companionTargetOutput && window.extension?.triggerCompanionCelebrate)
+            window.extension.triggerCompanionCelebrate(kind)
     }
 }
 function previewProp(kind): void {
@@ -449,11 +696,16 @@ function previewProp(kind): void {
     for (const window of root.outputHosts)
         if(window.outputName===root.companionTargetOutput && window.extension?.ensureCompanionPresent)
             window.extension.ensureCompanionPresent(true)
-    if (["book","coffee","thought"].includes(mode)) {
+    if (["book","coffee","thought","headphones","folder","terminal","magnifying_glass","sparkle","umbrella","moon","palette"].includes(mode)) {
         root.previewLaptopActive=false
         Director.acceptAgent(root.contextState.director,{word:"ended",token:"fedcba9876543210"},Date.now())
         root.previewAmbientProp=mode
         if (coworkController.active) coworkController.revoke()
+        root.evaluateContext()
+    } else if (mode==="none" || mode==="clear") {
+        root.previewAmbientProp=""
+        root.previewLaptopActive=false
+        Director.acceptAgent(root.contextState.director,{word:"ended",token:"fedcba9876543210"},Date.now())
         root.evaluateContext()
     } else if (mode==="laptop") {
         root.previewAmbientProp=""
@@ -493,9 +745,13 @@ function status(): string {
 
     Component.onCompleted: {root.syncCompanionVisibility();root.syncQuietIdle();contextConnect.start()}
     Component.onDestruction: {
+        if (_cavaSubId > 0 && typeof CavaService !== "undefined" && CavaService && typeof CavaService.unsubscribe === "function")
+            CavaService.unsubscribe(_cavaSubId)
+        _cavaSubId = 0
         AquaPocket.hostAvailable=false
         AquaPocket.revoke()
         root.disconnectContext()
+        root._destroying = true
         AquaMind.hostVisible=false
         AquaMind.hostIdle=false
         AquaMind.hostBlocked=true

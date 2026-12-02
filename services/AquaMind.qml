@@ -14,6 +14,7 @@ import "AquaModelPolicy.js" as ModelPolicy
 import "AquaProactivePolicy.js" as ProactivePolicy
 import "AquaReminderPolicy.js" as ReminderPolicy
 import "../modules/abyss/companion/AquaThinkingRouter.js" as ThinkingRouter
+import "../modules/abyss/companion/CompanionCast.js" as Cast
 import "../modules/abyss/companion/a2ui/A2uiDataModel.js" as A2ui
 
 // On-demand model I/O is isolated from the renderer/native companion clock.
@@ -494,14 +495,19 @@ Singleton {
     readonly property bool a2uiGenerativeEnabled: a2uiEnabled && options.a2uiGenerativeEnabled === true
     readonly property bool liveGuiControlEnabled: options.liveGuiControlEnabled === true
     readonly property string localSttEndpoint: String(options.localSttEndpoint ?? "").trim()
+    readonly property bool continuousVoice: options.continuousVoice === true
+    readonly property bool allowCloudVoice: options.allowCloudVoice === true
+    readonly property bool voiceLocalOnly: localOnly && !allowCloudVoice
     readonly property string ambientLanguage: String(options.ambientLanguage ?? "auto").trim() || "auto"
     readonly property string sttLanguage: String(options.sttLanguage ?? "auto").trim() || "auto"
     property bool offlineSttReady: false
     property string offlineSttBackend: "none"
     property bool cloudSttAvailable: false
+    property bool cloudSttBlockedByLocalOnly: false
     property bool ttsReady: false
     property string voiceInstallHint: ""
     property bool _voiceStatusLoaded: false
+    property bool _continuousVoiceFollowUpArmed: false
     property var scheduledJobs: []
     property int activeScheduleCount: 0
     property int activeProcessWatchCount: 0
@@ -516,6 +522,11 @@ Singleton {
     property bool semanticBackfillBusy: false
     property string statusBannerMessage: ""
     property string statusBannerKind: "info"
+    property bool crashRecoveryVisible: false
+    property string crashRecoveryMessage: ""
+    property int crashRecoveryExitCode: 0
+    property string lastFailedPrompt: ""
+    property bool crashDiagnoseBusy: crashDiagnoseWorker.running
     function showStatusBanner(msg, kind = "info"): void {
         const clean = String(msg ?? "").trim();
         if (!clean)
@@ -525,6 +536,32 @@ Singleton {
     }
     function dismissStatusBanner(): void {
         statusBannerMessage = "";
+    }
+    function dismissCrashRecovery(): void {
+        crashRecoveryVisible = false;
+        crashRecoveryMessage = "";
+        crashRecoveryExitCode = 0;
+    }
+    function retryLastTurn(): bool {
+        const p = String(lastFailedPrompt || lastUserPrompt || "").trim();
+        if (!p)
+            return false;
+        dismissCrashRecovery();
+        return runAgentTurn(p, "interactive", false);
+    }
+    function switchToLocalFallbackAndRetry(): bool {
+        const p = String(lastFailedPrompt || lastUserPrompt || "").trim();
+        if (typeof Config !== "undefined" && typeof Config.setNestedValue === "function")
+            Config.setNestedValue("abyss.companionMind.localOnly", true);
+        dismissCrashRecovery();
+        if (!p)
+            return false;
+        return runAgentTurn(p, "interactive", false);
+    }
+    function runAlisLogsDiagnose(): void {
+        if (crashDiagnoseWorker.running)
+            return;
+        crashDiagnoseWorker.running = true;
     }
     readonly property bool a2uiActionBusy: a2uiActionWorker.running
     property var a2uiActionQueue: []
@@ -824,8 +861,16 @@ Singleton {
         const deepCandidate = Ai.runnableModelList.find(id => ModelPolicy.allowed(Ai.models[id], localOnly) && !/embedding/i.test(id) && !isDuplicateLmStudioGguf(id) && modelSupportsDeepThinking(id, Ai.models[id]));
         return deepCandidate ?? base;
     }
-    onLocalOnlyChanged: if (localOnly && pending?.action === "ai_chat" && pending.request.local !== true)
-        cancel()
+    onLocalOnlyChanged: {
+        if (localOnly && pending?.action === "ai_chat" && pending.request.local !== true)
+            cancel();
+        if (liveModelAutoDetectAllowed)
+            refreshVoiceStatus();
+    }
+    onAllowCloudVoiceChanged: {
+        if (liveModelAutoDetectAllowed)
+            refreshVoiceStatus();
+    }
     readonly property string thinkingEffort: ["auto", "off", "instant", "low", "medium", "high", "xhigh", "max"].includes(String(options.thinkingEffort ?? "off")) ? String(options.thinkingEffort ?? "off") : "off"
     property string lastAutoResolvedEffort: ""
     property bool thinkingRouterInstalled: false
@@ -871,6 +916,8 @@ Singleton {
     readonly property bool ambientVisualPeek: options.ambientVisualPeek === true
     property var recentMascotComments: []
     property var recentMascotAngles: []
+    property var _recentActionChips: ({})
+    property double _lastAmbientChipAcceptedMs: 0
     property string lastMascotVisualHash: ""
     property string lastMascotSceneCue: ""
     property double lastMascotRemarkMs: 0
@@ -975,7 +1022,36 @@ Singleton {
     property bool voiceReplySpeaking: false
     property string pendingVoiceTranscriptText: ""
     property var lastVoiceReplyMeta: ({})
+    property bool _voicePausedMpris: false
     signal voiceTranscriptReady(string transcript, bool autoSent)
+    function _playVoiceEarcon(eventId): void {
+        if (!liveModelAutoDetectAllowed)
+            return;
+        if (Config.options?.abyss?.companion?.soundEnabled !== true)
+            return;
+        try {
+            if (typeof Audio !== "undefined" && Audio && typeof Audio.playEvent === "function")
+                Audio.playEvent(eventId);
+        } catch (e) {}
+    }
+    function _duckMprisForVoice(duck): void {
+        if (!liveModelAutoDetectAllowed)
+            return;
+        try {
+            const mp = (typeof MprisController !== "undefined" && MprisController) ? MprisController : null;
+            const actP = mp?.activePlayer ?? null;
+            if (duck) {
+                if (actP && actP.isPlaying && typeof actP.pause === "function") {
+                    actP.pause();
+                    _voicePausedMpris = true;
+                }
+            } else if (_voicePausedMpris && !voiceModeOpen && !ttsSpeaking && !voiceReplySpeaking) {
+                _voicePausedMpris = false;
+                if (actP && !actP.isPlaying && typeof actP.play === "function")
+                    actP.play();
+            }
+        } catch (e) {}
+    }
     function _resetVoiceInputMetrics(): void {
         voiceInputLevel = 0.0;
         voiceInputHasBands = false;
@@ -983,6 +1059,11 @@ Singleton {
     }
     function _handleVoiceCaptureLine(rawLine): void {
         const line = String(rawLine ?? "").trim();
+        if (line === "VAD_SILENCE") {
+            if (voiceModeOpen && voiceRecording && !voiceTranscribing)
+                finishVoiceMode(voiceAutoSend);
+            return;
+        }
         if (!line.startsWith("LEVEL:"))
             return;
         const body = line.slice(6);
@@ -1156,6 +1237,20 @@ Singleton {
     function clearAttachedFiles(): void {
         if (Array.isArray(attachedFiles) && attachedFiles.length > 0)
             attachedFiles = [];
+    }
+    function askWithFiles(paths, promptText = ""): bool {
+        const list = Array.isArray(paths)
+            ? paths.map(p => String(p ?? "").trim()).filter(Boolean)
+            : (String(paths ?? "").trim() ? [String(paths ?? "").trim()] : []);
+        let attachedAny = false;
+        for (const p of list) {
+            if (attachFile(p))
+                attachedAny = true;
+        }
+        const prompt = String(promptText ?? "").trim();
+        if (prompt.length > 0)
+            return sendMessage(prompt);
+        return attachedAny;
     }
     function pickAndAttachFile(): bool {
         const testPick = String(Quickshell.env("AQUA_TEST_PICK_FILE") || Quickshell.env("AQUA_TEST_PICK_IMAGE") || "").trim();
@@ -1392,6 +1487,21 @@ Singleton {
             env.OPENAI_API_KEY = openaiKey;
         return env;
     }
+    function _voiceWorkerApiKeys(): var {
+        if (!liveModelAutoDetectAllowed)
+            return ({});
+        const out = {};
+        const groqKey = _resolveKeyringVoiceKey("groq");
+        const geminiKey = _resolveKeyringVoiceKey("gemini");
+        const openaiKey = _resolveKeyringVoiceKey("openai");
+        if (groqKey)
+            out.groq = groqKey;
+        if (geminiKey)
+            out.gemini = geminiKey;
+        if (openaiKey)
+            out.openai = openaiKey;
+        return out;
+    }
     function _startVoiceSttWorker(targetAudio, shouldAutoSend, serial): void {
         if (serial !== voiceSessionSerial)
             return;
@@ -1413,13 +1523,18 @@ Singleton {
             durationSec: Math.max(1, Math.min(15, voiceElapsedSeconds || 4)),
             language: root.sttLanguage || "auto",
             localSttEndpoint: root.localSttEndpoint,
-            localOnly: root.localOnly
+            localOnly: root.voiceLocalOnly,
+            apiKeys: _voiceWorkerApiKeys()
         };
         voiceWorker.running = true;
     }
     function openVoiceMode(autoSend = null, openDesktopChat = null): bool {
         if (!talkEnabled)
             return false;
+        if (ttsSpeaking || voiceReplySpeaking)
+            stopVoiceTts();
+        _duckMprisForVoice(true);
+        _playVoiceEarcon("notification");
         const shouldOpenDesktop = (openDesktopChat !== null && openDesktopChat !== undefined) ? Boolean(openDesktopChat) : (conversationOpen || !sidebarChatOpen);
         if (shouldOpenDesktop) {
             if (!conversationOpen) {
@@ -1438,6 +1553,7 @@ Singleton {
             conversationExpiry.stop();
             contextOpen = false;
             checkInStage = "";
+            lastMascotActionChip = null;
             text = "";
             expiry.stop();
             acknowledgeAutomatic();
@@ -1455,7 +1571,9 @@ Singleton {
             setVoiceAutoSend(autoSend);
         }
         if (liveModelAutoDetectAllowed && _voiceStatusLoaded && !offlineSttReady && !cloudSttAvailable && localSttEndpoint.length === 0) {
-            const hintMsg = voiceInstallHint || "No STT engine ready — configure Local STT URL or a Whisper model in Companion Settings.";
+            const hintMsg = voiceInstallHint || (cloudSttBlockedByLocalOnly
+                ? "Local-only voice is blocking Cloud STT — enable 'Allow cloud voice (STT/TTS)' in Companion Settings."
+                : "No STT engine ready — configure Local STT URL or a Whisper model in Companion Settings.");
             voiceErrorNotice = hintMsg;
             toolNotice = hintMsg;
         } else {
@@ -1486,12 +1604,22 @@ Singleton {
         touchConversation();
         return true;
     }
+    function startVoiceMode(autoSend = null, openDesktopChat = null): bool {
+        return openVoiceMode(autoSend, openDesktopChat);
+    }
+    function toggleVoiceInput(openDesktopChat = null): bool {
+        if (voiceModeOpen || voiceRecording)
+            return finishVoiceMode();
+        return openVoiceMode(null, openDesktopChat);
+    }
     function restartVoiceMode(openDesktopChat = null): bool {
         return openVoiceMode(voiceAutoSend, openDesktopChat);
     }
     function cancelVoiceMode(): bool {
         const wasActive = voiceModeOpen || voiceRecording || voiceTranscribing || voiceCaptureWorker.running || (voiceWorker.running && voiceWorker.opKind === "stt");
         voiceSessionSerial += 1;
+        _continuousVoiceFollowUpArmed = false;
+        continuousVoiceResumeTimer.stop();
         voiceElapsedTimer.stop();
         voiceCaptureStopTimeout.stop();
         voiceCaptureWorker.restartQueued = false;
@@ -1509,6 +1637,7 @@ Singleton {
         voiceTranscribing = false;
         voiceElapsedSeconds = 0;
         _resetVoiceInputMetrics();
+        _duckMprisForVoice(false);
         touchConversation();
         return wasActive;
     }
@@ -1591,7 +1720,7 @@ Singleton {
             voice: "en-US-AvaMultilingualNeural",
             contextPrompt: ctxPrompt,
             language: root.sttLanguage || "auto",
-            localOnly: root.localOnly,
+            localOnly: root.voiceLocalOnly,
             wait: true
         };
         voiceWorker.running = true;
@@ -1599,6 +1728,9 @@ Singleton {
     }
     function stopVoiceTts(): bool {
         ttsRestartTimer.stop();
+        ttsStatusPollTimer.stop();
+        _continuousVoiceFollowUpArmed = false;
+        continuousVoiceResumeTimer.stop();
         root._queuedTtsText = "";
         if (voiceWorker.running && voiceWorker.opKind === "tts") {
             voiceWorker.cancelled = true;
@@ -1611,6 +1743,7 @@ Singleton {
         if (!ttsStopWorker.running) {
             ttsStopWorker.running = true;
         }
+        _duckMprisForVoice(false);
         return true;
     }
     function revealPendingVoiceTranscript(): bool {
@@ -1874,7 +2007,18 @@ Singleton {
     property string activeThreadId: "chat_default"
     property var threads: []
     property var projects: []
+    property var _sidebarChatOwners: ({})
     property bool sidebarChatOpen: false
+    function setSidebarChatOwner(ownerId, open): void {
+        const key = String(ownerId ?? "default").trim() || "default";
+        const next = Object.assign({}, _sidebarChatOwners);
+        if (open)
+            next[key] = true;
+        else
+            delete next[key];
+        _sidebarChatOwners = next;
+        sidebarChatOpen = Object.keys(next).length > 0;
+    }
     property real customSidebarWidth: 144
     property string searchedQuery: ""
     property var searchedThreadIds: []
@@ -2342,11 +2486,12 @@ Singleton {
     }
     signal reactionRequested(string expression)
     signal historyPrepended(int count)
+    signal gamificationUpdated(var state)
 
     function payload(action): var {
         return {
             action: action,
-            character: character === "octo" ? "octo" : "aqua",
+            character: Cast.normalize(character),
             model: model,
             threadId: activeThreadId,
             vault: "",
@@ -2655,6 +2800,48 @@ Singleton {
     }
     function stopGeneration(): bool {
         return cancelActiveTurn();
+    }
+    function panicStop(): bool {
+        _continuousVoiceFollowUpArmed = false;
+        continuousVoiceResumeTimer.stop();
+        lastMascotActionChip = null;
+        root.cancel();
+        root.stopVoiceCapture?.(false);
+        root.stopVoiceTts();
+        if (agentRuleWorker.running)
+            agentRuleWorker.running = false;
+        if (voiceWorker.running) {
+            voiceWorker.cancelled = true;
+            voiceWorker.running = false;
+        }
+        if (voiceCaptureWorker.running) {
+            voiceCaptureWorker.restartQueued = false;
+            voiceCaptureWorker.transcribeQueued = false;
+            voiceCaptureWorker.signal(15);
+            voiceCaptureWorker.running = false;
+        }
+        voiceModeOpen = false;
+        voiceRecording = false;
+        voiceTranscribing = false;
+        pendingAgentConfirmation = false;
+        pendingConfirmId = "";
+        pendingAgentClarification = false;
+        activeClarification = null;
+        pendingSudoPassword = false;
+        pendingDeletePath = "";
+        pendingDeleteStage = 0;
+        activeAgentRunId = "";
+        toolNotice = "Stopped all Companion & Desktop tasks.";
+        if (!panicStopWorker.running)
+            panicStopWorker.running = true;
+        if (hostVisible)
+            reactionRequested("idle");
+        return true;
+    }
+    Process {
+        id: panicStopWorker
+        running: false
+        command: ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/local_mind.py", "--host-root", Quickshell.shellPath(""), "--panic"]
     }
     function dispatch(action, extra = null, automatic = false): bool {
         if (busy || draining || worker.running || automatic)
@@ -3007,7 +3194,7 @@ Singleton {
         });
     }
     function saveMemory(value, scope, ttlDays, id = 0): bool {
-        if (!memoryEnabled || typeof value !== "string" || !value.trim() || value.trim().length > 320 || /[\u0000-\u001f\u007f]/.test(value) || !["shared", "aqua", "octo"].includes(scope) || ![0, 7, 30].includes(ttlDays) || !Number.isSafeInteger(id) || id < 0)
+        if (!memoryEnabled || typeof value !== "string" || !value.trim() || value.trim().length > 320 || /[\u0000-\u001f\u007f]/.test(value) || !["shared"].concat(Cast.ids()).includes(scope) || ![0, 7, 30].includes(ttlDays) || !Number.isSafeInteger(id) || id < 0)
             return false;
         memoryNotice = "";
         return dispatch("memory_save", {
@@ -3528,7 +3715,7 @@ Singleton {
         if (!trimmed)
             return false;
         const rawFolded = trimmed.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").replace(/\s+/g, " ");
-        const strippedFolded = rawFolded.startsWith("/") ? rawFolded : rawFolded.replace(/^(?:[\s,.;:!\-]+|(?:okay|ok|alright|well|hey|hi|hello|yo|so|now|and now|right now|uh|um|er|ah|da|vang|o|a|um|nay|e|bay gio|gio thi|the thi|vay thi|aqua|octo|alis|companion)\b[\s,.;:!\-]*)+/, "").trim();
+        const strippedFolded = rawFolded.startsWith("/") ? rawFolded : rawFolded.replace(/^(?:[\s,.;:!\-]+|(?:okay|ok|alright|well|hey|hi|hello|yo|so|now|and now|right now|uh|um|er|ah|da|vang|o|a|um|nay|e|bay gio|gio thi|the thi|vay thi|aqua|octo|finn|moby|raya|chomp|dolphin|whale|manta|shark|alis|companion)\b[\s,.;:!\-]*)+/, "").trim();
         const folded = strippedFolded || rawFolded;
         if (pendingSudoPassword || pendingAgentConfirmation || pendingAgentClarification)
             return true;
@@ -3603,9 +3790,11 @@ Singleton {
             return true;
         if (/(?:^|\s)@(?:selection|clipboard|screen|pocket|git-diff|~\/|\.\.?\/|\/|(?:[a-z0-9_.\-\/]+\/)?(?:makefile|dockerfile|pkgbuild|readme|license|copying|justfile|cmakelists|vagrantfile|procfile|gemfile|rakefile|caddyfile|jenkinsfile)|[a-z0-9_.\-\/]+\.(?:txt|md|py|qml|js|cjs|mjs|ts|tsx|jsx|json|rs|toml|sh|bash|zsh|fish|yaml|yml|html|css|scss|vue|svelte|c|cpp|cc|h|hpp|go|java|kt|rb|php|lua|sql|xml|csv|tsv|env|nix|log|conf|cfg|ini|service|pdf|docx|xlsx|pptx|odt|epub))\b/i.test(trimmed))
             return true;
-        if (/^\/(?:weather|music|pomodoro|todo|quicknote|nexus)\b/.test(folded))
+        if (/^\/(?:weather|music|pomodoro|countdown|timer|todo|quicknote|nexus|files?|theme|wallpaper|screenshot|settings?|zen|browser|layout|routine|diagnose)\b/.test(folded))
             return true;
-        if (/\b(?:thoi tiet|du bao thoi tiet|nhiet do ngoai troi|troi co mua|troi hom nay|chi so aqi|chat luong khong khi|pm2\.?5|weather|forecast|air quality|aqi|temperature outside|rain today|rain tomorrow|cap nhat thoi tiet|refresh weather|dang phat bai gi|dang nghe bai gi|bai hat hien tai|nhac dang phat|what song is playing|what's playing|currently playing|now playing|bat shuffle|tat shuffle|tron bai|toggle shuffle|pomodoro|bo dem tap trung|focus timer|thoi gian tap trung|stopwatch|viec can lam|danh sach todo|xem todo|todo list|my todos|open tasks|tasks today|them viec can lam|add todo|create todo|lich trinh hom nay|lich hom nay|thoi khoa bieu|su kien hom nay|su kien sap toi|today'?s?\s+schedule|my schedule|upcoming events|quick\s*notes?|ghi chu nhanh|my notepad|show notepad|co thong bao nao|thong bao moi|thong bao chua doc|thong bao gan day|unread notifications|recent notifications|notification count|screen\s*time|thoi gian su dung may|thoi gian dung may|dung ung dung nao nhieu|app usage today|flashcards?|the ghi nho|spaced repetition|bao nhieu the can on|due cards|study streak|bai tap hom nay|exercises tracker|hom nay tap gi|tien do tap luyen|workout today|thinkfan|toc do quat|fan rpm|tlp|gioi han sac|charge limit|night\s*light|loc anh sang xanh|che do ban dem|hyprsunset|game\s*mode|che do choi game|do not disturb|khong lam phien|che do im lang|tong quan nexus|thong ke nexus|nexus (?:overview|stats|status|finance|collections?)|nhat ky hom nay|tai chinh trong nexus|bo suu tap.*nexus|trong\s+(?:nexus|obsidian|vault)|cua nexus|in\s+(?:my\s+)?(?:nexus|vault))\b/.test(folded))
+        if (/\b(?:thoi tiet|du bao thoi tiet|nhiet do ngoai troi|troi co mua|troi hom nay|chi so aqi|chat luong khong khi|pm2\.?5|weather|forecast|air quality|aqi|temperature outside|rain today|rain tomorrow|cap nhat thoi tiet|refresh weather|dang phat bai gi|dang nghe bai gi|bai hat hien tai|nhac dang phat|what song is playing|what's playing|currently playing|now playing|bat shuffle|tat shuffle|tron bai|toggle shuffle|pomodoro|bo dem tap trung|focus timer|thoi gian tap trung|stopwatch|dem nguoc|countdown|hen gio\s+\d+|set\s+(?:a\s+)?timer|start\s+timer|viec can lam|danh sach todo|xem todo|todo list|my todos|open tasks|tasks today|them viec can lam|add todo|create todo|lich trinh hom nay|lich hom nay|thoi khoa bieu|su kien hom nay|su kien sap toi|today'?s?\s+schedule|my schedule|upcoming events|quick\s*notes?|ghi chu nhanh|my notepad|show notepad|co thong bao nao|thong bao moi|thong bao chua doc|thong bao gan day|unread notifications|recent notifications|notification count|screen\s*time|thoi gian su dung may|thoi gian dung may|dung ung dung nao nhieu|app usage today|flashcards?|the ghi nho|spaced repetition|bao nhieu the can on|due cards|study streak|bai tap hom nay|exercises tracker|hom nay tap gi|tien do tap luyen|workout today|thinkfan|toc do quat|fan rpm|tlp|gioi han sac|charge limit|night\s*light|loc anh sang xanh|che do ban dem|hyprsunset|game\s*mode|che do choi game|do not disturb|khong lam phien|che do im lang|tong quan nexus|thong ke nexus|nexus (?:overview|stats|status|finance|collections?)|nhat ky hom nay|tai chinh trong nexus|bo suu tap.*nexus|trong\s+(?:nexus|obsidian|vault)|cua nexus|in\s+(?:my\s+)?(?:nexus|vault)|alis[- ]?files|tep dang chon|doi hinh nen|hinh nen|change wallpaper|set wallpaper|dark mode|light mode|che do toi|che do sang|lich su clipboard|clipboard history|luu bo cuc|khoi phuc bo cuc|save layout|restore layout|zen browser|tab dang mo|open tabs|tu chan doan|diagnose alis|routine|chup man hinh)\b/.test(folded))
+            return true;
+        if (/(?:^|\s)@(?:selection|clipboard|screen|pocket|git-diff|files|selected|split|trash|clip:\d+|~\/|\.\.?\/|\/)\b/i.test(trimmed))
             return true;
         if (/(?:^|\b)(?:phat|bat|nghe|play)\s+(?:bai hat|bai nhac|ca khuc|track|song)\b/.test(folded))
             return true;
@@ -3695,6 +3884,11 @@ Singleton {
                     pomodoroLongBreak: Boolean(TimerService.pomodoroLongBreak),
                     pomodoroSecondsLeft: Number(TimerService.pomodoroSecondsLeft ?? 0),
                     pomodoroCycle: Number(TimerService.pomodoroCycle ?? 0),
+                    countdownRunning: Boolean(TimerService.countdownRunning),
+                    countdownPaused: Boolean(TimerService.countdownPaused),
+                    countdownSecondsLeft: Number(TimerService.countdownSecondsLeft ?? 0),
+                    countdownDuration: Number(TimerService.countdownDuration ?? 0),
+                    countdownLabel: String(TimerService.countdownLabel ?? ""),
                     activeTag: String(TimerService.activeTag ?? ""),
                     todayFocusSeconds: Number(TimerService.todayFocusSeconds ?? 0),
                     todaySessions: Number(TimerService.todaySessions ?? 0),
@@ -3915,6 +4109,20 @@ Singleton {
             }
         } catch (e) {}
         try {
+            const af = (typeof AlisIntergration !== "undefined" ? (AlisIntergration?.alisFiles ?? AlisIntergration?.session?.alisFiles) : null);
+            if (af) {
+                snap.files = {
+                    isOpen: Boolean(af.isOpen),
+                    overlayMode: Boolean(af.overlayMode),
+                    currentPath: String(af.currentPath ?? ""),
+                    secondaryPath: String(af.secondaryPath ?? ""),
+                    splitOpen: Boolean(af.splitOpen),
+                    selectedPaths: Array.isArray(af.activeSelectedPaths) ? af.activeSelectedPaths.slice(0, 16) : [],
+                    trashCount: Number(af.trashCount ?? 0)
+                };
+            }
+        } catch (e) {}
+        try {
             const nx = (typeof AlisIntergration !== "undefined" && AlisIntergration?.nexus) ? AlisIntergration.nexus : null;
             snap.nexus = {
                 configured: root.nexusKnowledgeEnabled,
@@ -4006,7 +4214,9 @@ Singleton {
             const entry = queue[i];
             if (entry.act === "music_play_query") {
                 const tracks = Array.isArray(LocalMusic.libraryTracks) ? LocalMusic.libraryTracks : [];
-                if (tracks.length === 0 && Boolean(LocalMusic.scanning)) {
+                if (tracks.length === 0 && (Boolean(LocalMusic.scanning) || !Boolean(LocalMusic.libraryLoaded))) {
+                    if (!Boolean(LocalMusic.scanning) && typeof LocalMusic.ensureLibraryLoaded === "function")
+                        LocalMusic.ensureLibraryLoaded();
                     stillPending.push(entry);
                     continue;
                 }
@@ -4025,9 +4235,10 @@ Singleton {
             const item = actions[i];
             if (!item || typeof item !== "object")
                 continue;
-            const act = String(item.action ?? "").trim().toLowerCase();
-            const tgt = String(item.target ?? "").trim();
-            const val = String(item.value ?? "").trim();
+            const rawAct = String(item.action ?? item.type ?? "").trim().toLowerCase();
+            const act = rawAct === "notifications_dnd_set" ? "dnd_set" : rawAct;
+            const tgt = String(item.target ?? item.label ?? "").trim();
+            const val = String(item.value ?? item.seconds ?? "").trim();
             try {
                 if (act === "weather_refresh" && typeof Weather !== "undefined" && typeof Weather?.forceRefresh === "function") {
                     Weather.forceRefresh();
@@ -4041,10 +4252,17 @@ Singleton {
                             AlisIntergration.demandLocalMusic();
                         const needsLibrary = act === "music_play_query";
                         const hasLibrary = Array.isArray(LocalMusic.libraryTracks) && LocalMusic.libraryTracks.length > 0;
-                        const readyNow = Boolean(LocalMusic.available) && (!needsLibrary || hasLibrary || !Boolean(LocalMusic.scanning));
+                        if (needsLibrary && !hasLibrary && !Boolean(LocalMusic.scanning)
+                                && !Boolean(LocalMusic.libraryLoaded)
+                                && typeof LocalMusic.ensureLibraryLoaded === "function") {
+                            LocalMusic.ensureLibraryLoaded();
+                        }
+                        const readyNow = Boolean(LocalMusic.available)
+                            && (!needsLibrary || hasLibrary || (Boolean(LocalMusic.libraryLoaded) && !Boolean(LocalMusic.scanning)));
                         if (readyNow) {
                             root._runLocalMusicAction(act, tgt, val);
-                        } else if (!Boolean(LocalMusic.pluginReady) || Boolean(LocalMusic.scanning)) {
+                        } else if (!Boolean(LocalMusic.pluginReady) || Boolean(LocalMusic.scanning)
+                                || (needsLibrary && Boolean(LocalMusic.available) && !hasLibrary && !Boolean(LocalMusic.libraryLoaded))) {
                             const nextQueue = (Array.isArray(root._pendingLocalMusicActions) ? root._pendingLocalMusicActions : []).concat([{ act: act, tgt: tgt, val: val }]);
                             root._pendingLocalMusicActions = nextQueue.slice(-8);
                             _pendingLocalMusicActionTimer.restart();
@@ -4065,7 +4283,42 @@ Singleton {
                 } else if (act === "pomodoro_reset" && typeof TimerService !== "undefined" && typeof TimerService?.resetPomodoro === "function") {
                     TimerService.resetPomodoro();
                 } else if (act === "pomodoro_preset" && typeof TimerService !== "undefined" && typeof TimerService?.applyPomodoroPreset === "function") {
-                    TimerService.applyPomodoroPreset(tgt || val || "classic");
+                    const pKey = String(tgt || val || "standard").trim().toLowerCase() === "classic" ? "standard" : String(tgt || val || "standard").trim();
+                    TimerService.applyPomodoroPreset(pKey);
+                } else if (act === "countdown_start" && typeof TimerService !== "undefined" && typeof TimerService?.startCountdown === "function") {
+                    const secVal = Math.max(10, Math.round(Number(val || tgt || 300) || 300));
+                    TimerService.startCountdown(secVal, tgt && isNaN(Number(tgt)) ? tgt : "");
+                } else if (act === "countdown_toggle" && typeof TimerService !== "undefined" && typeof TimerService?.toggleCountdown === "function") {
+                    TimerService.toggleCountdown();
+                } else if (act === "countdown_stop" && typeof TimerService !== "undefined" && typeof TimerService?.stopCountdown === "function") {
+                    TimerService.stopCountdown();
+                } else if (act === "countdown_reset" && typeof TimerService !== "undefined" && typeof TimerService?.resetCountdown === "function") {
+                    TimerService.resetCountdown();
+                } else if (act === "countdown_duration" && typeof TimerService !== "undefined" && typeof TimerService?.setCountdownDuration === "function") {
+                    TimerService.setCountdownDuration(Math.max(10, Math.round(Number(val || tgt || 300) || 300)));
+                } else if (act === "global_action" && typeof GlobalActions !== "undefined" && typeof GlobalActions?.runById === "function") {
+                    GlobalActions.runById(tgt || val, tgt && val ? val : "");
+                } else if (act === "theme_set" && typeof ThemeService !== "undefined" && typeof ThemeService?.setTheme === "function") {
+                    ThemeService.setTheme(tgt || val || "auto", true);
+                } else if (act === "wallpaper_random") {
+                    if (typeof Wallpapers !== "undefined" && typeof Wallpapers?.randomFromCurrentFolder === "function")
+                        Wallpapers.randomFromCurrentFolder();
+                    else
+                        Quickshell.execDetached([_alisCliBin(), "ipc", "wallpaperSelector", "random"]);
+                } else if (act === "wallpaper_apply" && (tgt || val)) {
+                    if (typeof Wallpapers !== "undefined" && typeof Wallpapers?.select === "function")
+                        Wallpapers.select(tgt || val);
+                    else
+                        Quickshell.execDetached([_alisCliBin(), "ipc", "wallpaperSelector", "apply", tgt || val]);
+                } else if (act === "screenshot_capture") {
+                    Quickshell.execDetached([_alisCliBin(), "ipc", "region", "screenshot"]);
+                } else if (act === "settings_open") {
+                    if (tgt)
+                        Quickshell.execDetached([_alisCliBin(), "settings-window", "--page", tgt]);
+                    else
+                        Quickshell.execDetached([_alisCliBin(), "ipc", "settings", "open"]);
+                } else if (act === "notifications_clear" && typeof Notifications !== "undefined" && typeof Notifications?.discardAllNotifications === "function") {
+                    Notifications.discardAllNotifications();
                 } else if (act === "stopwatch_toggle" && typeof TimerService !== "undefined" && typeof TimerService?.toggleStopwatch === "function") {
                     TimerService.toggleStopwatch();
                 } else if (act === "stopwatch_reset" && typeof TimerService !== "undefined" && typeof TimerService?.stopwatchReset === "function") {
@@ -4171,6 +4424,10 @@ Singleton {
         if (thinkingEffort === "auto")
             lastAutoResolvedEffort = String(route.recommendedEffort || "off");
         const routedModelId = route.selectedModel || model;
+        const routedModelObj = Ai.models[routedModelId] ?? Ai.models[model] ?? null;
+        const actionModelObj = Ai.models[actionModel] ?? null;
+        const thinkingModelObj = Ai.models[thinkingModel] ?? null;
+        const _credFor = mObj => (mObj && !root.localOnly && !ModelPolicy.isLocal(mObj) && typeof Ai.credentialForModel === "function") ? String(Ai.credentialForModel(mObj) ?? "") : "";
         workActivityExpanded = false;
         agentLiveStage = "";
         currentActivityLine = "Analyzing request & routing tools ›";
@@ -4200,7 +4457,7 @@ Singleton {
             action: "agent_turn",
             prompt: isSudoInput ? "[sudo password]" : trimmed,
             sudoPassword: isSudoInput ? trimmed : "",
-            character: character === "octo" ? "octo" : "aqua",
+            character: Cast.normalize(character),
             threadId: activeThreadId,
             messages: recentTurnMsgs,
             memoryEnabled: root.memoryEnabled,
@@ -4209,10 +4466,17 @@ Singleton {
             agentDocRagEnabled: root.agentDocRagEnabled,
             endpoint: String(Ai.models[routedModelId]?.endpoint ?? Ai.models[model]?.endpoint ?? ""),
             model: String(Ai.models[routedModelId]?.model ?? routedModelId),
+            apiFormat: String(routedModelObj?.api_format ?? "openai"),
+            provider: String(routedModelObj?.provider_id ?? routedModelObj?.provider ?? ""),
+            apiKey: _credFor(routedModelObj),
             actionEndpoint: String(Ai.models[actionModel]?.endpoint ?? ""),
             actionModel: String(Ai.models[actionModel]?.model ?? actionModel),
+            actionApiFormat: String(actionModelObj?.api_format ?? ""),
+            actionApiKey: _credFor(actionModelObj),
             thinkingEndpoint: String(Ai.models[thinkingModel]?.endpoint ?? ""),
             thinkingModel: String(Ai.models[thinkingModel]?.model ?? thinkingModel),
+            thinkingApiFormat: String(thinkingModelObj?.api_format ?? ""),
+            thinkingApiKey: _credFor(thinkingModelObj),
             autoModelRoutingEnabled: autoModelRoutingEnabled,
             mtpOptimizeEnabled: mtpOptimizeEnabled,
             thinkingEffort: thinkingEffort,
@@ -4232,6 +4496,7 @@ Singleton {
             liveGuiControlEnabled: root.liveGuiControlEnabled,
             localSttEndpoint: root.localSttEndpoint,
             localOnly: root.localOnly,
+            voiceLocalOnly: root.voiceLocalOnly,
             sttLanguage: root.sttLanguage,
             systemPrompt: root.resolvedCompanionSystemPrompt,
             rulesText: root.rulesText
@@ -4251,8 +4516,16 @@ Singleton {
             touchConversation();
         return true;
     }
+    function _hasEnabledRulesForType(eventType: string): bool {
+        if (!Array.isArray(root.agentRules))
+            return false;
+        const want = String(eventType ?? "");
+        return root.agentRules.some(r => r && r.enabled === true && String(r.triggerType ?? "") === want);
+    }
     function evaluateAgentRules(eventType, eventId = "", timeHm = "", triggerKey = ""): void {
         if (!agentToolsEnabled || agentGlobalStop || agentRuleWorker.running || agentTurnWorker.running || busy || draining)
+            return;
+        if (root._agentRulesLoaded && !root._hasEnabledRulesForType(String(eventType ?? "")))
             return;
         if (Date.now() - startedAt < 15000)
             return;
@@ -4348,6 +4621,9 @@ Singleton {
     function say(value, from = "built-in"): void {
         if (!talkEnabled || !String(value).trim())
             return;
+        lastMascotActionChip = null;
+        if (from === "ai" && typeof AquaGamification !== "undefined")
+            AquaGamification.recordChat(root.character);
         text = String(value).slice(0, 420);
         source = from;
         if (conversationOpen)
@@ -4357,18 +4633,22 @@ Singleton {
             expiry.restart();
         }
     }
-    function showMascotRemark(remark, expr = "happy"): bool {
+    property var lastMascotActionChip: null
+    function showMascotRemark(remark, expr = "happy", actionChip = null): bool {
         const clean = String(remark ?? "").trim();
         if (!talkEnabled || !clean || conversationOpen || contextOpen || sidebarChatOpen)
             return false;
+        const rawExpr = String(expr || "happy").trim().toLowerCase();
+        const mappedExpr = rawExpr === "calm" ? "idle" : (rawExpr === "curious" ? "thinking" : rawExpr);
         text = clean.slice(0, 220);
         source = "mascot";
+        lastMascotActionChip = (actionChip && typeof actionChip === "object" && actionChip.label) ? actionChip : null;
         lastMascotRemarkMs = Date.now();
         recentMascotComments = recentMascotComments.concat([text]).slice(-20);
         expiry.interval = 9500;
         expiry.restart();
         if (hostVisible)
-            reactionRequested(String(expr || "happy"));
+            reactionRequested(mappedExpr);
         return true;
     }
     function pauseMascotExpiry(paused: bool): void {
@@ -4385,6 +4665,7 @@ Singleton {
         if (source !== "mascot")
             return;
         expiry.stop();
+        lastMascotActionChip = null;
         text = "";
         source = "built-in";
     }
@@ -4490,7 +4771,7 @@ Singleton {
             apiKey: reqKey,
             allowContextualFallback: true,
             localOnly: root.localOnly,
-            character: root.character === "octo" ? "octo" : "aqua",
+            character: Cast.normalize(root.character),
             personality: String(Config.options?.abyss?.companion?.personality ?? "balanced"),
             language: root.ambientLanguage || "auto",
             lastUserPrompt: String(root.lastUserPrompt || "").slice(0, 240),
@@ -4515,6 +4796,8 @@ Singleton {
             },
             recentComments: root.recentMascotComments.slice(-14),
             recentAngles: root.recentMascotAngles.slice(-4),
+            recentActionChips: root._activeRecentChipLabels(nowMs),
+            gamificationSummary: typeof AquaGamification !== "undefined" ? AquaGamification.summaryText() : "",
             lastVisualHash: root.lastMascotVisualHash,
             lastSceneCue: root.lastMascotSceneCue
         };
@@ -4546,6 +4829,44 @@ Singleton {
         }
         return true;
     }
+    function _activeRecentChipLabels(nowMs = Date.now()): var {
+        const out = [];
+        const cutoff = nowMs - 45 * 60 * 1000;
+        for (const k in _recentActionChips) {
+            if (Number(_recentActionChips[k] ?? 0) > cutoff)
+                out.push(k);
+        }
+        return out;
+    }
+    function _filterAmbientActionChip(chip, nowMs = Date.now()): var {
+        if (!chip || typeof chip !== "object" || !chip.label)
+            return null;
+        const lbl = String(chip.label).trim();
+        if (!lbl)
+            return null;
+        const key = lbl.toLowerCase();
+        if (_lastAmbientChipAcceptedMs > 0 && (nowMs - _lastAmbientChipAcceptedMs) < 20 * 60 * 1000)
+            return null;
+        const prevTs = Number(_recentActionChips[key] ?? 0);
+        if (prevTs > 0 && (nowMs - prevTs) < 45 * 60 * 1000)
+            return null;
+        const nextMap = Object.assign({}, _recentActionChips);
+        nextMap[key] = nowMs;
+        _recentActionChips = nextMap;
+        _lastAmbientChipAcceptedMs = nowMs;
+        return chip;
+    }
+    function replyToMascotRemark(): void {
+        const remark = source === "mascot" ? String(text ?? "").trim() : "";
+        openChat();
+        if (remark.length > 0) {
+            const cleanRemark = remark.replace(/\n+/g, " ").slice(0, 240);
+            pendingContextText = cleanRemark;
+            _pendingAttachedContextMarkdown = "### Companion Ambient Remark\n> " + cleanRemark;
+        }
+        if (typeof AquaGamification !== "undefined")
+            AquaGamification.recordChat(root.character);
+    }
     function openChat(): void {
         if (!talkEnabled)
             return;
@@ -4556,6 +4877,7 @@ Singleton {
         ensureProviderService();
         contextOpen = false;
         checkInStage = "";
+        lastMascotActionChip = null;
         conversationOpen = true;
         expiry.stop();
         text = "";
@@ -4566,6 +4888,8 @@ Singleton {
     function closeChat(): void {
         if (voiceModeOpen || voiceRecording || voiceTranscribing)
             cancelVoiceMode();
+        _continuousVoiceFollowUpArmed = false;
+        continuousVoiceResumeTimer.stop();
         editorPopupOpen = false;
         editorSaving = false;
         conversationOpen = false;
@@ -4578,6 +4902,9 @@ Singleton {
     function dismiss(): void {
         if (voiceModeOpen || voiceRecording || voiceTranscribing)
             cancelVoiceMode();
+        _continuousVoiceFollowUpArmed = false;
+        continuousVoiceResumeTimer.stop();
+        lastMascotActionChip = null;
         if (automaticOffer && Persistent.states.aquaProactive) {
             const state = Persistent.states.aquaProactive;
             state.dismissals = Math.min(3, state.dismissals + 1);
@@ -4600,6 +4927,9 @@ Singleton {
     function clearConversation(): void {
         if (voiceModeOpen || voiceRecording || voiceTranscribing)
             cancelVoiceMode();
+        _continuousVoiceFollowUpArmed = false;
+        continuousVoiceResumeTimer.stop();
+        lastMascotActionChip = null;
         cancel();
         history = [];
         historyLoaded = true;
@@ -4970,6 +5300,10 @@ Singleton {
         if (!rawPrompt && stagedImages.length === 0 && stagedFiles.length === 0)
             return false;
         activeTurnFromVoice = turnFromVoice;
+        if (!turnFromVoice) {
+            _continuousVoiceFollowUpArmed = false;
+            continuousVoiceResumeTimer.stop();
+        }
         voiceReplySpeaking = false;
         pendingVoiceTranscriptText = "";
         voiceTranscriptRevealTimer.stop();
@@ -5071,7 +5405,7 @@ Singleton {
         const memories = memoryContext(Date.now(), targetModelObj);
         const agentData = {};
         const trustedInstrParts = [];
-        if (agentToolsEnabled && ModelPolicy.isLocal(targetModelObj)) {
+        if (agentToolsEnabled) {
             if (!Quickshell.env("AQUA_TEST_ENDPOINT")) {
                 trustedInstrParts.push(turnFromVoice
                     ? "Response style: Reply directly in 2-4 crisp, conversational spoken sentences matching the user's language (never raw JSON). Lead with the key takeaway first; avoid Markdown bullets, emojis, raw file paths, or URLs. Keep internal <think> reasoning brief (at most 2-4 short sentences)."
@@ -5204,7 +5538,7 @@ Singleton {
                 content: modelPrompt
             }
         ]);
-        const basePersona = (!isFixtureEnv && agentToolsEnabled && ModelPolicy.isLocal(targetModelObj)) ? ((character === "octo" ? AquaPersona.octo : AquaPersona.aqua) + AquaPersona.dialogue(staticLiveDialoguePrefs)) : (targetModel === model ? AquaPersona.instruction(character,dialoguePreferences)+context : AquaPersona.instruction(character, targetDialoguePrefs) + context);
+        const basePersona = (!isFixtureEnv && agentToolsEnabled) ? (AquaPersona.characterPrompt(character) + AquaPersona.dialogue(staticLiveDialoguePrefs)) : (targetModel === model ? AquaPersona.instruction(character,dialoguePreferences)+context : AquaPersona.instruction(character, targetDialoguePrefs) + context);
         const a2uiGenHint = (!isFixtureEnv && root.a2uiGenerativeEnabled)
             ? " Optional Rich UI: When a structured interactive card clearly improves clarity, you may append ONE compact <a2ui>{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"surf_gen_1\",\"catalogId\":\"alis.companion.basic.v1\",\"sendDataModel\":false,\"components\":[{\"id\":\"root\",\"component\":\"Card\",\"child\":\"c\"},...],\"dataModel\":{}}}</a2ui> block (<= 4 KB) using only Column, Row, Card, Divider, Text(body|caption), Icon(snake_case), Button, List, ChoicePicker, CheckBox, Slider, Tabs. Never include passwords, Video, AudioPlayer, Modal, or remote images."
             : "";
@@ -5459,32 +5793,23 @@ Singleton {
                 const st = String(s ?? "").trim();
                 return st.length > 0 && st !== "Drafting response ›" && !st.startsWith("Thinking (") && !st.startsWith("Thought for ");
             }) : [];
-            const finalSteps = baseSteps.concat(isVoiceTurn ? ["Thought for " + thoughtSec + "s ›", "🔊 Speaking voice response first · Transcribing text after ›"] : ["Thought for " + thoughtSec + "s ›"]);
-            if (isVoiceTurn && value) {
-                root.voiceReplySpeaking = true;
-                root.pendingVoiceTranscriptText = value;
-                root.lastVoiceReplyMeta = {
-                    spoken: true,
-                    transcriptAfterVoice: true,
-                    spokenText: String(value).slice(0, 600)
-                };
-            } else {
-                root.voiceReplySpeaking = false;
-                root.pendingVoiceTranscriptText = "";
-                root.lastVoiceReplyMeta = {
-                    spoken: false,
-                    transcriptAfterVoice: false
-                };
-            }
+            const finalSteps = baseSteps.concat(isVoiceTurn ? ["Thought for " + thoughtSec + "s ›", "🔊 Voice response ›"] : ["Thought for " + thoughtSec + "s ›"]);
+            root.voiceReplySpeaking = Boolean(isVoiceTurn && value);
+            root.pendingVoiceTranscriptText = "";
+            root.lastVoiceReplyMeta = {
+                spoken: Boolean(isVoiceTurn && value),
+                transcriptAfterVoice: false,
+                spokenText: (isVoiceTurn && value) ? String(value).slice(0, 600) : ""
+            };
             const assistantEntry = Object.assign({
                 id: 0,
                 clientId: key + ":assistant",
                 role: "assistant",
-                content: (isVoiceTurn && value) ? "🔊 Speaking response... · Transcribing text..." : value,
-                pendingTranscript: (isVoiceTurn && value) ? value : "",
+                content: value,
+                pendingTranscript: "",
                 fromVoiceReply: isVoiceTurn,
-                voiceTranscriptPending: Boolean(isVoiceTurn && value),
-                voiceTranscribed: false,
+                voiceTranscriptPending: false,
+                voiceTranscribed: isVoiceTurn,
                 model: reqModel,
                 routedRole: String(job.request.route?.role || "action"),
                 activitySteps: finalSteps,
@@ -5503,8 +5828,6 @@ Singleton {
         const shouldSpeak = Boolean((isVoiceTurn || root.voiceTtsEnabled) && value);
         if (shouldSpeak) {
             root.speakText(value, true, String(job.request.prompt ?? root.lastUserPrompt ?? ""));
-            if (isVoiceTurn)
-                voiceTranscriptRevealTimer.restart();
         }
         if (hostVisible)
             reactionRequested(guarded.expression);
@@ -5800,7 +6123,7 @@ Singleton {
             if (reminderNotificationsEnabled && !reminderPopup.running) {
                 const body = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
                 const heading = next.source === "todo" ? "Todo" : "Weekly Planner";
-                reminderPopup.command = ["notify-send", "--app-name=" + (character === "octo" ? "Octo" : "Aqua"), "--icon=x-office-calendar", "--expire-time=12000", "--", heading, body];
+                reminderPopup.command = ["notify-send", "--app-name=" + Cast.displayName(character), "--icon=x-office-calendar", "--expire-time=12000", "--", heading, body];
                 reminderPopup.running = true;
             }
             reactionRequested("happy");
@@ -6160,6 +6483,16 @@ Singleton {
             }
         }
     }
+    Connections {
+        target: typeof MemoryPressureService !== "undefined" ? MemoryPressureService : null
+        ignoreUnknownSignals: true
+        function onPressureExceeded(): void {
+            if (!root.conversationOpen && !root.sidebarChatOpen && !root.busy
+                    && Array.isArray(root.history) && root.history.length > root.maxInMemoryHistory) {
+                root.history = root._capHistory(root.history, false);
+            }
+        }
+    }
     Component.onCompleted: {
         if (Config.ready) {
             root.reconcileAvailableModels();
@@ -6168,16 +6501,38 @@ Singleton {
         }
     }
     Component.onDestruction: {
+        const timers = [
+            ttsRestartTimer, agentCursorHideTimer, _deferredBootProbeTimer,
+            ruleScheduleTickTimer, proactiveOfferTimer, modelAutoDetectTimer,
+            expiry, llmIdleUnloadTimer, conversationExpiry, deadline,
+            workElapsedTimer, historyClearRetry, historyClearFlushTimer,
+            workerFlushTimer, agentFileFlushTimer, agentTurnFlushTimer,
+            threadWorkerFlushTimer, agentRuleFlushTimer, agentStatusFlushTimer,
+            swarmActionFlushTimer, skillActionFlushTimer, mcpActionFlushTimer,
+            storagePathFlushTimer, filePickerFlushTimer, voiceElapsedTimer,
+            voiceTranscriptRevealTimer, voiceCaptureStopTimeout, voiceWorkerFlushTimer,
+            ttsStatusPollTimer, continuousVoiceResumeTimer, ttsStopFlushTimer,
+            fileRollbackFlushTimer, primarySelectionFlushTimer, pocketSaveFlushTimer,
+            finetuneExportFlushTimer, a2uiActionFlushTimer, cancelledPrefixFlushTimer,
+            mascotDwellTimer, mascotCheckTimer, ambientCommentaryFlushTimer,
+            utilityActionFlushTimer, schedulerPollTimer, schedulerFlushTimer,
+            _pendingLocalMusicActionTimer
+        ];
+        for (const t of timers) {
+            try { if (t && t.running) t.stop(); } catch (_e) {}
+        }
         const procs = [
-            llmUnloadWorker, reminderPopup, historyClearWorker, worker,
+            panicStopWorker, llmUnloadWorker, reminderPopup,
+            historyDeleteTurnWorker, historyClearWorker, worker,
             agentFileWorker, agentTurnWorker, threadWorker, agentRuleWorker,
             agentStatusWorker, swarmActionWorker, skillActionWorker, mcpActionWorker,
             storagePathWorker, filePickerWorker, voiceCaptureWorker, voiceWorker,
-            ttsStopWorker, fileRollbackWorker, primarySelectionWorker, pocketSaveWorker,
+            ttsStatusPollWorker, crashDiagnoseWorker, ttsStopWorker,
+            fileRollbackWorker, primarySelectionWorker, pocketSaveWorker,
             finetuneExportWorker, browserOpenWorker, cancelledPrefixWorker,
             _thinkingRouterStatusProc, _thinkingRouterInstallProc,
             _thinkingRouterUninstallProc, providerWarmupWorker, ambientCommentaryWorker,
-            schedulerWorker, a2uiActionWorker
+            utilityActionWorker, schedulerWorker, a2uiActionWorker
         ];
         for (const p of procs) {
             if (p && p.running) {
@@ -6202,8 +6557,57 @@ Singleton {
         function onPomodoroRunningChanged(): void {
             if (root.previousPomodoroRunning && !TimerService.pomodoroRunning) {
                 root.evaluateAgentRules("focus_end", "", "", "focus_end:" + root.today() + ":" + Math.floor(Date.now() / 60000));
+                try {
+                    const unread = (typeof Notifications !== "undefined" && Notifications) ? Number(Notifications.unread ?? 0) : 0;
+                    const openTodos = (typeof Todo !== "undefined" && Array.isArray(Todo.list)) ? Todo.list.filter(t => t && !t.done).length : 0;
+                    if (unread > 0 || openTodos > 0) {
+                        const digest = (unread > 0 ? (unread + " missed notification(s)") : "") + (unread > 0 && openTodos > 0 ? " · " : "") + (openTodos > 0 ? (openTodos + " open todo(s)") : "");
+                        root.showStatusBanner("Focus ended — " + digest, "info");
+                        if (!root.conversationOpen && root.talkEnabled)
+                            root.showMascotRemark("Focus session complete! Missed: " + digest, "happy", { label: "View Digest", prompt: "/notifications" });
+                    }
+                } catch (_e) {}
             }
             root.previousPomodoroRunning = TimerService.pomodoroRunning;
+        }
+    }
+    property bool _startupGraceMarked: false
+    property bool _agentRulesLoaded: false
+    readonly property bool _hasEnabledScheduleRules: Array.isArray(root.agentRules) && root.agentRules.some(r => r && r.enabled === true && String(r.triggerType ?? "") === "schedule_time")
+    readonly property bool _ruleScheduleTimerRunning: ruleScheduleTickTimer.running
+    readonly property bool _agentRuleWorkerRunning: agentRuleWorker.running
+    Timer {
+        id: ruleScheduleTickTimer
+        interval: 60000
+        repeat: true
+        running: root.liveModelAutoDetectAllowed && root.agentToolsEnabled && !root.agentGlobalStop && (!root._startupGraceMarked || !root._agentRulesLoaded || root._hasEnabledScheduleRules)
+        onTriggered: {
+            const nowD = new Date();
+            const hm = String(nowD.getHours()).padStart(2, "0") + ":" + String(nowD.getMinutes()).padStart(2, "0");
+            if (!root._startupGraceMarked) {
+                if (!agentRuleWorker.running) {
+                    agentRuleWorker.requestPayload = {
+                        action: "agent_rules",
+                        op: "startup_grace",
+                        nowMs: nowD.getTime(),
+                        currentKeys: ["schedule_time:" + hm + ":" + root.today()]
+                    };
+                    agentRuleWorker.running = true;
+                }
+                return;
+            }
+            if (!root._agentRulesLoaded) {
+                if (!agentRuleWorker.running) {
+                    agentRuleWorker.requestPayload = {
+                        action: "agent_rules",
+                        op: "list",
+                        nowMs: nowD.getTime()
+                    };
+                    agentRuleWorker.running = true;
+                }
+                return;
+            }
+            root.evaluateAgentRules("schedule_time", "", hm, "schedule_time:" + hm + ":" + root.today());
         }
     }
     IdleMonitor {
@@ -6213,6 +6617,7 @@ Singleton {
         respectInhibitors: true
     }
     Timer {
+        id: proactiveOfferTimer
         interval: 60000
         repeat: true
         running: root.hostVisible && root.talkEnabled && root.proactiveIdleEnabled && !root.conversationOpen
@@ -6338,9 +6743,42 @@ Singleton {
             }
         }
     }
+    property bool _manifestChecked: false
+    property bool _nativeCallDaemonReady: false
+    function _applyManifestCheck(): void {
+        if (root._manifestChecked || !_companionManifestCheck.loaded)
+            return;
+        try {
+            const parsed = JSON.parse(_companionManifestCheck.text());
+            root._nativeCallDaemonReady = Boolean(parsed && parsed.files && parsed.files["native/bin/alis-companion-call"]);
+        } catch (_e) {
+            root._nativeCallDaemonReady = false;
+        }
+        root._manifestChecked = true;
+    }
+    FileView {
+        id: _companionManifestCheck
+        path: (!root._manifestChecked && AlisCompanion.packageRoot)
+            ? Qt.resolvedUrl(AlisCompanion.packageRoot + "/manifest.json")
+            : ""
+        blockLoading: false
+        watchChanges: false
+        printErrors: false
+        onLoaded: root._applyManifestCheck()
+        onLoadFailed: {
+            root._nativeCallDaemonReady = false;
+            root._manifestChecked = true;
+        }
+        Component.onCompleted: {
+            if (loaded)
+                root._applyManifestCheck();
+        }
+    }
     readonly property bool _useCompanionDaemon: !Boolean(Quickshell.env("AQUA_TEST_ENDPOINT") || Quickshell.env("ALIS_TEST_ISOLATED") || Quickshell.env("AI_FIXTURE_URL") || Quickshell.env("COMPANION_PROVIDER_RESULT"))
     readonly property var _localMindHotCmd: _useCompanionDaemon
-        ? ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/daemon_call.py", "--host-root", Quickshell.shellPath(""), "--use-daemon"]
+        ? (root._nativeCallDaemonReady && AlisCompanion.packageRoot
+            ? [AlisCompanion.packageRoot + "/native/bin/alis-companion-call", "--call-daemon", "--script-dir", AlisCompanion.packageRoot + "/scripts/aqua", "--host-root", Quickshell.shellPath(""), "--use-daemon"]
+            : ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/daemon_call.py", "--host-root", Quickshell.shellPath(""), "--use-daemon"])
         : ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/local_mind.py", "--host-root", Quickshell.shellPath("")]
     readonly property bool regenerating: historyDeleteTurnWorker.running
     Process {
@@ -6731,6 +7169,13 @@ Singleton {
                 if (!sameThread)
                     return;
                 const errMsg = parsed.error?.message ?? "Agent turn could not finish.";
+                const failedPrompt = String(agentTurnWorker.requestPayload?.prompt ?? "").trim();
+                root.crashRecoveryExitCode = code;
+                root.crashRecoveryMessage = errMsg;
+                if (failedPrompt && failedPrompt !== "[sudo password]") {
+                    root.lastFailedPrompt = failedPrompt;
+                    root.crashRecoveryVisible = true;
+                }
                 root.toolNotice = errMsg;
                 root.errorMessage = errMsg;
                 root.pendingAgentConfirmation = false;
@@ -6749,6 +7194,8 @@ Singleton {
             }
             const res = parsed.result;
             if (res && typeof res === "object") {
+                if (res.handled)
+                    root.dismissCrashRecovery();
                 if (Array.isArray(res.clientActions) && res.clientActions.length > 0 && !Quickshell.env("AQUA_TEST_ENDPOINT") && !Quickshell.env("AI_FIXTURE_URL"))
                     root.executeClientActions(res.clientActions);
                 if (res.swarmState && typeof res.swarmState === "object")
@@ -6758,6 +7205,7 @@ Singleton {
                     root.offlineSttReady = Boolean(res.voiceStatus.offlineSttReady);
                     root.offlineSttBackend = String(res.voiceStatus.offlineSttBackend ?? "none");
                     root.cloudSttAvailable = Boolean(res.voiceStatus.cloudSttAvailable);
+                    root.cloudSttBlockedByLocalOnly = Boolean(res.voiceStatus.cloudSttBlockedByLocalOnly);
                     root.ttsReady = Boolean(res.voiceStatus.ttsReady);
                     root.voiceInstallHint = String(res.voiceStatus.installHint ?? "");
                 }
@@ -6827,8 +7275,10 @@ Singleton {
             if (Array.isArray(res.workflowReflections))
                 root.workflowReflections = res.workflowReflections;
             if (res.agentRules && typeof res.agentRules === "object") {
-                if (Array.isArray(res.agentRules.rules))
+                if (Array.isArray(res.agentRules.rules)) {
                     root.agentRules = res.agentRules.rules;
+                    root._agentRulesLoaded = true;
+                }
                 if (typeof res.agentRules.globalStop === "boolean")
                     root.agentGlobalStop = res.agentRules.globalStop;
                 if (typeof res.agentRules.rulesText === "string" && res.agentRules.rulesText.trim().length > 0) {
@@ -6881,34 +7331,25 @@ Singleton {
             const isVoiceTurn = Boolean(agentTurnWorker.requestPayload?.fromVoice || res.voiceReply?.spoken === true || root.activeTurnFromVoice);
             root.activeTurnFromVoice = isVoiceTurn;
             const rawTurnSteps = (Array.isArray(res.activitySteps) && res.activitySteps.length > 0) ? res.activitySteps : (Array.isArray(root.workActivitySteps) && root.workActivitySteps.length > 0 ? root.workActivitySteps.slice() : []);
-            const turnSteps = isVoiceTurn ? rawTurnSteps.concat(["🔊 Speaking voice response first · Transcribing text after ›"]) : rawTurnSteps;
+            const turnSteps = isVoiceTurn ? rawTurnSteps.concat(["🔊 Voice response ›"]) : rawTurnSteps;
             const turnWorkedSec = Number(res.workedSeconds ?? Math.max(1, Math.round(root.workElapsedDeciseconds / 10)));
             const turnReceiptId = String(res.receiptId || (Array.isArray(res.receipts) && res.receipts.length > 0 ? res.receipts[res.receipts.length - 1] : ""));
-            if (isVoiceTurn && replyText) {
-                root.voiceReplySpeaking = true;
-                root.pendingVoiceTranscriptText = replyText;
-                root.lastVoiceReplyMeta = (res.voiceReply && typeof res.voiceReply === "object") ? res.voiceReply : {
-                    spoken: true,
-                    transcriptAfterVoice: true,
-                    spokenText: spokenReplyText.slice(0, 620)
-                };
-            } else {
-                root.voiceReplySpeaking = false;
-                root.pendingVoiceTranscriptText = "";
-                root.lastVoiceReplyMeta = (res.voiceReply && typeof res.voiceReply === "object") ? res.voiceReply : {
-                    spoken: false,
-                    transcriptAfterVoice: false
-                };
-            }
+            root.voiceReplySpeaking = Boolean(isVoiceTurn && res.voiceReply?.spoken === true && replyText);
+            root.pendingVoiceTranscriptText = "";
+            root.lastVoiceReplyMeta = (res.voiceReply && typeof res.voiceReply === "object") ? res.voiceReply : {
+                spoken: false,
+                transcriptAfterVoice: false,
+                spokenText: (isVoiceTurn && replyText) ? spokenReplyText.slice(0, 620) : ""
+            };
             const assistantTurnEntry = Object.assign({
                 id: Number(res.assistantMessageId ?? 0),
                 role: "assistant",
-                content: (isVoiceTurn && replyText) ? "🔊 Speaking response... · Transcribing text..." : replyText,
+                content: replyText,
                 spokenText: spokenReplyText,
-                pendingTranscript: (isVoiceTurn && replyText) ? replyText : "",
+                pendingTranscript: "",
                 fromVoiceReply: isVoiceTurn,
-                voiceTranscriptPending: Boolean(isVoiceTurn && replyText),
-                voiceTranscribed: false,
+                voiceTranscriptPending: false,
+                voiceTranscribed: isVoiceTurn,
                 persisted: res.historySaved === true,
                 activitySteps: turnSteps,
                 workedSeconds: turnWorkedSec,
@@ -6930,13 +7371,21 @@ Singleton {
                 if (res.voiceReply?.spoken === true) {
                     root.lastSpokenText = String(res.voiceReply.spokenText || spokenReplyText).slice(0, 620);
                     root.ttsSpeaking = true;
-                } else {
-                    if (res.voiceReply?.error)
-                        root.toolNotice = "Voice fallback (" + String(res.voiceReply.error).slice(0, 80) + ")";
+                    root._duckMprisForVoice(true);
+                    ttsStatusPollTimer.start();
+                } else if (!res.voiceReply || (!res.voiceReply.error && res.voiceReply.spoken !== false)) {
                     root.speakText(spokenReplyText, true, String(agentTurnWorker.requestPayload?.prompt ?? root.lastUserPrompt ?? ""));
+                } else if (res.voiceReply?.error) {
+                    root.voiceReplySpeaking = false;
+                    root._duckMprisForVoice(false);
+                    root.toolNotice = "Voice TTS unavailable (" + String(res.voiceReply.error).slice(0, 80) + ")";
+                    if (root.continuousVoice && root._continuousVoiceFollowUpArmed && (root.conversationOpen || root.sidebarChatOpen) && !root.ttsSpeaking && !root.isWorking && !root.busy && !root.voiceRecording && !root.voiceTranscribing && !root.pendingAgentConfirmation)
+                        continuousVoiceResumeTimer.restart();
                 }
-                if (isVoiceTurn)
-                    voiceTranscriptRevealTimer.restart();
+            } else {
+                root._duckMprisForVoice(false);
+                if (root.continuousVoice && root._continuousVoiceFollowUpArmed && (root.conversationOpen || root.sidebarChatOpen) && !root.ttsSpeaking && !root.isWorking && !root.busy && !root.voiceRecording && !root.voiceTranscribing && !root.pendingAgentConfirmation)
+                    continuousVoiceResumeTimer.restart();
             }
             if (root.hostVisible)
                 root.reactionRequested(String(res.expression ?? "happy"));
@@ -7096,8 +7545,12 @@ Singleton {
             const hasQueuedRulesWrite = Boolean(root._pendingRulesWorkerPayload);
             const parsed = AquaHelperReplyGuard.parse("agent_rules", String(agentRuleReply.text ?? ""), agentRuleWorker._exitCode);
             if (parsed.ok && parsed.result) {
-                if (Array.isArray(parsed.result.rules))
+                if (finishedOp === "startup_grace")
+                    root._startupGraceMarked = true;
+                if (Array.isArray(parsed.result.rules)) {
                     root.agentRules = parsed.result.rules;
+                    root._agentRulesLoaded = true;
+                }
                 if (typeof parsed.result.globalStop === "boolean")
                     root.agentGlobalStop = parsed.result.globalStop;
                 if (!hasQueuedRulesWrite && finishedOp !== "set_rules_text" && typeof parsed.result.rulesText === "string" && parsed.result.rulesText.trim().length > 0) {
@@ -7153,7 +7606,8 @@ Singleton {
             write(JSON.stringify({
                 action: "agent_status",
                 screenshotRetentionDays: root.screenshotRetentionDays,
-                localSttEndpoint: root.localSttEndpoint
+                localSttEndpoint: root.localSttEndpoint,
+                voiceLocalOnly: root.voiceLocalOnly
             }) + "\n");
         }
         onExited: (code, status) => {
@@ -7179,8 +7633,10 @@ Singleton {
                     root.mcpServers = root._mergeMcpServerVersions(res.mcpServers);
                 if (Array.isArray(res.ragSources))
                     root.ragSources = res.ragSources;
-                if (Array.isArray(res.rules))
+                if (Array.isArray(res.rules)) {
                     root.agentRules = res.rules;
+                    root._agentRulesLoaded = true;
+                }
                 if (typeof res.globalStop === "boolean")
                     root.agentGlobalStop = res.globalStop;
                 else if (res.agentRules && typeof res.agentRules.globalStop === "boolean")
@@ -7199,6 +7655,7 @@ Singleton {
                     root.offlineSttReady = Boolean(res.voiceStatus.offlineSttReady);
                     root.offlineSttBackend = String(res.voiceStatus.offlineSttBackend ?? "none");
                     root.cloudSttAvailable = Boolean(res.voiceStatus.cloudSttAvailable);
+                    root.cloudSttBlockedByLocalOnly = Boolean(res.voiceStatus.cloudSttBlockedByLocalOnly);
                     root.ttsReady = Boolean(res.voiceStatus.ttsReady);
                     root.voiceInstallHint = String(res.voiceStatus.installHint ?? "");
                 }
@@ -7576,7 +8033,7 @@ Singleton {
         property string queuedAudioPath: ""
         property int queuedSerial: 0
         readonly property string captureFilePath: (Quickshell.env("XDG_STATE_HOME") ? (Quickshell.env("XDG_STATE_HOME") + "/alis-companion/voice") : (String(Quickshell.env("HOME") || "/tmp") + "/.local/state/alis-companion/voice")) + "/voice_live_capture.wav"
-        command: ["/usr/bin/python3", "-c", "import os, sys, time, math, array, wave, shutil, signal, subprocess\nout_path = sys.argv[1]\nrec_flag = out_path + '.recording'\nos.makedirs(os.path.dirname(out_path), exist_ok=True)\nfor p in (out_path, rec_flag):\n    try:\n        os.remove(p)\n    except OSError:\n        pass\nstream_cmd = None\npoll_cmd = None\nif shutil.which('parec'):\n    stream_cmd = ['parec', '--raw', '--rate=16000', '--channels=1', '--format=s16le', '--latency-msec=30', '--process-time-msec=20', '-d', '@DEFAULT_SOURCE@']\nelif shutil.which('arecord'):\n    stream_cmd = ['arecord', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', '16000', '-c', '1', '-']\nelif shutil.which('pw-record'):\n    poll_cmd = ['pw-record', '--rate=16000', '--channels=1', '--format=s16', out_path]\nif not stream_cmd and not poll_cmd:\n    sys.exit(0)\ntry:\n    with open(rec_flag, 'wb') as rf:\n        rf.write(b'1')\nexcept OSError:\n    pass\ndef _pdeath():\n    try:\n        import ctypes\n        ctypes.CDLL('libc.so.6').prctl(1, signal.SIGINT)\n    except Exception:\n        pass\nstopping = [False]\nproc = subprocess.Popen(stream_cmd or poll_cmd, stdout=(subprocess.PIPE if stream_cmd else subprocess.DEVNULL), stderr=subprocess.DEVNULL, preexec_fn=_pdeath)\ndef _cleanup_flag():\n    try:\n        os.remove(rec_flag)\n    except OSError:\n        pass\ndef _stop(signum, frame):\n    stopping[0] = True\n    signal.signal(signal.SIGINT, signal.SIG_IGN)\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n    if proc.poll() is None:\n        try:\n            proc.send_signal(signal.SIGINT if poll_cmd else signal.SIGTERM)\n            proc.wait(timeout=0.35)\n        except Exception:\n            try:\n                proc.kill()\n            except Exception:\n                pass\n    if poll_cmd:\n        _cleanup_flag()\n        sys.exit(0)\nsignal.signal(signal.SIGINT, _stop)\nsignal.signal(signal.SIGTERM, _stop)\nsmooth = 0.0\nnoise_floor = 0.004\nband_smooth = [0.0] * 8\nfreqs = (140.0, 260.0, 440.0, 720.0, 1150.0, 1800.0, 2700.0, 3800.0)\ncoeffs = [2.0 * math.cos(2.0 * math.pi * f / 16000.0) for f in freqs]\nwf = None\ntry:\n    if stream_cmd:\n        wf = wave.open(out_path, 'wb')\n        wf.setnchannels(1)\n        wf.setsampwidth(2)\n        wf.setframerate(16000)\n        while not stopping[0]:\n            buf = proc.stdout.read(1024)\n            if not buf:\n                break\n            even = len(buf) - (len(buf) % 2)\n            if even >= 2:\n                pcm = buf[:even]\n                wf.writeframesraw(pcm)\n                samples = array.array('h')\n                samples.frombytes(pcm)\n                n = len(samples)\n                if n > 0:\n                    mean = sum(samples) / n\n                    dc_free = [s - mean for s in samples]\n                    rms = math.sqrt(sum(x * x for x in dc_free) / n) / 32768.0\n                    if rms < max(0.015, noise_floor * 2.2):\n                        noise_floor = noise_floor * 0.94 + rms * 0.06\n                    gate = max(0.0035, noise_floor * 1.45)\n                    raw_lvl = 0.0 if rms <= gate else min(1.0, ((rms - gate) / 0.09) ** 0.58)\n                    smooth = (smooth * 0.50 if smooth > 0.025 else 0.0) if raw_lvl < 0.02 else max(raw_lvl, smooth * 0.58 + raw_lvl * 0.42)\n                    half_norm = max(1.0, n * 0.5 * 32768.0)\n                    b_vals = []\n                    for idx_b, c in enumerate(coeffs):\n                        q1 = 0.0\n                        q2 = 0.0\n                        for x in dc_free:\n                            q0 = c * q1 - q2 + x\n                            q2 = q1\n                            q1 = q0\n                        amp = math.sqrt(max(0.0, q1 * q1 + q2 * q2 - q1 * q2 * c)) / half_norm\n                        b_raw = 0.0 if rms <= gate else min(1.0, (amp / 0.06) ** 0.62)\n                        pb = band_smooth[idx_b]\n                        cb = (pb * 0.48 if pb > 0.02 else 0.0) if b_raw < 0.02 else max(b_raw, pb * 0.52 + b_raw * 0.48)\n                        band_smooth[idx_b] = cb\n                        b_vals.append(f'{cb:.2f}')\n                    sys.stdout.write(f'LEVEL:{smooth:.3f}|' + ','.join(b_vals) + '\\n')\n                    sys.stdout.flush()\n    else:\n        while proc.poll() is None:\n            time.sleep(0.05)\n            lvl = 0.0\n            try:\n                sz = os.path.getsize(out_path)\n                end_pos = sz - (sz % 2)\n                if end_pos > 160:\n                    start_pos = max(44, end_pos - 3200)\n                    start_pos += (start_pos % 2)\n                    read_len = end_pos - start_pos\n                    if read_len >= 64:\n                        with open(out_path, 'rb') as f:\n                            f.seek(start_pos)\n                            buf = f.read(read_len)\n                            buf = buf[:len(buf) - (len(buf) % 2)]\n                            samples = array.array('h')\n                            samples.frombytes(buf)\n                            n = len(samples)\n                            if n > 0:\n                                mean = sum(samples) / n\n                                dc_free = [s - mean for s in samples]\n                                rms = math.sqrt(sum(x * x for x in dc_free) / n) / 32768.0\n                                if rms > 0.006:\n                                    lvl = min(1.0, ((rms - 0.006) / 0.11) ** 0.62)\n            except Exception:\n                pass\n            smooth = (smooth * 0.45 if smooth > 0.03 else 0.0) if lvl < 0.02 else max(lvl, smooth * 0.55 + lvl * 0.45)\n            sys.stdout.write(f'LEVEL:{smooth:.3f}\\n')\n            sys.stdout.flush()\nfinally:\n    if wf is not None:\n        try:\n            wf.close()\n        except Exception:\n            pass\n    _cleanup_flag()\n", captureFilePath]
+        command: ["/usr/bin/python3", "-c", "import os, sys, time, math, array, wave, shutil, signal, subprocess\nout_path = sys.argv[1]\nrec_flag = out_path + '.recording'\nos.makedirs(os.path.dirname(out_path), exist_ok=True)\nfor p in (out_path, rec_flag):\n    try:\n        os.remove(p)\n    except OSError:\n        pass\nstream_cmd = None\npoll_cmd = None\nif shutil.which('parec'):\n    stream_cmd = ['parec', '--raw', '--rate=16000', '--channels=1', '--format=s16le', '--latency-msec=30', '--process-time-msec=20', '-d', '@DEFAULT_SOURCE@']\nelif shutil.which('arecord'):\n    stream_cmd = ['arecord', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', '16000', '-c', '1', '-']\nelif shutil.which('pw-record'):\n    poll_cmd = ['pw-record', '--rate=16000', '--channels=1', '--format=s16', out_path]\nif not stream_cmd and not poll_cmd:\n    sys.exit(0)\ntry:\n    with open(rec_flag, 'wb') as rf:\n        rf.write(b'1')\nexcept OSError:\n    pass\ndef _pdeath():\n    try:\n        import ctypes\n        ctypes.CDLL('libc.so.6').prctl(1, signal.SIGINT)\n    except Exception:\n        pass\nstopping = [False]\nproc = subprocess.Popen(stream_cmd or poll_cmd, stdout=(subprocess.PIPE if stream_cmd else subprocess.DEVNULL), stderr=subprocess.DEVNULL, preexec_fn=_pdeath)\ndef _cleanup_flag():\n    try:\n        os.remove(rec_flag)\n    except OSError:\n        pass\ndef _stop(signum, frame):\n    stopping[0] = True\n    signal.signal(signal.SIGINT, signal.SIG_IGN)\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n    if proc.poll() is None:\n        try:\n            proc.send_signal(signal.SIGINT if poll_cmd else signal.SIGTERM)\n            proc.wait(timeout=0.35)\n        except Exception:\n            try:\n                proc.kill()\n            except Exception:\n                pass\n    if poll_cmd:\n        _cleanup_flag()\n        sys.exit(0)\nsignal.signal(signal.SIGINT, _stop)\nsignal.signal(signal.SIGTERM, _stop)\nsmooth = 0.0\nnoise_floor = 0.004\nspeech_frames = 0\nsilence_frames = 0\nvad_fired = False\nchunk_idx = 0\nstream_peak = 0\nhp_ready = False\nhp_prev_x = 0.0\nhp_prev_y = 0.0\nhp_r = 0.969\nband_smooth = [0.0] * 8\nfreqs = (140.0, 260.0, 440.0, 720.0, 1150.0, 1800.0, 2700.0, 3800.0)\ncoeffs = [2.0 * math.cos(2.0 * math.pi * f / 16000.0) for f in freqs]\nwf = None\ntry:\n    if stream_cmd:\n        wf = wave.open(out_path, 'wb')\n        wf.setnchannels(1)\n        wf.setsampwidth(2)\n        wf.setframerate(16000)\n        while not stopping[0]:\n            buf = proc.stdout.read(1024)\n            if not buf:\n                break\n            even = len(buf) - (len(buf) % 2)\n            if even >= 2:\n                pcm = buf[:even]\n                samples = array.array('h')\n                samples.frombytes(pcm)\n                n = len(samples)\n                if n > 0:\n                    if not hp_ready:\n                        hp_prev_x = float(samples[0])\n                        hp_prev_y = 0.0\n                        hp_ready = True\n                    clean_list = []\n                    dc_free = []\n                    sq_sum = 0.0\n                    for raw_s in samples:\n                        fx = float(raw_s)\n                        fy = fx - hp_prev_x + hp_r * hp_prev_y\n                        hp_prev_x = fx\n                        hp_prev_y = fy\n                        if chunk_idx < 5:\n                            fy = 0.0\n                        elif chunk_idx == 5:\n                            fy *= 0.35\n                        cl = max(-32768, min(32767, int(round(fy))))\n                        clean_list.append(cl)\n                        acl = abs(cl)\n                        if chunk_idx >= 7 and acl > stream_peak:\n                            stream_peak = acl\n                        df = float(cl)\n                        dc_free.append(df)\n                        sq_sum += df * df\n                    wf.writeframesraw(array.array('h', clean_list).tobytes())\n                    rms = math.sqrt(sq_sum / n) / 32768.0\n                    zcr = sum(1 for k in range(1, n) if (dc_free[k] >= 0) != (dc_free[k - 1] >= 0)) / max(1, n - 1)\n                    gate = max(0.0035, noise_floor * 1.45)\n                    if chunk_idx >= 6:\n                        if rms < max(0.015, noise_floor * 2.2):\n                            noise_floor = noise_floor * 0.94 + rms * 0.06\n                        gate = max(0.0035, noise_floor * 1.45)\n                        vad_speech = rms > max(0.011, noise_floor * 2.7) and zcr < 0.42\n                        if vad_speech:\n                            speech_frames += 1\n                            silence_frames = 0\n                        elif speech_frames >= 6:\n                            silence_frames += 1\n                            if not vad_fired and silence_frames >= 38:\n                                vad_fired = True\n                                sys.stdout.write('VAD_SILENCE\\n')\n                                sys.stdout.flush()\n                    chunk_idx += 1\n                    raw_lvl = 0.0 if rms <= gate else min(1.0, ((rms - gate) / 0.09) ** 0.58)\n                    smooth = (smooth * 0.50 if smooth > 0.025 else 0.0) if raw_lvl < 0.02 else max(raw_lvl, smooth * 0.58 + raw_lvl * 0.42)\n                    half_norm = max(1.0, n * 0.5 * 32768.0)\n                    b_vals = []\n                    for idx_b, c in enumerate(coeffs):\n                        q1 = 0.0\n                        q2 = 0.0\n                        for x in dc_free:\n                            q0 = c * q1 - q2 + x\n                            q2 = q1\n                            q1 = q0\n                        amp = math.sqrt(max(0.0, q1 * q1 + q2 * q2 - q1 * q2 * c)) / half_norm\n                        b_raw = 0.0 if rms <= gate else min(1.0, (amp / 0.06) ** 0.62)\n                        pb = band_smooth[idx_b]\n                        cb = (pb * 0.48 if pb > 0.02 else 0.0) if b_raw < 0.02 else max(b_raw, pb * 0.52 + b_raw * 0.48)\n                        band_smooth[idx_b] = cb\n                        b_vals.append(f'{cb:.2f}')\n                    sys.stdout.write(f'LEVEL:{smooth:.3f}|' + ','.join(b_vals) + '\\n')\n                    sys.stdout.flush()\n    else:\n        while proc.poll() is None:\n            time.sleep(0.05)\n            lvl = 0.0\n            rms = 0.0\n            try:\n                sz = os.path.getsize(out_path)\n                end_pos = sz - (sz % 2)\n                if end_pos > 160:\n                    start_pos = max(44, end_pos - 3200)\n                    start_pos += (start_pos % 2)\n                    read_len = end_pos - start_pos\n                    if read_len >= 64:\n                        with open(out_path, 'rb') as f:\n                            f.seek(start_pos)\n                            buf = f.read(read_len)\n                            buf = buf[:len(buf) - (len(buf) % 2)]\n                            samples = array.array('h')\n                            samples.frombytes(buf)\n                            n = len(samples)\n                            if n > 0:\n                                mean = sum(samples) / n\n                                dc_free = [s - mean for s in samples]\n                                rms = math.sqrt(sum(x * x for x in dc_free) / n) / 32768.0\n                                if rms < max(0.015, noise_floor * 2.2):\n                                    noise_floor = noise_floor * 0.92 + rms * 0.08\n                                if rms > max(0.006, noise_floor * 1.5):\n                                    lvl = min(1.0, ((rms - max(0.006, noise_floor * 1.4)) / 0.11) ** 0.62)\n            except Exception:\n                pass\n            if rms > max(0.012, noise_floor * 2.7):\n                speech_frames += 1\n                silence_frames = 0\n            elif speech_frames >= 4:\n                silence_frames += 1\n                if not vad_fired and silence_frames >= 24:\n                    vad_fired = True\n                    sys.stdout.write('VAD_SILENCE\\n')\n                    sys.stdout.flush()\n            smooth = (smooth * 0.45 if smooth > 0.03 else 0.0) if lvl < 0.02 else max(lvl, smooth * 0.55 + lvl * 0.45)\n            sys.stdout.write(f'LEVEL:{smooth:.3f}\\n')\n            sys.stdout.flush()\nfinally:\n    if wf is not None:\n        try:\n            wf.close()\n        except Exception:\n            pass\n        try:\n            p_norm = stream_peak / 32768.0\n            if 0.006 <= p_norm < 0.55 and os.path.isfile(out_path) and os.path.getsize(out_path) > 44:\n                gain = min(8.0, 0.70 / p_norm)\n                with wave.open(out_path, 'rb') as rf2:\n                    ch2, sw2, fr2, nf2 = rf2.getnchannels(), rf2.getsampwidth(), rf2.getframerate(), rf2.getnframes()\n                    raw2 = rf2.readframes(nf2)\n                s2 = array.array('h')\n                s2.frombytes(raw2[:len(raw2) - (len(raw2) % 2)])\n                s2_norm = array.array('h', (max(-32768, min(32767, int(round(x * gain)))) for x in s2))\n                with wave.open(out_path, 'wb') as wf2:\n                    wf2.setnchannels(ch2)\n                    wf2.setsampwidth(sw2)\n                    wf2.setframerate(fr2)\n                    wf2.writeframes(s2_norm.tobytes())\n        except Exception:\n            pass\n    _cleanup_flag()\n", captureFilePath]
         stdout: SplitParser {
             onRead: line => root._handleVoiceCaptureLine(line)
         }
@@ -7624,7 +8081,7 @@ Singleton {
         property int _exitCode: 0
         property bool _stdoutDone: false
         property bool _finalized: false
-        command: ["/usr/bin/python3", AlisCompanion.packageRoot + "/scripts/aqua/local_mind.py", "--host-root", Quickshell.shellPath("")]
+        command: root._localMindHotCmd
         stdout: StdioCollector {
             id: voiceReply
             onStreamFinished: {
@@ -7666,9 +8123,11 @@ Singleton {
             voiceWorker.cancelled = false;
             if (isTts) {
                 root.ttsSpeaking = false;
-                if (root.voiceReplySpeaking && !voiceTranscriptRevealTimer.running) {
-                    voiceTranscriptRevealTimer.restart();
-                }
+                root.voiceReplySpeaking = false;
+                ttsStatusPollTimer.stop();
+                root._duckMprisForVoice(false);
+                if (!wasCancelled && isCurrentSession && root.continuousVoice && root._continuousVoiceFollowUpArmed && (root.conversationOpen || root.sidebarChatOpen) && !root.isWorking && !root.busy && !root.voiceRecording && !root.voiceTranscribing && !root.pendingAgentConfirmation)
+                    continuousVoiceResumeTimer.restart();
             }
             if (wasCancelled || !isCurrentSession) {
                 return;
@@ -7679,20 +8138,31 @@ Singleton {
                 root.voiceModeOpen = false;
                 root.voiceElapsedSeconds = 0;
                 root._resetVoiceInputMetrics();
+                root._duckMprisForVoice(false);
             }
             const parsed = AquaHelperReplyGuard.parse("voice_action", String(voiceReply.text ?? ""), code);
             if (parsed.ok && parsed.result) {
                 const res = parsed.result;
                 if (typeof res.transcript === "string" && res.transcript.trim().length > 0) {
-                    root.lastVoiceTranscript = res.transcript.trim();
+                    const tr = res.transcript.trim();
+                    root.lastVoiceTranscript = tr;
                     root.voiceErrorNotice = "";
-                    root.toolNotice = "Voice transcribed (" + String(res.backend || "stt") + "): " + root.lastVoiceTranscript.slice(0, 80);
+                    root.toolNotice = "Voice transcribed (" + String(res.backend || "stt") + "): " + tr.slice(0, 80);
                     let sent = false;
                     if (voiceWorker.autoSend) {
-                        root.pendingVoiceInputTurn = false;
-                        sent = root.sendMessage(root.lastVoiceTranscript, false, true);
-                        if (!sent && root.errorMessage.length > 0) {
-                            root.voiceErrorNotice = root.errorMessage;
+                        const foldTr = tr.toLowerCase().trim().replace(/[.!?]+$/, "");
+                        const isYes = /^(?:yes|yeah|yep|confirm|ok|sure|do it|đồng ý|dong y|xác nhận|xac nhan|có|co|chắc chắn|chac chan|làm đi|lam di)$/.test(foldTr);
+                        const isNo = /^(?:no|nope|cancel|stop|abort|deny|huỷ|hủy|huy|không|khong|thôi|thoi|dừng|dung)$/.test(foldTr);
+                        if (root.pendingConfirmId && (isYes || isNo)) {
+                            root.sendA2uiAction("", "confirm_action", { confirmId: root.pendingConfirmId, decision: isYes ? "confirm" : "cancel" });
+                            sent = true;
+                        } else {
+                            root.pendingVoiceInputTurn = false;
+                            sent = root.sendMessage(tr, false, true);
+                            if (sent && root.continuousVoice)
+                                root._continuousVoiceFollowUpArmed = true;
+                            if (!sent && root.errorMessage.length > 0)
+                                root.voiceErrorNotice = root.errorMessage;
                         }
                     } else {
                         root.pendingVoiceInputTurn = true;
@@ -7727,6 +8197,125 @@ Singleton {
         }
     }
     Timer {
+        id: ttsStatusPollTimer
+        interval: 500
+        repeat: true
+        running: root.ttsSpeaking && !voiceWorker.running && root.liveModelAutoDetectAllowed
+        onRunningChanged: {
+            if (!running)
+                ttsStatusPollWorker.consecutiveFailures = 0;
+        }
+        onTriggered: {
+            if (!ttsStatusPollWorker.running)
+                ttsStatusPollWorker.running = true;
+        }
+    }
+    Timer {
+        id: ttsStatusPollFlushTimer
+        interval: 120
+        repeat: false
+        onTriggered: {
+            if (ttsStatusPollWorker._exited && !ttsStatusPollWorker._finalized) {
+                ttsStatusPollWorker._stdoutDone = true;
+                ttsStatusPollWorker._maybeFinalize();
+            }
+        }
+    }
+    Process {
+        id: ttsStatusPollWorker
+        running: false
+        stdinEnabled: true
+        command: root._localMindHotCmd
+        property bool _exited: false
+        property int _exitCode: 0
+        property bool _stdoutDone: false
+        property bool _finalized: false
+        property int consecutiveFailures: 0
+
+        function _finishTtsStopped(): void {
+            root.ttsSpeaking = false;
+            root.voiceReplySpeaking = false;
+            ttsStatusPollTimer.stop();
+            root._duckMprisForVoice(false);
+        }
+
+        function _maybeFinalize(): void {
+            if (_finalized || !_exited || !_stdoutDone)
+                return;
+            _finalized = true;
+            ttsStatusPollFlushTimer.stop();
+            if (_exitCode !== 0) {
+                consecutiveFailures++;
+                if (consecutiveFailures >= 8 && !voiceWorker.running)
+                    _finishTtsStopped();
+                return;
+            }
+            const parsed = AquaHelperReplyGuard.parse("voice_action", String(ttsStatusPollReply.text ?? ""), _exitCode);
+            if (!parsed.ok || !parsed.result) {
+                consecutiveFailures++;
+                if (consecutiveFailures >= 8 && !voiceWorker.running)
+                    _finishTtsStopped();
+                return;
+            }
+            consecutiveFailures = 0;
+            if (parsed.result.ttsActive === false && !voiceWorker.running) {
+                _finishTtsStopped();
+                if (root.continuousVoice && root._continuousVoiceFollowUpArmed && (root.conversationOpen || root.sidebarChatOpen) && !root.isWorking && !root.busy && !root.voiceRecording && !root.voiceTranscribing && !root.pendingAgentConfirmation)
+                    continuousVoiceResumeTimer.restart();
+            }
+        }
+
+        stdout: StdioCollector {
+            id: ttsStatusPollReply
+            onStreamFinished: {
+                ttsStatusPollWorker._stdoutDone = true;
+                ttsStatusPollWorker._maybeFinalize();
+            }
+        }
+        onStarted: {
+            _exited = false;
+            _exitCode = 0;
+            _stdoutDone = false;
+            _finalized = false;
+            ttsStatusPollFlushTimer.stop();
+            write(JSON.stringify({ action: "voice_action", op: "tts_active", localSttEndpoint: root.localSttEndpoint, localOnly: root.voiceLocalOnly }) + "\n");
+        }
+        onExited: (code, _st) => {
+            _exited = true;
+            _exitCode = code;
+            if (_stdoutDone)
+                _maybeFinalize();
+            else
+                ttsStatusPollFlushTimer.restart();
+        }
+    }
+    Timer {
+        id: continuousVoiceResumeTimer
+        interval: 650
+        repeat: false
+        onTriggered: {
+            if (root.continuousVoice && root._continuousVoiceFollowUpArmed && (root.conversationOpen || root.sidebarChatOpen) && !root.ttsSpeaking && !root.isWorking && !root.busy && !root.voiceRecording && !root.voiceTranscribing && !root.pendingAgentConfirmation) {
+                root._continuousVoiceFollowUpArmed = false;
+                root.startVoiceMode();
+            }
+        }
+    }
+    Connections {
+        target: root
+        function onConversationOpenChanged(): void {
+            if (!root.conversationOpen && !root.sidebarChatOpen) {
+                root._continuousVoiceFollowUpArmed = false;
+                continuousVoiceResumeTimer.stop();
+            }
+        }
+        function onContinuousVoiceChanged(): void {
+            if (!root.continuousVoice) {
+                root._continuousVoiceFollowUpArmed = false;
+                continuousVoiceResumeTimer.stop();
+            }
+        }
+    }
+    Timer {
         id: ttsStopFlushTimer
         interval: 120
         repeat: false
@@ -7735,6 +8324,22 @@ Singleton {
                 ttsStopWorker._stdoutDone = true;
                 ttsStopWorker._maybeFinalize();
             }
+        }
+    }
+    Process {
+        id: crashDiagnoseWorker
+        running: false
+        command: [Quickshell.shellPath("scripts/alis"), "logs", "--since-restart", "--diagnose"]
+        stdout: StdioCollector { id: crashDiagnoseOut }
+        stderr: StdioCollector { id: crashDiagnoseErr }
+        onExited: (code, _st) => {
+            const raw = String(crashDiagnoseOut.text || crashDiagnoseErr.text || "").trim();
+            const lines = raw ? raw.split(/\r?\n/).filter(l => l.trim().length > 0).slice(-12) : [];
+            const summary = code === 0
+                ? (lines[lines.length - 1] || "Diagnostics clear (alis logs exited 0).")
+                : (`alis logs exited ${code}: ` + (lines[lines.length - 1] || "see diagnostics output"));
+            root.crashRecoveryMessage = summary.slice(0, 220);
+            root.showStatusBanner(summary, code === 0 ? "info" : "warning");
         }
     }
     Process {
@@ -8122,6 +8727,14 @@ Singleton {
             if (!p || /[\r\n\x00]/.test(p) || /^(?:https?|javascript|data):/i.test(p))
                 return false;
             return runAgentFileOp("open_editor", p, "", "", "write", 0, "Open " + p);
+        }
+        if (name === "revealFile") {
+            const p = String(a.path ?? "").trim();
+            if (!p || /[\r\n\x00]/.test(p) || /^(?:https?|javascript|data):/i.test(p))
+                return false;
+            Quickshell.execDetached([_alisCliBin(), "ipc", "alis-files", "revealPath", p]);
+            toolNotice = "Revealed in Alis Files: " + p;
+            return true;
         }
         return false;
     }
@@ -8654,7 +9267,8 @@ Singleton {
             if (scue.length > 0)
                 root.lastMascotSceneCue = scue.slice(0, 80);
             if (remark.length > 0 && !root.conversationOpen && !root.contextOpen && !root.isWorking && !root.busy) {
-                root.showMascotRemark(remark, expr);
+                const filteredChip = root._filterAmbientActionChip(parsed.result.actionChip ?? null, Date.now());
+                root.showMascotRemark(remark, expr, filteredChip);
             }
         }
     }
@@ -8673,7 +9287,7 @@ Singleton {
             action: "voice_action",
             op: "status",
             localSttEndpoint: root.localSttEndpoint,
-            localOnly: root.localOnly
+            localOnly: root.voiceLocalOnly
         });
     }
     function refreshScheduledJobs(): bool {
@@ -8708,6 +9322,12 @@ Singleton {
             action: "desktop_action",
             op: "clipboard_paste_image"
         });
+    }
+    function sendGamificationAction(op, data): bool {
+        return _enqueueUtilityAction(Object.assign({
+            action: "gamification_action",
+            op: String(op ?? "status")
+        }, (data && typeof data === "object") ? data : {}));
     }
     Timer {
         id: utilityActionFlushTimer
@@ -8769,6 +9389,7 @@ Singleton {
                     root.offlineSttReady = Boolean(res.offlineSttReady);
                     root.offlineSttBackend = String(res.offlineSttBackend ?? "none");
                     root.cloudSttAvailable = Boolean(res.cloudSttAvailable);
+                    root.cloudSttBlockedByLocalOnly = Boolean(res.cloudSttBlockedByLocalOnly);
                     root.ttsReady = Boolean(res.ttsReady);
                     root.voiceInstallHint = String(res.installHint ?? "");
                     if (res.summary)
@@ -8811,7 +9432,11 @@ Singleton {
                     } else if (res.error && res.error !== "no_wayland_session") {
                         root.showStatusBanner("Clipboard paste: no image found (" + String(res.error) + ")", "warning");
                     }
+                } else if (act === "gamification_action") {
+                    root.gamificationUpdated(res);
                 }
+            } else if (parsed.error?.message && act === "gamification_action") {
+                root.gamificationUpdated({ error: parsed.error });
             } else if (parsed.error?.message && act === "rag_action") {
                 root.showStatusBanner(String(parsed.error.message), "warning");
             }
@@ -8938,6 +9563,7 @@ Singleton {
         ignoreUnknownSignals: true
         function onAvailableChanged(): void { root._flushPendingLocalMusicActions(); }
         function onLibraryTracksChanged(): void { root._flushPendingLocalMusicActions(); }
+        function onLibraryLoadedChanged(): void { root._flushPendingLocalMusicActions(); }
         function onScanningChanged(): void { root._flushPendingLocalMusicActions(); }
     }
 

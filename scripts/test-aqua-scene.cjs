@@ -160,20 +160,41 @@ for (const scale of [.65,1,1.25,1.5]) {
     assert.equal(offDockWhenAppFocused.qualified,true);assert.equal(offDockWhenAppFocused.key,'bottom');
     assert.equal(api.clearAt(dockAppFocused,offDockWhenAppFocused),true,'focusing app moves Companion from Dock top to bottom edge beside Dock, never inside Dock');
     assert.ok(offDockWhenAppFocused.x+dockAppFocused.hostWidth<=dockRect.x||offDockWhenAppFocused.x>=dockRect.x+dockRect.width);
-    // When Dock closes while no app is focused, Companion rides down to the bottom edge.
+    // When Dock closes (geometry: null or height: 0), hidden Dock must NOT leave a phantom restingRecord blocker so Companion rides straight down to the exact same X on the bottom rim and stays standing there.
+    const dockShrinkingMid=api.fromParticipants({...baseCfg,excludeKeys:[]},{
+        dock:{surfaceSettled:false,geometry:{edge:'bottom',progress:.5,surface:{x:748,y:1158,width:424,height:42}},
+            restingRecord:{edge:'bottom',surface:dockRect}}
+    },barModules);
+    const ridingDown=api.ride(dockShrinkingMid,onDock,onDock);
+    assert.equal(ridingDown.qualified,true);assert.equal(ridingDown.key,'dock');
+    assert.ok(Math.abs(ridingDown.x-onDock.x)<0.5,'shrinking Dock carries Companion straight down at exact same X');
+    assert.ok(ridingDown.y>onDock.y,'shrinking Dock descends smoothly');
+    // Final micro-frames right above the bottom rim (where supportAt tolerance overlaps the bottom edge) must still settle flush onto the exact bottom rim with 0px float!
+    const dockNearRim=api.fromParticipants({...baseCfg,excludeKeys:[]},{
+        dock:{surfaceSettled:false,geometry:{edge:'bottom',progress:.01,surface:{x:748,y:baseCfg.height-baseCfg.insets.bottom-0.74,width:424,height:60.74}},
+            restingRecord:{edge:'bottom',surface:dockRect}}
+    },barModules);
+    const ridingNearRim=api.ride(dockNearRim,ridingDown,ridingDown);
+    assert.equal(ridingNearRim.qualified,true);assert.equal(ridingNearRim.key,'dock');
     const dockClosedNoApp=api.fromParticipants({...baseCfg,excludeKeys:[]},{
         dock:{surfaceSettled:false,geometry:{edge:'bottom',progress:0,surface:{x:748,y:1200,width:424,height:0}},
             restingRecord:{edge:'bottom',surface:dockRect}}
     },barModules);
-    const downToEdge=api.ride(dockClosedNoApp,onDock,onDock);
+    const downToEdge=api.ride(dockClosedNoApp,ridingNearRim,ridingNearRim);
     assert.equal(downToEdge.qualified,true);assert.equal(downToEdge.key,'bottom');assert.equal(downToEdge.grounded,true);
-    // When an app is focused and Dock is in hover-to-reveal (geometry: null, restingRecord: dockRect), Dock zone remains a blocker so Companion never stands inside the Dock zone.
+    assert.ok(Math.abs(downToEdge.x-onDock.x)<0.5,'settling off hidden Dock preserves exact X on bottom edge');
+    const expectedBottomY=Math.min(baseCfg.height-baseCfg.hostHeight-2,baseCfg.height-baseCfg.insets.bottom-baseCfg.hostHeight);
+    assert.ok(Math.abs(downToEdge.y-expectedBottomY)<0.5,'settling off near-rim Dock lands flush on bottom rim without floating');
+    // When an app is focused and Dock is hidden (geometry: null, restingRecord: dockRect), no phantom blocker blocks the rim so Companion can stand right where the Dock slid away.
     const dockHoverRevealAppFocused=api.fromParticipants(baseCfg,{
         dock:{surfaceSettled:false,geometry:null,restingRecord:{edge:'bottom',surface:dockRect}}
     },barModules);
     assert.equal(dockHoverRevealAppFocused.surfaces.some(s=>s.key==='dock'),false);
-    assert.equal(dockHoverRevealAppFocused.blockers.some(b=>b.x===dockRect.x&&b.width===dockRect.width),true);
-    assert.equal(api.clearAt(dockHoverRevealAppFocused,centerOnBottom),false);
+    assert.equal(dockHoverRevealAppFocused.blockers.some(b=>b.key==='dock'),false,'hidden Dock must not emit a phantom restingRecord blocker');
+    assert.equal(api.clearAt(dockHoverRevealAppFocused,centerOnBottom),true,'bottom rim where Dock hid stays clear for Companion');
+    const downAfterWindowOpen=api.ride(dockHoverRevealAppFocused,ridingDown,ridingDown);
+    assert.equal(downAfterWindowOpen.qualified,true);assert.equal(downAfterWindowOpen.key,'bottom');assert.equal(downAfterWindowOpen.grounded,true);
+    assert.ok(Math.abs(downAfterWindowOpen.x-onDock.x)<0.5,'Companion stays at exact Dock X after Dock disappears on window open');
     // Airborne point above excluded Dock (e.g. mid-jump or released from drag) lands on bottom edge beside the Dock via landingBelow + routed flight path.
     const airborneAboveDock={x:904,y:dockRect.y-dockAppFocused.hostHeight-2};
     const landedBesideDock=api.landingBelow(dockAppFocused,airborneAboveDock);
@@ -188,6 +209,12 @@ for (const scale of [.65,1,1.25,1.5]) {
     },barModules);
     const onLeftDockTopRim=api.annotate(leftDockNoApp,{x:30,y:leftDockRect.y-leftDockNoApp.hostHeight-2},'bottom','surface','dock');
     assert.equal(onLeftDockTopRim.grounded,true);
+    assert.equal(onLeftDockTopRim.support.surfaceEdge,'left','surface support preserves attached surfaceEdge');
+    const leftDockShrinkingNarrow=api.fromParticipants({...baseCfg,excludeKeys:[]},{
+        dock:{surfaceSettled:false,geometry:{edge:'left',progress:.15,surface:{x:0,y:300,width:24,height:400}}}
+    },barModules);
+    const offShrinkingLeftDockTop=api.ride(leftDockShrinkingNarrow,onLeftDockTopRim,onLeftDockTopRim);
+    assert.equal(offShrinkingLeftDockTop.qualified,true);assert.equal(offShrinkingLeftDockTop.edge,'left');assert.equal(offShrinkingLeftDockTop.key,'left');
     const leftDockAppFocused=api.fromParticipants(baseCfg,{
         dock:{surfaceSettled:true,geometry:{edge:'left',progress:1,surface:leftDockRect}}
     },barModules);
@@ -281,6 +308,35 @@ for (const scale of [.65,1,1.25,1.5]) {
     const zeroAround=api.contourStep(zeroInsetScene,onZeroCava.support.contourIndex,180);
     assert.equal(zeroAround.qualified,true);assert.equal(zeroAround.grounded,true);
     assert.equal(zeroAround.edge,'left','zero-inset corner-wrap contourStep reaches left arm cleanly');
+    // Contour mode: Companion riding closing bottom Dock settles at exact same X on bottom contour; live excluded Dock in contour mode redirects landingBelow beside Dock.
+    const contourDockRect={x:748,y:998,width:424,height:82};
+    const contourBase={
+        width:1920,height:1080,scale:1,hostWidth:112,hostHeight:98,
+        insets:{top:10,right:10,bottom:10,left:10},rimRadius:14,perimeterRadius:28,connectionDepth:18,
+        moduleSurfaces:[
+            {edge:'bottom',cornerWrapArm:true,kind:'cava',surface:{x:-50,y:1032,width:220,height:98},radius:18,depth:48,along:0,span:170}
+        ],
+        detachedModules:[]
+    };
+    const contourDockOpen=api.fromParticipants({...contourBase,excludeKeys:[]},{
+        dock:{surfaceSettled:true,geometry:{edge:'bottom',progress:1,surface:contourDockRect}}
+    },[]);
+    const onContourDock=api.annotate(contourDockOpen,{x:904,y:contourDockRect.y-contourBase.hostHeight-2},'bottom','surface','dock');
+    assert.equal(onContourDock.grounded,true);assert.equal(onContourDock.key,'dock');
+    const contourDockClosed=api.fromParticipants({...contourBase,excludeKeys:[]},{
+        dock:{surfaceSettled:false,geometry:null,restingRecord:{edge:'bottom',surface:contourDockRect}}
+    },[]);
+    const contourSettled=api.ride(contourDockClosed,onContourDock,onContourDock);
+    assert.equal(contourSettled.qualified,true);assert.equal(contourSettled.key,'bottom');assert.equal(contourSettled.grounded,true);
+    assert.ok(Math.abs(contourSettled.x-onContourDock.x)<=12,'contour closing-Dock settle stays at same X on bottom rim');
+    const contourDockExcluded=api.fromParticipants({...contourBase,excludeKeys:['dock']},{
+        dock:{surfaceSettled:true,geometry:{edge:'bottom',progress:1,surface:contourDockRect}}
+    },[]);
+    const contourAirAboveDock={x:904,y:contourDockRect.y-contourBase.hostHeight-16};
+    const contourLanded=api.landingBelow(contourDockExcluded,contourAirAboveDock);
+    assert.equal(contourLanded.qualified,true,'contour landingBelow above live excluded Dock qualifies');
+    assert.equal(contourLanded.key,'bottom');assert.equal(contourLanded.grounded,true);
+    assert.ok(contourLanded.x+contourBase.hostWidth<=contourDockRect.x||contourLanded.x>=contourDockRect.x+contourDockRect.width,'contour landingBelow lands beside live excluded Dock');
 }
 const plain=v=>JSON.parse(JSON.stringify(v));
 assert.deepEqual(plain(attention.resolve(true,1,0,true,-1,0,0,0,'idle')),{x:.82,y:0,source:'travel'});

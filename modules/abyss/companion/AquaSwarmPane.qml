@@ -128,11 +128,27 @@ Item {
     }
 
     property bool swarmPaused: false
+    property bool _destroyed: false
+    Component.onDestruction: _destroyed = true
 
     Component.onCompleted: {
         AquaMind.refreshSwarmState();
     }
 
+    onSwarmStatusChanged: {
+        if (root.swarmStatus === "running" || root.swarmStatus === "idle")
+            root.swarmPaused = false;
+    }
+    onActiveSubTabChanged: {
+        if (root.activeSubTab === "graph")
+            dagCanvas.requestPaint();
+    }
+    Connections {
+        target: AbyssStyle
+        function onAccentChanged(): void {
+            dagCanvas.requestPaint();
+        }
+    }
     onGraphNodesChanged: {
         dagCanvas.requestPaint();
     }
@@ -199,6 +215,7 @@ Item {
 
                     StyledText {
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         text: root.swarmGoal.length > 0 ? root.swarmTitle : "Swarm"
                         elide: Text.ElideRight
                         font.pixelSize: Appearance.font.pixelSize.smaller
@@ -209,7 +226,7 @@ Item {
                     RippleButton {
                         id: pauseResumeSwarmBtn
                         objectName: "aquaSwarmPauseResumeButton"
-                        visible: AquaMind.swarmBusy || root.swarmPaused || root.swarmStatus === "stopped"
+                        visible: !AquaMind.swarmBusy && (root.swarmPaused || root.swarmStatus === "stopped")
                         Layout.preferredWidth: 24
                         Layout.preferredHeight: 24
                         implicitWidth: 24
@@ -292,6 +309,7 @@ Item {
                         colBackground: root.colBoxLayer
                         colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.16)
                         onClicked: {
+                            root.swarmPaused = false;
                             root.selectedNodeId = "coordinator";
                             AquaMind.clearSwarm();
                         }
@@ -339,6 +357,7 @@ Item {
                                 objectName: modelData.obj
                                 readonly property bool active: root.activeSubTab === modelData.key
                                 Layout.fillWidth: true
+                                Layout.minimumWidth: 0
                                 Layout.fillHeight: true
                                 implicitHeight: 22
                                 implicitWidth: subTabInner.implicitWidth + 10
@@ -482,7 +501,14 @@ Item {
                     spacing: 6
                     boundsBehavior: Flickable.StopAtBounds
                     model: root.boardItems
-                    onCountChanged: Qt.callLater(() => boardListView.positionViewAtEnd())
+                    onCountChanged: {
+                        if (boardListView.atYEnd || boardListView.contentHeight <= boardListView.height) {
+                            Qt.callLater(() => {
+                                if (!root._destroyed && boardListView)
+                                    boardListView.positionViewAtEnd();
+                            });
+                        }
+                    }
 
                     delegate: Rectangle {
                         id: postCard
@@ -533,6 +559,7 @@ Item {
                                     color: Appearance.colors.colSubtext
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
                                 }
 
                                 Rectangle {
@@ -630,6 +657,7 @@ Item {
                                 color: Appearance.colors.colSubtext
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
+                                Layout.minimumWidth: 0
                             }
 
                             Rectangle {
@@ -981,6 +1009,7 @@ Item {
                                 }
                                 StyledText {
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
                                     text: String(dagNodeCard.modelData?.label ?? "")
                                     elide: Text.ElideRight
                                     font.pixelSize: Appearance.font.pixelSize.smallest - 1
@@ -1043,6 +1072,7 @@ Item {
                         }
                         StyledText {
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             text: String(root.selectedNodeObj?.title ?? "") + " · " + (root.selectedNodeObj?.readOnly !== false ? "Read-Only" : "Read-Write")
                             elide: Text.ElideRight
                             font.pixelSize: Appearance.font.pixelSize.smallest

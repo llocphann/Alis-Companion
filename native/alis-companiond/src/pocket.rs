@@ -511,10 +511,10 @@ fn connect(create: bool) -> Result<Option<SqliteDb>, PocketError> {
 
     for suffix in ["-journal", "-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{}{}", target.to_string_lossy(), suffix));
-        if let Ok(side) = fs::symlink_metadata(&sidecar) {
-            if (side.mode() & S_IFMT) != S_IFREG || side.uid() != uid || side.nlink() != 1 {
-                return Err(PocketError("unsafe_store"));
-            }
+        if let Ok(side) = fs::symlink_metadata(&sidecar)
+            && ((side.mode() & S_IFMT) != S_IFREG || side.uid() != uid || side.nlink() != 1)
+        {
+            return Err(PocketError("unsafe_store"));
         }
     }
 
@@ -821,10 +821,10 @@ pub fn dispatch(request: &Value) -> Result<Value, PocketError> {
             .get("id")
             .and_then(|v| is_valid_int(v, 1))
             .ok_or(PocketError("invalid_request"))?;
-    } else if action == "clear" {
-        if obj.get("confirmed") != Some(&Value::Bool(true)) {
-            return Err(PocketError("explicit_consent_required"));
-        }
+    } else if action == "clear"
+        && obj.get("confirmed") != Some(&Value::Bool(true))
+    {
+        return Err(PocketError("explicit_consent_required"));
     }
 
     let db = connect(action == "add")?;

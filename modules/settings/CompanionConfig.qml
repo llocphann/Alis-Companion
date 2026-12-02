@@ -11,12 +11,15 @@ import qs.modules.common.widgets
 import "../abyss/companion"
 import qs.modules.abyss.looks
 import "../abyss/companion/AquaPreferences.js" as Preferences
+import "../abyss/companion/CompanionCast.js" as Cast
 
 ContentPage {
     id: root
     settingsPageIndex: 37
     settingsPageName: Translation.tr("Companion")
     property string activeSection: "overview"
+    property bool _destroyed: false
+    Component.onDestruction: _destroyed = true
     readonly property bool isOverviewTab: activeSection !== "ai"
     function activateSettingsSearchSection(section: string): bool {
         const label = String(section ?? "").toLowerCase();
@@ -315,7 +318,7 @@ ContentPage {
             anchors.centerIn: parent
             text: iconBtn.iconName
             iconSize: 18
-            color: iconBtn.enabled ? SettingsMaterialPreset.textColor : SettingsMaterialPreset.secondaryTextColor
+            color: iconBtn.toggled ? SettingsMaterialPreset.pillSelectedTextColor : (iconBtn.enabled ? SettingsMaterialPreset.textColor : SettingsMaterialPreset.secondaryTextColor)
         }
         StyledToolTip {
             text: iconBtn.tooltipText
@@ -541,6 +544,18 @@ ContentPage {
                                 nearbyInteraction: previewHover.hovered || preview.hovered || root.previewMotion !== "" || root.previewExpression === "thinking"
                                 renderQuality: AbyssRenderPolicy.aquaQuality
                                 translucency: root.preferences.translucency
+                                equippedAccessory: AquaGamification.equippedAccessory
+                                equippedClothes: String(AquaGamification.equippedClothes ?? "none")
+                                equippedAura: AquaGamification.equippedAura
+                                equippedEffect: String(AquaGamification.equippedEffect ?? "none")
+                                equippedBehavior: String(AquaGamification.equippedBehavior ?? "none")
+                                celebrationSeq: AquaGamification.celebrationSeq
+                                celebrationKind: AquaGamification.celebrationKind
+                                trickSeq: AquaGamification.trickSeq
+                                trickKind: AquaGamification.trickKind
+                                actionSeq: Number(AquaGamification.actionSeq ?? 0)
+                                actionId: String(AquaGamification.actionId ?? "")
+                                onPetted: ch => AquaGamification.recordPet(ch)
                             }
                         }
                         ColumnLayout {
@@ -556,7 +571,7 @@ ContentPage {
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0
                                     elide: Text.ElideRight
-                                    text: root.preferences.character === "octo" ? "Octo" : "Aqua"
+                                    text: Cast.meta(root.preferences.character).name
                                     font.pixelSize: 20
                                     font.weight: Font.DemiBold
                                 }
@@ -571,7 +586,7 @@ ContentPage {
                             StyledText {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                text: Translation.tr("A little liquid companion for your desktop.")
+                                text: Cast.meta(root.preferences.character).summary
                                 font.pixelSize: Appearance.font.pixelSize.smaller
                                 color: Appearance.colors.colSubtext
                                 wrapMode: Text.WordWrap
@@ -598,6 +613,60 @@ ContentPage {
                                     onSelected: value => root.previewMotion = value
                                 }
                             }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                RippleButton {
+                                    id: playTrickBtn
+                                    objectName: "companionPlayTrickBtn"
+                                    implicitHeight: 30
+                                    implicitWidth: trickBtnRow.implicitWidth + 18
+                                    buttonRadius: 9
+                                    colBackground: SettingsMaterialPreset.controlSurface
+                                    colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                                    onClicked: {
+                                        const trick = AquaGamification.triggerTrick(root.preferences.character)
+                                        preview.triggerTrick(trick)
+                                        if (typeof AlisCompanion !== "undefined" && AlisCompanion?.trick)
+                                            AlisCompanion.trick(root.preferences.character)
+                                    }
+                                    contentItem: Item {
+                                        implicitWidth: trickBtnRow.implicitWidth
+                                        implicitHeight: trickBtnRow.implicitHeight
+                                        Row {
+                                            id: trickBtnRow
+                                            anchors.centerIn: parent
+                                            spacing: 5
+                                            MaterialSymbol { anchors.verticalCenter: parent.verticalCenter; text: "auto_awesome"; iconSize: 15; color: Appearance.colors.colPrimary }
+                                            StyledText { anchors.verticalCenter: parent.verticalCenter; text: Translation.tr("Play Trick") + " · " + Cast.meta(root.preferences.character).signatureLabel; font.pixelSize: Appearance.font.pixelSize.smaller }
+                                        }
+                                    }
+                                }
+                                RippleButton {
+                                    id: previewTurnBtn
+                                    objectName: "companionPreviewTurnBtn"
+                                    implicitHeight: 30
+                                    implicitWidth: turnBtnRow.implicitWidth + 18
+                                    buttonRadius: 9
+                                    colBackground: SettingsMaterialPreset.controlSurface
+                                    colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                                    onClicked: {
+                                        if (typeof AlisCompanion !== "undefined" && AlisCompanion?.previewTurn)
+                                            AlisCompanion.previewTurn()
+                                    }
+                                    contentItem: Item {
+                                        implicitWidth: turnBtnRow.implicitWidth
+                                        implicitHeight: turnBtnRow.implicitHeight
+                                        Row {
+                                            id: turnBtnRow
+                                            anchors.centerIn: parent
+                                            spacing: 5
+                                            MaterialSymbol { anchors.verticalCenter: parent.verticalCenter; text: "swap_horiz"; iconSize: 15; color: Appearance.colors.colPrimary }
+                                            StyledText { anchors.verticalCenter: parent.verticalCenter; text: Translation.tr("Preview Take-Turns"); font.pixelSize: Appearance.font.pixelSize.smaller }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -607,16 +676,7 @@ ContentPage {
                     CompactChoice {
                         objectName: "companionCharacter"
                         label: Translation.tr("Companion")
-                        options: [
-                            {
-                                displayName: "Aqua",
-                                value: "aqua"
-                            },
-                            {
-                                displayName: "Octo",
-                                value: "octo"
-                            }
-                        ]
+                        options: Cast.optionsList()
                         currentValue: root.preferences.character
                         onSelected: value => root.setPreference("character", value)
                     }
@@ -634,7 +694,7 @@ ContentPage {
                             objectName: "companionAlternate"
                             buttonIcon: "swap_horiz"
                             text: Translation.tr("Take turns on the desktop")
-                            tooltipText: "Alternate between Aqua and Octo across desktop visits."
+                            tooltipText: "Alternate across all marine companions during desktop visits."
                             checked: root.preferences.alternateCompanions
                             onToggledByUser: checked => root.setPreference("alternateCompanions", checked)
                         }
@@ -731,16 +791,16 @@ ContentPage {
                             icon: "open_in_full"
                             text: Translation.tr("Companion size")
                             description: Translation.tr("Keep your companion small or give it a little more room.")
-                            from: 65
-                            to: 150
+                            from: 50
+                            to: 125
                             stepSize: 1
                             value: Math.round(root.preferences.size * 100)
                             displayValue: Math.round(liveValue) + "%"
                             presets: [
+                                { label: "50%", value: 50 },
                                 { label: "75%", value: 75 },
                                 { label: "100%", value: 100 },
-                                { label: "125%", value: 125 },
-                                { label: "150%", value: 150 }
+                                { label: "125%", value: 125 }
                             ]
                             onMoved: nextValue => root.setPreference("size", Math.round(nextValue) / 100.0)
                         }
@@ -927,6 +987,18 @@ ContentPage {
                             currentValue: root.preferences.appearanceFrequency
                             onSelected: value => root.setPreference("appearanceFrequency", value)
                         }
+                        CompactChoice {
+                            objectName: "companionAmbientLiveliness"
+                            label: Translation.tr("Ambient liveliness")
+                            description: Translation.tr("Controls how often Companion performs idle props and micro-reactions.")
+                            options: [
+                                { displayName: Translation.tr("Quiet"), value: "quiet" },
+                                { displayName: Translation.tr("Balanced"), value: "balanced" },
+                                { displayName: Translation.tr("Lively"), value: "lively" }
+                            ]
+                            currentValue: root.preferences.ambientLiveliness
+                            onSelected: value => root.setPreference("ambientLiveliness", value)
+                        }
                     }
 
                     SettingsDivider {}
@@ -975,12 +1047,12 @@ ContentPage {
                             onToggledByUser: checked => root.setPreference("ambientBatteryEnabled", checked)
                         }
                         CompactToggle {
-                            objectName: "companionOverviewCloudOptIn"
-                            buttonIcon: "cloud"
-                            text: Translation.tr("Allow cloud models")
-                            tooltipText: "Keep off to restrict Companion strictly to verified local models."
-                            checked: !AquaMind.localOnly
-                            onToggledByUser: checked => Config.setNestedValue("abyss.companionMind.localOnly", !checked)
+                            objectName: "companionSoundEffects"
+                            buttonIcon: "volume_up"
+                            text: Translation.tr("Companion earcons")
+                            tooltipText: "Play subtle audio chimes during ambient reactions and voice states."
+                            checked: root.preferences.soundEnabled
+                            onToggledByUser: checked => root.setPreference("soundEnabled", checked)
                         }
                         CompactToggle {
                             objectName: "companionVoiceAutoSend"
@@ -1031,9 +1103,9 @@ ContentPage {
                                     anchors.rightMargin: 10
                                     spacing: 6
                                     MaterialSymbol {
-                                        text: AquaMind.offlineSttReady ? "mic" : "mic_off"
+                                        text: (AquaMind.offlineSttReady || AquaMind.cloudSttAvailable) ? "mic" : "mic_off"
                                         iconSize: 16
-                                        color: AquaMind.offlineSttReady ? Appearance.colors.colPrimary : SettingsMaterialPreset.secondaryTextColor
+                                        color: (AquaMind.offlineSttReady || AquaMind.cloudSttAvailable) ? Appearance.colors.colPrimary : Appearance.colors.colError
                                     }
                                     StyledText {
                                         Layout.fillWidth: true
@@ -1041,12 +1113,17 @@ ContentPage {
                                         wrapMode: Text.WordWrap
                                         font.pixelSize: Appearance.font.pixelSize.smaller
                                         color: SettingsMaterialPreset.textColor
-                                        text: (
-                                            "Offline STT: "
-                                            + (AquaMind.offlineSttReady ? AquaMind.offlineSttBackend : "unavailable")
-                                            + " · TTS: "
-                                            + (AquaMind.ttsReady ? ("ready (" + (AquaMind.localOnly ? "local offline" : "cloud/local") + ")") : "missing")
-                                        )
+                                        text: {
+                                            const sttState = AquaMind.offlineSttReady
+                                                ? ("offline (" + AquaMind.offlineSttBackend + ")")
+                                                : (AquaMind.cloudSttAvailable
+                                                    ? "cloud"
+                                                    : (AquaMind.cloudSttBlockedByLocalOnly ? "blocked (local-only)" : "unavailable"));
+                                            const ttsState = AquaMind.ttsReady
+                                                ? ("ready (" + (AquaMind.voiceLocalOnly ? "local offline" : "cloud/local") + ")")
+                                                : "missing";
+                                            return "STT: " + sttState + " · TTS: " + ttsState;
+                                        }
                                     }
                                 }
                             }
@@ -1158,12 +1235,39 @@ ContentPage {
                     }
 
                     StyledText {
-                        visible: !AquaMind.offlineSttReady
+                        visible: !AquaMind.offlineSttReady && !AquaMind.cloudSttAvailable
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                         font.pixelSize: Appearance.font.pixelSize.smallest
-                        color: SettingsMaterialPreset.secondaryTextColor
-                        text: "Hint: Install whisper-cli + a .ggml model, openai-whisper (Python), or enter a Local STT HTTP endpoint URL above."
+                        color: AquaMind.cloudSttBlockedByLocalOnly ? Appearance.colors.colError : SettingsMaterialPreset.secondaryTextColor
+                        text: AquaMind.voiceInstallHint || "Hint: Install whisper-cli + a .ggml model, enter a Local STT HTTP endpoint URL above, or enable Allow cloud voice (STT/TTS) below."
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        CompactToggle {
+                            objectName: "companionContinuousVoice"
+                            Layout.fillWidth: true
+                            buttonIcon: "hearing"
+                            text: Translation.tr("Continuous voice follow-up")
+                            tooltipText: "Automatically listen for a follow-up voice prompt after Companion finishes speaking (opt-in)."
+                            checked: AquaMind.continuousVoice
+                            onToggledByUser: checked => Config.setNestedValue("abyss.companionMind.continuousVoice", checked)
+                        }
+                        CompactToggle {
+                            objectName: "companionAllowCloudVoice"
+                            Layout.fillWidth: true
+                            buttonIcon: "cloud_queue"
+                            text: Translation.tr("Allow cloud voice (STT/TTS)")
+                            tooltipText: "Allow Gemini/Groq/OpenAI speech-to-text and Edge Neural TTS even while Local-only chat is enabled."
+                            checked: AquaMind.allowCloudVoice
+                            onToggledByUser: checked => {
+                                Config.setNestedValue("abyss.companionMind.allowCloudVoice", checked);
+                                if (AquaMind.liveModelAutoDetectAllowed)
+                                    AquaMind.refreshVoiceStatus();
+                            }
+                        }
                     }
 
                     GridLayout {
@@ -1765,7 +1869,10 @@ ContentPage {
                             onClicked: {
                                 root.modelAliasExpanded = !root.modelAliasExpanded;
                                 if (root.modelAliasExpanded) {
-                                    Qt.callLater(() => settingsModelAliasInput.forceActiveFocus());
+                                    Qt.callLater(() => {
+                                        if (!root._destroyed && settingsModelAliasInput)
+                                            settingsModelAliasInput.forceActiveFocus();
+                                    });
                                 }
                             }
                         }
@@ -3971,20 +4078,15 @@ ContentPage {
                                 label: ""
                                 description: Translation.tr("Remember for")
                                 comboMinWidth: 102
-                                options: [
-                                    {
-                                        displayName: "Aqua",
-                                        value: "aqua"
-                                    },
-                                    {
-                                        displayName: "Octo",
-                                        value: "octo"
-                                    },
+                                options: Cast.ORDER.map(id => ({
+                                    displayName: Cast.displayName(id),
+                                    value: id
+                                })).concat([
                                     {
                                         displayName: Translation.tr("Both"),
                                         value: "shared"
                                     }
-                                ]
+                                ])
                                 currentValue: root.memoryScope
                                 onSelected: value => root.memoryScope = value
                             }

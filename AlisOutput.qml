@@ -10,6 +10,7 @@ import "modules/abyss/companion"
 import "modules/abyss/companion/AquaHostPolicy.js" as AquaHostPolicy
 import "modules/abyss/companion/AquaScene.js" as AquaScene
 import "modules/abyss/companion/AquaPreferences.js" as AquaPreferences
+import "modules/abyss/companion/CompanionCast.js" as Cast
 
 Item {
     id: root
@@ -45,23 +46,26 @@ Item {
     property bool _sceneRebuildQueued: false
     property bool _sceneDirty: false
     property bool _barSurfacePending: false
+    property bool _forceImmediateBarSnapshot: false
     property var _settledModuleSurfaces: []
     property var _settledDetachedModules: []
     property var _settledBarModules: []
+    readonly property bool _companionOnDock: companionPresence.placement?.key === "dock"
+        || companionPresence.placement?.support?.key === "dock"
+    readonly property var _dockParticipant: liquid?.participants?.dock ?? null
     readonly property bool _dockExcludedForScene: (host?.desktopHasApps ?? false)
+        && Boolean(root._dockParticipant?.placementRequest?.open)
+        && !root._companionOnDock
         && (Config.options?.dock?.enable ?? true)
         && (Config.options?.enabledPanels ?? []).includes("abyssDock")
         && (!Array.isArray(Config.options?.dock?.screenList)
             || Config.options.dock.screenList.length === 0
             || Config.options.dock.screenList.includes(host.outputName))
-    readonly property var _dockParticipant: liquid?.participants?.dock ?? null
-    readonly property var _dockRestingForScene: root._dockExcludedForScene
-        ? (root._dockParticipant?.restingRecord ?? null)
-        : null
     onCompanionPermissionChanged: {
         if (!root.companionPermission) {
             barMotionSettleTimer.stop()
             root._barSurfacePending = false
+            root._forceImmediateBarSnapshot = false
             root._sceneRebuildQueued = false
             root._sceneDirty = false
             root._companionSceneState = null
@@ -70,29 +74,67 @@ Item {
         }
     }
     on_DockExcludedForSceneChanged: root._scheduleCompanionSceneRebuild(false)
-    on_DockRestingForSceneChanged: root._scheduleCompanionSceneRebuild(false)
+    function _barRecordVisibleForCompanion(record): bool {
+        if (!record) return false
+        const module = (bar && typeof bar.itemForId === "function" && record.id)
+            ? bar.itemForId(record.id)
+            : null
+        if (module && module.autoHideActive === true)
+            return module.autoHideRevealed === true
+        const effectiveAutoHide = record.autoHide === true
+            || (Boolean(bar?.legacyBarAutoHide) && record.autoHide !== false)
+        if (effectiveAutoHide)
+            return Boolean(bar?.autoHideRevealedById?.[record.id])
+        return true
+    }
     function _snapshotBarGeometry(): void {
         const barVisible = Boolean(bar && bar.visible)
-        root._settledModuleSurfaces = barVisible
-            ? (bar.deformations ?? []).filter(d=>d && d.surface && d.surface.width>0 && d.surface.height>0).map(d=>({
-                edge:d.edge,
-                surface:{x:d.surface.x,y:d.surface.y,width:d.surface.width,height:d.surface.height},
-                radius:Number.isFinite(Number(d.radius)) ? Number(d.radius) : AbyssStyle.neckRadius,
-                depth:Number(d.depth) || 0,
-                along:Number(d.along) || 0,
-                span:Number(d.span) || 0,
-                cornerWrapArm:d.cornerWrapArm===true,
-                kind:String(d.kind ?? "")}))
-            : []
+        const mapSurface = d => ({
+            edge:d.edge,
+            surface:{x:d.surface.x,y:d.surface.y,width:d.surface.width,height:d.surface.height},
+            radius:Number.isFinite(Number(d.radius)) ? Number(d.radius) : AbyssStyle.neckRadius,
+            depth:Number(d.depth) || 0,
+            along:Number(d.along) || 0,
+            span:Number(d.span) || 0,
+            cornerWrapArm:d.cornerWrapArm===true,
+            kind:String(d.kind ?? "")
+        })
+        let nextSurfaces = []
+        if (barVisible) {
+            const ahRevealed = bar?.autoHideRevealedById ?? ({})
+            const rawDeforms = (bar.deformations ?? []).filter(d => d && d.surface && d.surface.width > 0 && d.surface.height > 0
+                && (!d.autoHide || !d.ownerId || Boolean(ahRevealed[d.ownerId])))
+            const fullOwnerIds = ({})
+            for (let i = 0; i < rawDeforms.length; ++i) {
+                const d = rawDeforms[i]
+                if (d.autoHide && d.ownerId && (d.progress === undefined || Number(d.progress) < 0.99))
+                    continue
+                if (d.autoHide && d.ownerId)
+                    fullOwnerIds[d.ownerId] = true
+                nextSurfaces.push(mapSurface(d))
+            }
+            const clearDeforms = bar.clearanceDeformations ?? []
+            for (let i = 0; i < clearDeforms.length; ++i) {
+                const d = clearDeforms[i]
+                if (!d || d.detached === true || d.autoHide !== true || !d.ownerId)
+                    continue
+                if (!Boolean(ahRevealed[d.ownerId]) || fullOwnerIds[d.ownerId])
+                    continue
+                if (d.surface && d.surface.width > 0 && d.surface.height > 0)
+                    nextSurfaces.push(mapSurface(d))
+            }
+        }
+        root._settledModuleSurfaces = nextSurfaces
         root._settledDetachedModules = barVisible
-            ? (bar.layoutRecords ?? []).filter(r=>r && r.detached===true && r.content && r.content.width>0 && r.content.height>0).map(r=>({
+            ? (bar.layoutRecords ?? []).filter(r=>r && r.detached===true && r.content && r.content.width>0 && r.content.height>0 && root._barRecordVisibleForCompanion(r)).map(r=>({
                 edge:r.edge,
                 rect:{x:r.content.x-6,y:r.content.y-6,width:r.content.width+12,height:r.content.height+12},
                 radius:AbyssStyle.neckRadius}))
             : []
         root._settledBarModules = barVisible
             ? (bar.layoutRecords ?? []).map(record=>({
-                edge:record.edge,along:record.along,span:record.span,detached:record.detached===true}))
+                edge:record.edge,along:record.along,span:record.span,detached:record.detached===true,
+                _ahVisible:root._barRecordVisibleForCompanion(record)})).filter(record=>record._ahVisible)
             : []
     }
     function _buildCompanionScene(): var {
@@ -109,10 +151,11 @@ Item {
             excludeKeys:root._dockExcludedForScene ? ["dock"] : []},
             liquid.participants,root._settledBarModules)
     }
-    function _scheduleCompanionSceneRebuild(barGeometryChanged: bool): void {
+    function _scheduleCompanionSceneRebuild(barGeometryChanged: bool, immediate = false): void {
         if (!root.companionPermission) {
             barMotionSettleTimer.stop()
             root._barSurfacePending = false
+            root._forceImmediateBarSnapshot = false
             root._sceneRebuildQueued = false
             root._sceneDirty = false
             root._companionSceneState = null
@@ -120,10 +163,14 @@ Item {
         }
         if (barGeometryChanged) {
             root._barSurfacePending = true
-            if (bar?.motionActive && root._companionSceneState !== null) {
+            if (immediate)
+                root._forceImmediateBarSnapshot = true
+            if (bar?.motionActive && root._companionSceneState !== null && !immediate) {
                 barMotionSettleTimer.restart()
                 return
             }
+            if (bar?.motionActive && immediate)
+                barMotionSettleTimer.restart()
         } else {
             root._sceneDirty = true
         }
@@ -136,13 +183,18 @@ Item {
         root._sceneRebuildQueued = false
         if (!root.companionPermission) {
             root._sceneDirty = false
+            root._forceImmediateBarSnapshot = false
             root._companionSceneState = null
             return
         }
-        if (root._companionSceneState === null || (root._barSurfacePending && !bar?.motionActive)) {
+        if (root._companionSceneState === null || root._forceImmediateBarSnapshot || (root._barSurfacePending && !bar?.motionActive)) {
+            const keepPendingForMotion = root._forceImmediateBarSnapshot && Boolean(bar?.motionActive)
+            root._forceImmediateBarSnapshot = false
             root._snapshotBarGeometry()
-            root._barSurfacePending = false
+            root._barSurfacePending = keepPendingForMotion
             root._sceneDirty = true
+            if (keepPendingForMotion)
+                barMotionSettleTimer.restart()
         } else if (root._barSurfacePending && bar?.motionActive) {
             barMotionSettleTimer.restart()
         }
@@ -195,6 +247,7 @@ Item {
         function onVisibleChanged(): void { root._scheduleCompanionSceneRebuild(true) }
         function onDeformationsChanged(): void { root._scheduleCompanionSceneRebuild(true) }
         function onLayoutRecordsChanged(): void { root._scheduleCompanionSceneRebuild(true) }
+        function onAutoHideRevealedByIdChanged(): void { root._scheduleCompanionSceneRebuild(true, true) }
         function onMotionActiveChanged(): void {
             if (root._barSurfacePending && !bar?.motionActive)
                 barMotionSettleTimer.restart()
@@ -216,10 +269,13 @@ Item {
         if (root.companionPerformanceHeld && (AquaPocket.opened || (companionPresence.hiddenUntil<=Date.now() && companionPresence.requestedReveal>0)))
             root.ensureCompanionPresent()
     })
+    readonly property bool _directorGrounded: companionPresence.grounded
+        && !companion.flying && !companion.moving && !companion.relocating
+        && companion.presentation > 0.99
     readonly property var directorContext: ({enabled:root.companionHostActive,
         dragging:companionPresence.dragging,manualTravel:companionPresence.traveling,
         portalTravel:companionPresence.portalActive,
-        grounded:companionPresence.grounded && !companion.flying && !companion.moving && !companion.relocating && companion.presentation>0.99,
+        grounded:root._directorGrounded,
         controlsVisible:talkCloud.controlsVisible,
         modalOpen:root.companionOccluded || companionCuriosity.busy || AquaPocket.opened || AquaPocket.busy})
     onDirectorContextChanged: if (session && session.companionTargetOutput===host.outputName) {
@@ -280,6 +336,19 @@ Item {
         companionPresence.clearOcclusionState()
         companionPresence.hideImmediately()
         Qt.callLater(companionPresence.synchronize)
+    }
+    function previewCompanionTurn(): bool {
+        root.ensureCompanionPresent(false)
+        return companionTurns.previewTurn()
+    }
+    function triggerCompanionTrick(kind = ""): bool {
+        root.ensureCompanionPresent(false)
+        AquaGamification.triggerTrick(kind || companion.character)
+        return true
+    }
+    function triggerCompanionCelebrate(kind = "confetti"): void {
+        root.ensureCompanionPresent(false)
+        AquaGamification.triggerCelebrate(kind || "confetti")
     }
     function status() {
         const scene=root.companionScene
@@ -359,7 +428,7 @@ Item {
     CompanionTurns {
         id:companionTurns
         presence:companionPresence;actor:companion
-        allowed:root.companionHostActive && companionBridge.ready
+        allowed:root.companionHostActive && companionBridge.ready && !Boolean(session.deepAfkIdle)
         alternating:session.alternatingCompanions
         primaryCharacter:session.selectedCompanion
         interactionHeld:companionPresence.interactionHeld || companionCuriosity.busy
@@ -384,7 +453,11 @@ Item {
         const gestures={clock:"inspect",resources:"inspect",battery:"inspect",
             weather:"inspect",media:"wave",utilButtons:"press"}
         if (bar.visible && panels.includes("abyssPopup")) {
+            const _ahRevealed = bar?.autoHideRevealedById ?? null
+            void _ahRevealed
             for (const record of bar.layoutRecords) {
+                if (!root._barRecordVisibleForCompanion(record))
+                    continue
                 const module=bar.itemForId(record.id)
                 const kind=module?.kind
                 const mature=module?.companionPopup ?? null
@@ -474,13 +547,22 @@ Item {
         adapter: root
         features: root.companionFeatures
         allowed: root.companionHostActive && session.companionPreferences.exploreFeatures
-            && session.companionPreferences.animationsEnabled && AbyssStyle.motionEnabled && !root.companionPerformanceHeld
+            && session.companionPreferences.animationsEnabled && AbyssStyle.motionEnabled && !root.companionPerformanceHeld && !Boolean(session.deepAfkIdle)
         idle: companionBridge.activity==="idle" && companionBridge.visibility==="present"
         eventId: companionBridge.travelId
     }
     property real companionPointerX: 0
     property real companionPointerY: 0
     property bool companionPointerFresh: false
+    function _pointInsideCompanion(scenePt): bool {
+        if (!companion || !companion.visible || !scenePt)
+            return false
+        if (typeof companion.containsScenePoint === "function")
+            return companion.containsScenePoint(scenePt)
+        const localPt = companion.mapFromItem(null, scenePt.x, scenePt.y)
+        return localPt.x >= 0 && localPt.y >= 0
+            && localPt.x <= companion.width && localPt.y <= companion.height
+    }
     Item {
         anchors.fill: parent
         HoverHandler {
@@ -515,7 +597,8 @@ Item {
                         AquaPocket.close()
                     if (AquaMind.contextOpen)
                         AquaMind.dismiss()
-                    companionPresence.nearbyClick(point.scenePosition.x,point.scenePosition.y)
+                    if (!root._pointInsideCompanion(point.scenePosition))
+                        companionPresence.nearbyClick(point.scenePosition.x,point.scenePosition.y)
                 }
             }
         }
@@ -552,6 +635,22 @@ Item {
     AbyssCompanion {
         id: companion
         character:session.companionCharacter
+        equippedAccessory: AquaGamification.equippedAccessory
+        equippedClothes: String(AquaGamification.equippedClothes ?? "none")
+        equippedAura: AquaGamification.equippedAura
+        equippedEffect: String(AquaGamification.equippedEffect ?? "none")
+        equippedBehavior: String(AquaGamification.equippedBehavior ?? "none")
+        celebrationSeq: AquaGamification.celebrationSeq
+        celebrationKind: AquaGamification.celebrationKind
+        trickSeq: AquaGamification.trickSeq
+        trickKind: AquaGamification.trickKind
+        actionSeq: Number(AquaGamification.actionSeq ?? 0)
+        actionId: String(AquaGamification.actionId ?? "")
+        behaviorBlocked: talkCloud.controlsVisible || AquaMind.conversationOpen || AquaPocket.opened
+            || pocketDrop.containsDrag || companionTurns.active || companionCuriosity.busy
+            || companionPresence.dragging || companionPresence.traveling || companionPresence.portalActive
+            || root.companionOccluded || (session.cowork?.active === true) || Boolean(session.deepAfkIdle)
+        onPetted: ch => AquaGamification.recordPet(ch)
         z: 24
         opacity: companionBridge.ready ? 1 : 0
         edge: companionPresence.emergenceEdge
@@ -617,7 +716,8 @@ Item {
         expression: AquaMind.isWorking ? "thinking" : companionBridge.expression
         mood: companionBridge.mood
         activity: AquaMind.isWorking ? "thinking" : companionBridge.activity
-        ambientProp: !root.ambientBlocked && session.companionTargetOutput===host.outputName ? session.companionAmbientProp : ""
+        ambientProp: ((session.previewAmbientProp ?? "").length > 0 || !root.ambientBlocked) && session.companionTargetOutput===host.outputName ? session.companionAmbientProp : ""
+        musicBeatLevel: !root.ambientBlocked && session.companionTargetOutput===host.outputName ? session.companionMusicBeatLevel : 0.0
         coworkPose: !root.ambientBlocked && session.companionTargetOutput===host.outputName ? session.companionCoworkPose : null
         coworkPropVisible: !root.ambientBlocked && session.companionTargetOutput===host.outputName && session.companionCoworkPropVisible
         targetX: companionPresence.targetX+(session.companionScale-1)*implicitWidth/2
@@ -629,15 +729,35 @@ Item {
             py-(session.companionScale-1)*implicitHeight/2)
         onDragEnded: companionPresence.endDrag()
         onActivated: {
+            if (companionPresence.retreating || companionPresence.hiddenUntil > Date.now())
+                return
+            if (companionPresence.registerDirectClick()) {
+                root.pendingChatOpen = false
+                talkCloud.releaseKeyboardFocus()
+                if (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen)
+                    AquaPocket.close()
+                if (AquaMind.conversationOpen || AquaMind.contextOpen || AquaMind.checkInStage.length > 0 || AquaMind.text.length > 0)
+                    AquaMind.dismiss()
+                companionCuriosity.interrupt()
+                companionTurns.cancel()
+                return
+            }
             companionWater.tap()
             companionBridge.sendEvent("click")
             companionCuriosity.interrupt()
+            if (companionPresence.directClickCount >= 2) {
+                root.pendingChatOpen = false
+                return
+            }
             if (!talkCloud.controlsVisible)
                 root.requestCompanionChat()
             else
                 root.ensureCompanionPresent(false)
         }
         onChatRequested: {
+            if (companionPresence.retreating || companionPresence.hiddenUntil > Date.now()
+                    || companionPresence.directClickCount >= 2)
+                return
             companionCuriosity.interrupt()
             root.requestCompanionChat()
         }
@@ -738,7 +858,7 @@ Item {
         y: AquaMind.agentCursorY
         visible: opacity > 0.01
         opacity: (AquaMind.agentCursorVisible && !root.companionOccluded) ? 1.0 : 0.0
-        readonly property color cursorAccent: (session?.companionCharacter ?? companion?.character) === "octo" ? "#fb7185" : "#38bdf8"
+        readonly property color cursorAccent: Cast.cursorAccent(session?.companionCharacter ?? companion?.character)
         readonly property int pulseSeq: AquaMind.agentCursorPulseSeq
         onPulseSeqChanged: {
             cursorRippleAnim.restart();
@@ -877,13 +997,19 @@ Item {
         anchors.centerIn: parent
         anchors.verticalCenterOffset: (topEdge ? -9 : 9) + 3.3 * dropletScale
         z: 1
-        active: host.editorOpen && !!host.edgeEditor?.companionMannequinItem && host.edgeEditor.companionMannequinItem.visible
+        asynchronous: (Quickshell.env("QT_QUICK_BACKEND") !== "software") && status !== Loader.Ready
+        active: host.editorOpen
+            && !!host.edgeEditor?.companionMannequinItem
+            && host.edgeEditor.companionMannequinItem.visible
+            && (host.editStageProgress === undefined || host.editStageProgress >= 0.85 || !AbyssStyle.motionEnabled || Quickshell.env("QT_QUICK_BACKEND") === "software")
         sourceComponent: Component {
             WaterDropletBody {
                 character: session.companionCharacter
                 width: 76; height: 92
                 transformOrigin: Item.Center
                 scale: editorMannequinBody.dropletScale
+                equippedAccessory: AquaGamification.equippedAccessory
+                equippedClothes: String(AquaGamification.equippedClothes ?? "none")
                 motionEnabled: false
                 quietSettled: true
                 effectsEnabled: false
@@ -921,6 +1047,10 @@ Item {
                     width: 76; height: 92
                     scale: 0.05
                     transformOrigin: Item.TopLeft
+                    equippedAccessory: AquaGamification.equippedAccessory
+                    equippedClothes: String(AquaGamification.equippedClothes ?? "none")
+                    equippedAura: AquaGamification.equippedAura
+                    equippedEffect: String(AquaGamification.equippedEffect ?? "none")
                     motionEnabled: false
                     quietSettled: true
                     effectsEnabled: Appearance.effectsEnabled && AbyssRenderPolicy.aquaQuality !== "performance"
@@ -975,15 +1105,20 @@ Item {
     readonly property real companionRimThickness: Math.min(AbyssStyle.perimeterThickness,host.width/2,host.height/2)
     readonly property bool pocketSensorActive: root.companionRimInputActive && pocketDrop.enabled && pocketDrop.expandedZone
     readonly property bool pocketZoneNeeded: root.pocketSensorActive || pocketDrop.containsDrag
-    readonly property int pocketZoneX: root.pocketZoneNeeded ? Math.max(0, Math.round(companion.x + companion.width * 0.5 - pocketDrop.dragRadius)) : 0
-    readonly property int pocketZoneY: root.pocketZoneNeeded ? Math.max(0, Math.round(companion.y + companion.height * 0.5 - pocketDrop.dragRadius)) : 0
-    readonly property int pocketZoneW: root.pocketZoneNeeded ? Math.max(0, Math.min(host.width - pocketZoneX, Math.round(companion.x + companion.width * 0.5 + pocketDrop.dragRadius) - pocketZoneX)) : 0
-    readonly property int pocketZoneH: root.pocketZoneNeeded ? Math.max(0, Math.min(host.height - pocketZoneY, Math.round(companion.y + companion.height * 0.5 + pocketDrop.dragRadius) - pocketZoneY)) : 0
+    readonly property int pocketMaskStep: (root.companionMotionQuantize && !pocketDrop.containsDrag) ? 32 : 1
+    readonly property int pocketCenterX: root.pocketZoneNeeded
+        ? Math.round(root.companionCenterX / root.pocketMaskStep) * root.pocketMaskStep : 0
+    readonly property int pocketCenterY: root.pocketZoneNeeded
+        ? Math.round(root.companionCenterY / root.pocketMaskStep) * root.pocketMaskStep : 0
+    readonly property int pocketZoneX: root.pocketZoneNeeded ? Math.max(0, Math.round(root.pocketCenterX - pocketDrop.dragRadius)) : 0
+    readonly property int pocketZoneY: root.pocketZoneNeeded ? Math.max(0, Math.round(root.pocketCenterY - pocketDrop.dragRadius)) : 0
+    readonly property int pocketZoneW: root.pocketZoneNeeded ? Math.max(0, Math.min(host.width - pocketZoneX, Math.round(root.pocketCenterX + pocketDrop.dragRadius) - pocketZoneX)) : 0
+    readonly property int pocketZoneH: root.pocketZoneNeeded ? Math.max(0, Math.min(host.height - pocketZoneY, Math.round(root.pocketCenterY + pocketDrop.dragRadius) - pocketZoneY)) : 0
     readonly property int pocketMidRadius: Math.round(pocketDrop.dragRadius * 0.55)
-    readonly property int pocketMidX: root.pocketSensorActive ? Math.max(0, Math.round(companion.x + companion.width * 0.5 - pocketMidRadius)) : 0
-    readonly property int pocketMidY: root.pocketSensorActive ? Math.max(0, Math.round(companion.y + companion.height * 0.5 - pocketMidRadius)) : 0
-    readonly property int pocketMidW: root.pocketSensorActive ? Math.max(0, Math.min(host.width - pocketMidX, Math.round(companion.x + companion.width * 0.5 + pocketMidRadius) - pocketMidX)) : 0
-    readonly property int pocketMidH: root.pocketSensorActive ? Math.max(0, Math.min(host.height - pocketMidY, Math.round(companion.y + companion.height * 0.5 + pocketMidRadius) - pocketMidY)) : 0
+    readonly property int pocketMidX: root.pocketSensorActive ? Math.max(0, Math.round(root.pocketCenterX - pocketMidRadius)) : 0
+    readonly property int pocketMidY: root.pocketSensorActive ? Math.max(0, Math.round(root.pocketCenterY - pocketMidRadius)) : 0
+    readonly property int pocketMidW: root.pocketSensorActive ? Math.max(0, Math.min(host.width - pocketMidX, Math.round(root.pocketCenterX + pocketMidRadius) - pocketMidX)) : 0
+    readonly property int pocketMidH: root.pocketSensorActive ? Math.max(0, Math.min(host.height - pocketMidY, Math.round(root.pocketCenterY + pocketMidRadius) - pocketMidY)) : 0
     // Observe Aqua's surrounding water on all four painted rims. The
     // interior desktop retains its existing pass-through/input owners.
     readonly property Region companionRimInputMask: Region {

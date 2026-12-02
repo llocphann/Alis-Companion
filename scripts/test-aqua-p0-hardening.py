@@ -228,7 +228,8 @@ class P0HardeningTestCase(unittest.TestCase):
         ):
             stt_res = desktop_control.voice_stt(audio_path=str(wav))
             self.assertFalse(stt_res.get("ok"))
-            self.assertEqual(stt_res.get("status"), "no_speech_detected")
+            self.assertEqual(stt_res.get("status"), "stt_error")
+            self.assertEqual(stt_res.get("triedBackends"), [])
 
     def test_agent_runtime_guards_reasoning_leak_and_swarm(self) -> None:
         import agent_runtime

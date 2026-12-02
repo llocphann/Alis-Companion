@@ -26,13 +26,17 @@ import urllib.request
 
 from web_tools import build_safe_opener, validate_external_url
 
+try:
+    from process_scope import clean_child_env as _clean_child_env
+except Exception:
+    _clean_child_env = None
+
 MCP_PROTOCOL_VERSION = "2024-11-05"
 _SAFE_ENV_KEYS = (
     "PATH",
     "HOME",
     "USER",
     "LANG",
-    "LC_ALL",
     "XDG_RUNTIME_DIR",
     "XDG_STATE_HOME",
     "XDG_DATA_HOME",
@@ -79,7 +83,8 @@ def resolve_server_command(command: str) -> str:
 
 
 def build_safe_subprocess_env(extra_env: dict | None = None) -> dict[str, str]:
-    env = {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
+    base = _clean_child_env() if callable(_clean_child_env) else os.environ
+    env = {k: base[k] for k in _SAFE_ENV_KEYS if k in base}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     for k, v in (extra_env or {}).items():
         val = str(v)
@@ -155,31 +160,35 @@ class _StdioSession:
         except OSError as exc:
             raise McpTransportError("server_spawn_failed", f"Failed to start MCP server '{self.server_name}': {exc}") from exc
         self.proc = proc
-        if proc.stderr is not None:
-            th = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
-            th.start()
-            self._stderr_thread = th
-        deadline = time.monotonic() + max(1.0, float(timeout_sec))
-        self._req_id += 1
-        init_id = self._req_id
-        self._write_msg({
-            "jsonrpc": "2.0",
-            "id": init_id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "alis-companion", "version": "1.0.0"},
-            },
-        })
-        self._read_reply(init_id, "initialize", deadline)
-        self._write_msg({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-            "params": {},
-        })
-        self.initialized = True
-        self.last_used = time.monotonic()
+        try:
+            if proc.stderr is not None:
+                th = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
+                th.start()
+                self._stderr_thread = th
+            deadline = time.monotonic() + max(1.0, float(timeout_sec))
+            self._req_id += 1
+            init_id = self._req_id
+            self._write_msg({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "alis-companion", "version": "1.0.0"},
+                },
+            })
+            self._read_reply(init_id, "initialize", deadline)
+            self._write_msg({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {},
+            })
+            self.initialized = True
+            self.last_used = time.monotonic()
+        except Exception:
+            self.close()
+            raise
 
     def _write_msg(self, msg: dict) -> None:
         assert self.proc is not None and self.proc.stdin is not None
@@ -321,7 +330,7 @@ _IDLE_TTL_SEC = 120.0
 
 def _pop_idle_locked() -> list[_StdioSession]:
     now = time.monotonic()
-    stale = [k for k, sess in _STDIO_POOL.items() if not sess.is_alive() or (now - sess.last_used) > _IDLE_TTL_SEC]
+    stale = [k for k, sess in _STDIO_POOL.items() if not sess.is_alive() or (now - sess.last_used) >= _IDLE_TTL_SEC]
     popped: list[_StdioSession] = []
     for k in stale:
         sess = _STDIO_POOL.pop(k, None)
@@ -341,6 +350,22 @@ def evict_idle_sessions() -> int:
     for sess in stale_sessions:
         sess.close()
     return len(stale_sessions)
+
+
+def next_eviction_delay_sec() -> float | None:
+    """Seconds until the next pooled stdio session expires, or None if pool is empty."""
+    now = time.monotonic()
+    with _POOL_LOCK:
+        if not _STDIO_POOL:
+            return None
+        soonest: float | None = None
+        for sess in _STDIO_POOL.values():
+            if not sess.is_alive():
+                return 0.0
+            rem = _IDLE_TTL_SEC - (now - sess.last_used)
+            if soonest is None or rem < soonest:
+                soonest = rem
+        return max(0.0, soonest) if soonest is not None else None
 
 
 def close_all_sessions() -> None:

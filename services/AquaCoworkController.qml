@@ -7,10 +7,12 @@ Item {
     property var directorState: null
     property var hostContext: null
     property bool quietSettled: false
+    property bool userIdle: false
     property bool powerSaver: false
     property string powerProfile: "balanced"
+    property bool _syncingContext: false
     property var clock: () => Date.now()
-    property var performanceState: Performance.newState(character === "octo" ? "octo" : "aqua")
+    property var performanceState: Performance.newState(character)
     property bool active: false
     property bool renderProp: false
     property string phase: "none"
@@ -28,7 +30,7 @@ Item {
     function resetCharacter(): void {
         if (performanceState && directorState && performanceState.phase !== "none")
             Performance.yieldNow(performanceState, directorState, "character_changed")
-        performanceState = Performance.newState(character === "octo" ? "octo" : "aqua")
+        performanceState = Performance.newState(character)
         lastActivityMs = clock()
         step()
     }
@@ -104,8 +106,8 @@ Item {
         if (v.active) {
             const blending = Boolean(performanceState.blendFrom) && (now - performanceState.started < 140)
             const settling = performanceState.lostSince >= 0
-            const saverActive = root.powerSaver || root.powerProfile === "power-saver"
-            if (v.phase === "loop" && !blending && !settling && (isConstantClip(performanceState, v.clip) || (saverActive && root.quietSettled))) {
+            if (v.phase === "loop" && !blending && !settling
+                    && (isConstantClip(performanceState, v.clip) || root.userIdle || root.quietSettled)) {
                 const deadline = nextSessionDeadlineMs(directorState, now)
                 if (deadline > 0) {
                     if (tick.interval !== deadline) tick.interval = deadline
@@ -115,7 +117,7 @@ Item {
                 }
             } else {
                 const idleSteadyLoop = v.phase === "loop" && !blending && !settling
-                    && ((root.lastActivityMs > 0 && (now - root.lastActivityMs) >= 15000) || root.quietSettled)
+                    && root.lastActivityMs > 0 && (now - root.lastActivityMs) >= 15000
                 const targetInterval = idleSteadyLoop ? 250 : (v.phase === "loop" ? 50 : 33)
                 if (tick.interval !== targetInterval) tick.interval = targetInterval
                 if (!tick.running) tick.start()
@@ -123,6 +125,13 @@ Item {
         } else {
             tick.stop()
         }
+    }
+    function syncContext(nextDirectorState, nextHostContext): void {
+        _syncingContext = true
+        directorState = nextDirectorState
+        hostContext = nextHostContext
+        _syncingContext = false
+        step()
     }
     function triggerCue(kind): bool {
         if (!performanceState || !directorState) return false
@@ -134,9 +143,10 @@ Item {
     }
 
     onCharacterChanged: resetCharacter()
-    onHostContextChanged: step()
-    onDirectorStateChanged: step()
+    onHostContextChanged: if (!_syncingContext) step()
+    onDirectorStateChanged: if (!_syncingContext) step()
     onQuietSettledChanged: if (active) step()
+    onUserIdleChanged: if (active) step()
     Timer {
         id: tick
         interval: 33

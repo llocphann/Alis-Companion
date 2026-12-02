@@ -26,20 +26,22 @@ function performance(reason,focus) {
         return {activity:"coffee",prop:"coffee",gesture:"reach",expression:"happy",ttlMs:3600}
     if(reason==="quiet_thought")
         return {activity:"quiet_thought",prop:focus==="focus" ? "book" : "thought",gesture:"inspect",expression:"thinking",ttlMs:2600}
+    if(reason==="research")
+        return {activity:"research",prop:"magnifying_glass",gesture:"inspect",expression:"thinking",ttlMs:2800}
     if(reason==="result_success")
         return {activity:"celebrate",prop:"",gesture:"delight",expression:"happy",ttlMs:2400}
     if(reason==="result_failure")
         return {activity:"alert",prop:"",gesture:"startle",expression:"alert",ttlMs:2000}
     if(reason==="battery_low")
-        return {activity:"alert",prop:"",gesture:"",expression:"alert",ttlMs:2000}
+        return {activity:"alert",prop:"moon",gesture:"",expression:"alert",ttlMs:2000}
     if(reason==="charging_after_low")
-        return {activity:"relief",prop:"",gesture:"wave",expression:"happy",ttlMs:2000}
+        return {activity:"relief",prop:"sparkle",gesture:"wave",expression:"happy",ttlMs:2000}
     if(reason==="playback_started")
-        return {activity:"listen",prop:"",gesture:"wave",expression:"happy",ttlMs:2000}
+        return {activity:"listen",prop:"headphones",gesture:"wave",expression:"happy",ttlMs:2600}
     return {activity:"none",prop:"",gesture:"",expression:"idle",ttlMs:0}
 }
 function revoke(state) {state.baseline=null}
-function observe(state,input,allowed,now) {
+function observe(state,input,allowed,now,cooldownMs) {
     if(!validTime(now) || now<state.lastClock) {
         state.baseline=null
         if(validTime(now))state.lastClock=now
@@ -85,7 +87,8 @@ function observe(state,input,allowed,now) {
         expression="thinking";reason="quiet_thought"
     }
     if(!expression)return {eligible:false,reason:reason}
-    if(state.lastReaction>=0 && now-state.lastReaction<COOLDOWN_MS)
+    const effCooldown = (typeof cooldownMs === "number" && cooldownMs >= 0) ? cooldownMs : COOLDOWN_MS
+    if(state.lastReaction>=0 && now-state.lastReaction<effCooldown)
         return {eligible:false,reason:"cooldown"}
     state.lastReaction=now
     return {eligible:true,reason:reason,expression:expression}

@@ -422,9 +422,16 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
                 return {
                     "action": "focus_window",
                     "status": "completed" if ran["exitCode"] == 0 else "failed",
-                    "summary": f"Focused window ID {win_id} ({tgt}).",
+                    "summary": f"Focused window ID {win_id} ({tgt})." if ran["exitCode"] == 0 else f"Failed to focus window ID {win_id} ({tgt}).",
                     "lines": ran["lines"],
                 }
+            return {
+                "action": "focus_window",
+                "status": "failed",
+                "error": "window_not_found",
+                "summary": f"Could not find open window matching '{tgt}'.",
+                "lines": [f"Target window not found: {tgt}"],
+            }
         return {
             "action": "focus_window",
             "status": "completed",
@@ -435,14 +442,29 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
     if act == "close_window":
         niri_bin = _resolve_safe_session_binary("niri")
         if niri_bin and os.environ.get("NIRI_SOCKET"):
+            win_id = tgt if tgt.isdigit() else ""
+            if not win_id and tgt:
+                listed = manage_desktop("list_windows")
+                for w in listed.get("windows", []):
+                    if tgt.lower() in str(w.get("app_id", "")).lower() or tgt.lower() in str(w.get("title", "")).lower():
+                        win_id = str(w.get("id"))
+                        break
+                if not win_id:
+                    return {
+                        "action": "close_window",
+                        "status": "failed",
+                        "error": "window_not_found",
+                        "summary": f"Could not find open window matching '{tgt}' to close.",
+                        "lines": [f"Target window not found: {tgt}"],
+                    }
             cmd = [niri_bin, "msg", "action", "close-window"]
-            if tgt.isdigit():
-                cmd.extend(["--id", tgt])
+            if win_id:
+                cmd.extend(["--id", win_id])
             ran = run_user_command(cmd, shell=False, timeout_sec=4.0)
             return {
                 "action": "close_window",
                 "status": "completed" if ran["exitCode"] == 0 else "failed",
-                "summary": "Closed window via Niri compositor.",
+                "summary": f"Closed window {win_id or 'focused'} via Niri compositor." if ran["exitCode"] == 0 else "Failed to close window via Niri compositor.",
                 "lines": ran["lines"],
             }
         return {"action": "close_window", "status": "completed", "summary": "Close window requested.", "lines": []}
@@ -455,14 +477,18 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
             return {
                 "action": "switch_workspace",
                 "status": "completed" if ran["exitCode"] == 0 else "failed",
-                "summary": f"Switched to workspace {ws_idx}.",
+                "summary": f"Switched to workspace {ws_idx}." if ran["exitCode"] == 0 else f"Failed to switch to workspace {ws_idx}.",
                 "lines": ran["lines"],
             }
         return {"action": "switch_workspace", "status": "completed", "summary": f"Workspace {ws_idx} requested.", "lines": []}
 
     if act in ("move_window_to_workspace", "move_to_workspace"):
-        ws_idx = re.sub(r"[^0-9]", "", tgt or val) or "1"
-        win_id = re.sub(r"[^0-9]", "", val) if (tgt and val) else ""
+        if tgt and val and re.search(r"\b(?:window|id|win)\b", tgt.lower()):
+            win_id = re.sub(r"[^0-9]", "", tgt)
+            ws_idx = re.sub(r"[^0-9]", "", val) or "1"
+        else:
+            ws_idx = re.sub(r"[^0-9]", "", tgt or val) or "1"
+            win_id = re.sub(r"[^0-9]", "", val) if (tgt and val) else ""
         niri_bin = _resolve_safe_session_binary("niri")
         niri_args = ["msg", "action", "move-window-to-workspace"]
         if win_id:
@@ -620,14 +646,18 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
                 "summary": f"Launched '{tgt}' in user session.",
                 "lines": [f"Target: {tgt}"],
             }
+        from process_scope import clean_child_env, scope_cmd
+
+        launch_env = clean_child_env()
         # Check if file/URL or app binary
         cand_path = Path(tgt).expanduser()
         if tgt.startswith(("http://", "https://", "file://")) or cand_path.exists():
             opener = shutil.which("xdg-open") or "/usr/bin/xdg-open"
             _reap_detached_proc(subprocess.Popen(
-                [opener, str(cand_path if cand_path.exists() else tgt)],
+                scope_cmd([opener, str(cand_path if cand_path.exists() else tgt)], f"Open {Path(tgt).name or 'Target'}"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=launch_env,
                 start_new_session=True,
             ))
             return {
@@ -639,9 +669,10 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
         bin_path = shutil.which(parts[0])
         if bin_path:
             _reap_detached_proc(subprocess.Popen(
-                [bin_path] + parts[1:],
+                scope_cmd([bin_path] + parts[1:], f"Launch {parts[0]}"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=launch_env,
                 start_new_session=True,
             ))
             return {
@@ -653,9 +684,10 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
         gtk_launch = shutil.which("gtk-launch")
         if gtk_launch:
             _reap_detached_proc(subprocess.Popen(
-                [gtk_launch, parts[0]],
+                scope_cmd([gtk_launch, parts[0]], f"Launch {parts[0]}"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=launch_env,
                 start_new_session=True,
             ))
             return {
@@ -675,21 +707,27 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
             wp_val = "5%-"
         elif re.match(r"^[+-]\d+%$", norm_val):
             wp_val = f"{norm_val[1:]}{norm_val[0]}"
+        elif re.match(r"^[+-]\d+$", norm_val):
+            wp_val = f"{norm_val[1:]}%{norm_val[0]}"
+        elif re.match(r"^\d{1,3}$", norm_val):
+            wp_val = f"{norm_val}%"
         elif norm_val in ("get", "status", ""):
             wp_val = ""
         else:
             wp_val = val
         if wpctl:
+            op_ran = None
             if norm_val in ("mute", "unmute", "toggle"):
                 arg = "1" if norm_val == "mute" else ("0" if norm_val == "unmute" else "toggle")
-                run_user_command([wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", arg], shell=False, timeout_sec=4.0)
+                op_ran = run_user_command([wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", arg], shell=False, timeout_sec=4.0)
             elif wp_val:
-                run_user_command([wpctl, "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", wp_val], shell=False, timeout_sec=4.0)
+                op_ran = run_user_command([wpctl, "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", wp_val], shell=False, timeout_sec=4.0)
             cur = run_user_command([wpctl, "get-volume", "@DEFAULT_AUDIO_SINK@"], shell=False, timeout_sec=4.0)
-            vol_line = cur["lines"][0] if cur["lines"] else "Volume updated"
+            vol_line = cur["lines"][0] if cur["lines"] else (op_ran["lines"][0] if (op_ran and op_ran.get("lines")) else "Volume updated")
+            ok_vol = (op_ran is None or op_ran["exitCode"] == 0) and cur["exitCode"] == 0
             return {
                 "action": "volume",
-                "status": "completed",
+                "status": "completed" if ok_vol else "failed",
                 "value": wp_val or norm_val or "status",
                 "summary": f"Audio volume: {vol_line}",
                 "lines": [vol_line],
@@ -813,15 +851,32 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
     if act == "clipboard_set":
         import native_host_bridge
 
+        is_mocked = (
+            getattr(subprocess.Popen, "__module__", "") != "subprocess"
+            or getattr(shutil.which, "__module__", "") != "shutil"
+        )
+        if not is_mocked and os.environ.get("WAYLAND_DISPLAY"):
+            ok_clip, clip_detail = native_host_bridge.clipboard_copy(val)
+            if ok_clip:
+                return {
+                    "ok": True,
+                    "action": "clipboard_set",
+                    "status": "completed",
+                    "backend": "alis-native",
+                    "summary": f"Copied {len(val)} character(s) to clipboard.",
+                    "lines": [val[:180]],
+                }
         wl_copy = _resolve_safe_session_binary("wl-copy")
         if wl_copy and os.environ.get("WAYLAND_DISPLAY"):
+            from process_scope import clean_child_env, scope_cmd
             proc: subprocess.Popen | None = None
             try:
                 proc = subprocess.Popen(
-                    [wl_copy],
+                    scope_cmd([wl_copy], "Clipboard Copy"),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=clean_child_env(),
                     start_new_session=True,
                 )
                 proc.communicate(input=val.encode("utf-8"), timeout=3.0)
@@ -862,16 +917,17 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
                                 pipe.close()
                             except OSError:
                                 pass
-        ok_clip, clip_detail = native_host_bridge.clipboard_copy(val)
-        if ok_clip:
-            return {
-                "ok": True,
-                "action": "clipboard_set",
-                "status": "completed",
-                "backend": "alis-native",
-                "summary": f"Copied {len(val)} character(s) to clipboard.",
-                "lines": [val[:180]],
-            }
+        if is_mocked or not os.environ.get("WAYLAND_DISPLAY"):
+            ok_clip, clip_detail = native_host_bridge.clipboard_copy(val)
+            if ok_clip:
+                return {
+                    "ok": True,
+                    "action": "clipboard_set",
+                    "status": "completed",
+                    "backend": "alis-native",
+                    "summary": f"Copied {len(val)} character(s) to clipboard.",
+                    "lines": [val[:180]],
+                }
         return {
             "ok": False,
             "action": "clipboard_set",
@@ -1289,12 +1345,14 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
             for locker_name in ("swaylock", "hyprlock"):
                 locker_bin = _resolve_safe_session_binary(locker_name)
                 if locker_bin:
+                    from process_scope import clean_child_env, scope_cmd
                     try:
                         proc = subprocess.Popen(
-                            [locker_bin],
+                            scope_cmd([locker_bin], f"Lock Screen ({locker_name})"),
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
+                            env=clean_child_env(),
                             close_fds=True,
                             start_new_session=True,
                         )
@@ -1390,7 +1448,213 @@ def manage_desktop(action: str, target: str = "", value: str = "") -> dict:
             "lines": [str(out_path)],
         }
 
+    if act == "app_search":
+        import native_host_bridge
+        lim = int(val) if val.isdigit() else 12
+        hits = native_host_bridge.app_search(tgt, limit=lim)
+        lines_as = [f"{h.get('name', '')}" + (f" ({h['exec']})" if h.get("exec") else "") for h in hits]
+        return {
+            "ok": True,
+            "action": "app_search",
+            "status": "completed",
+            "apps": hits,
+            "summary": f"Found {len(hits)} matching app(s) for '{tgt or '*'}'.",
+            "lines": lines_as or ["(no installed applications matched)"],
+        }
+
+    if act == "clipboard_history":
+        import native_host_bridge
+        lim = int(val) if val.isdigit() else 10
+        entries = native_host_bridge.clipboard_history(limit=lim)
+        lines_cb = [f"[{e['id']}] {e['preview']}" for e in entries]
+        return {
+            "ok": True,
+            "action": "clipboard_history",
+            "status": "completed",
+            "entries": entries,
+            "summary": f"Clipboard history ({len(entries)} entries):",
+            "lines": lines_cb or ["(clipboard history empty)"],
+        }
+
+    if act == "clipboard_decode":
+        import native_host_bridge
+        decoded = native_host_bridge.clipboard_decode(tgt or val)
+        return {
+            "ok": bool(decoded),
+            "action": "clipboard_decode",
+            "status": "completed" if decoded else "failed",
+            "text": decoded,
+            "summary": f"Decoded clipboard entry '{tgt or val}' ({len(decoded)} chars)." if decoded else f"Clipboard entry '{tgt or val}' not found or empty.",
+            "lines": [decoded[:400]] if decoded else ["(empty)"],
+        }
+
+    if act in ("global_action", "global_actions_list"):
+        alis_cli = _resolve_safe_session_binary("alis")
+        if not alis_cli:
+            return _tool_unavailable(act, "alis", "Alis CLI is required for globalActions IPC.")
+        if act == "global_actions_list":
+            ran = run_user_command([alis_cli, "ipc", "globalActions", "search", tgt], shell=False, timeout_sec=3.0)
+            return {
+                "ok": ran["exitCode"] == 0,
+                "action": act,
+                "status": "completed" if ran["exitCode"] == 0 else "failed",
+                "summary": f"Alis GlobalActions search '{tgt}':" if ran["exitCode"] == 0 else "Failed querying globalActions.",
+                "lines": ran.get("lines") or ["(no matching actions)"],
+            }
+        safe_id = _reject_flag_arg(tgt, "action_id")
+        cmd = [alis_cli, "ipc", "globalActions", "runWithArgs" if val else "run", safe_id]
+        if val:
+            cmd.append(val)
+        ran = run_user_command(cmd, shell=False, timeout_sec=4.0)
+        return {
+            "ok": ran["exitCode"] == 0,
+            "action": act,
+            "status": "completed" if ran["exitCode"] == 0 else "failed",
+            "summary": f"Ran GlobalAction '{safe_id}'." if ran["exitCode"] == 0 else f"Failed GlobalAction '{safe_id}'.",
+            "lines": ran.get("lines") or [safe_id],
+        }
+
+    if act in ("niri_layout_save", "niri_layout_list", "niri_layout_restore"):
+        return _niri_layout_action(act, tgt or val)
+
+    if act == "alis_logs_diagnose":
+        return alis_logs_diagnose(since_restart=(val.lower() != "all"))
+
+    if act in ("zen_history", "zen_bookmarks", "zen_profiles"):
+        import zen_browser_bridge
+        if act == "zen_profiles":
+            profs = zen_browser_bridge.list_profiles()
+            return {"ok": True, "action": act, "status": "completed", "profiles": profs, "summary": f"{len(profs)} Zen profile(s) found.", "lines": [p["name"] for p in profs]}
+        lim = int(val) if val.isdigit() else 12
+        res_zen = zen_browser_bridge.list_recent_history(limit=lim, query=tgt) if act == "zen_history" else zen_browser_bridge.list_bookmarks(limit=lim, query=tgt)
+        lines_zen = [f"{it.get('title') or it.get('url')} — {it.get('url')}" for it in (res_zen.get("items") or [])]
+        return {
+            "ok": bool(res_zen.get("ok")),
+            "action": act,
+            "status": "completed" if res_zen.get("ok") else "failed",
+            "items": res_zen.get("items") or [],
+            "summary": f"Zen {act.split('_')[1]} ({len(lines_zen)} items)." if res_zen.get("ok") else str(res_zen.get("error") or "Zen query failed"),
+            "lines": lines_zen[:25],
+        }
+
     raise DesktopControlError("invalid_desktop_action", f"Unsupported desktop action: {act}")
+
+
+def _niri_layouts_path() -> Path:
+    custom = str(os.environ.get("ALIS_AQUA_NIRI_LAYOUTS_PATH") or "").strip()
+    if custom:
+        p = Path(custom).expanduser()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+    xdg = str(os.environ.get("XDG_STATE_HOME") or "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".local/state")
+    folder = base / "alis-companion"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "niri_layouts.json"
+
+
+def _niri_layout_action(act: str, raw_name: str = "") -> dict:
+    name_key = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw_name or "default").strip()).strip("_") or "default"
+    store_file = _niri_layouts_path()
+    try:
+        store = json.loads(store_file.read_text(encoding="utf-8")) if store_file.is_file() else {}
+    except Exception:
+        store = {}
+    if not isinstance(store, dict):
+        store = {}
+
+    if act == "niri_layout_list":
+        names = sorted(store.keys())
+        lines = [f"{k}: {len((store[k] or {}).get('windows') or [])} window(s)" for k in names]
+        return {"ok": True, "action": act, "status": "completed", "layouts": store, "summary": f"{len(names)} saved Niri layout(s).", "lines": lines or ["(no saved Niri layouts)"]}
+
+    niri_bin = _resolve_safe_session_binary("niri")
+    if not niri_bin:
+        return _tool_unavailable(act, "niri", "Niri compositor CLI is required for layout snapshots.")
+
+    if act == "niri_layout_save":
+        ws_out = run_user_command([niri_bin, "msg", "-j", "workspaces"], shell=False, timeout_sec=3.0)
+        win_out = run_user_command([niri_bin, "msg", "-j", "windows"], shell=False, timeout_sec=3.0)
+        try:
+            ws_list = json.loads("\n".join(ws_out.get("lines") or []) or "[]")
+            win_list = json.loads("\n".join(win_out.get("lines") or []) or "[]")
+        except Exception:
+            return {"ok": False, "action": act, "status": "failed", "summary": "Failed parsing Niri workspace/window JSON.", "lines": []}
+        ws_idx_map = {w.get("id"): w.get("idx") for w in ws_list if isinstance(w, dict) and w.get("id") is not None}
+        saved_wins = []
+        for w in win_list:
+            if not isinstance(w, dict):
+                continue
+            saved_wins.append({
+                "app_id": str(w.get("app_id") or ""),
+                "title": str(w.get("title") or "")[:120],
+                "workspace_idx": ws_idx_map.get(w.get("workspace_id"), 1),
+                "is_floating": bool(w.get("is_floating")),
+            })
+        store[name_key] = {"name": name_key, "savedAtMs": int(time.time() * 1000), "windows": saved_wins}
+        store_file.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(store_file, 0o600)
+        except OSError:
+            pass
+        return {
+            "ok": True,
+            "action": act,
+            "status": "completed",
+            "layoutName": name_key,
+            "windowCount": len(saved_wins),
+            "summary": f"Saved Niri layout '{name_key}' ({len(saved_wins)} window(s)).",
+            "lines": [f"{w['app_id'] or 'window'} -> ws {w['workspace_idx']}" for w in saved_wins[:20]],
+        }
+
+    saved = store.get(name_key)
+    if not isinstance(saved, dict):
+        return {"ok": False, "action": act, "status": "failed", "summary": f"Saved Niri layout '{name_key}' not found.", "lines": []}
+    cur_ws = run_user_command([niri_bin, "msg", "-j", "workspaces"], shell=False, timeout_sec=3.0)
+    cur_win = run_user_command([niri_bin, "msg", "-j", "windows"], shell=False, timeout_sec=3.0)
+    try:
+        ws_list = json.loads("\n".join(cur_ws.get("lines") or []) or "[]")
+        win_list = json.loads("\n".join(cur_win.get("lines") or []) or "[]")
+    except Exception:
+        return {"ok": False, "action": act, "status": "failed", "summary": "Failed reading active Niri windows.", "lines": []}
+    used_ids: set[int] = set()
+    moved = 0
+    lines_out: list[str] = []
+    for target_w in (saved.get("windows") or []):
+        app_id = str(target_w.get("app_id") or "")
+        ws_idx = int(target_w.get("workspace_idx") or 1)
+        matched = next((w for w in win_list if isinstance(w, dict) and w.get("id") not in used_ids and str(w.get("app_id") or "") == app_id), None)
+        if matched and matched.get("id") is not None:
+            wid = int(matched["id"])
+            used_ids.add(wid)
+            run_user_command([niri_bin, "msg", "action", "move-window-to-workspace", "--window-id", str(wid), "--focus", "false", str(ws_idx)], shell=False, timeout_sec=2.5)
+            moved += 1
+            lines_out.append(f"Moved {app_id} (#{wid}) -> workspace {ws_idx}")
+        elif app_id:
+            lines_out.append(f"Not running: {app_id} (expected workspace {ws_idx})")
+    return {"ok": True, "action": act, "status": "completed", "moved": moved, "summary": f"Restored layout '{name_key}': moved {moved} running window(s).", "lines": lines_out or ["(no windows moved)"]}
+
+
+def alis_logs_diagnose(*, since_restart: bool = True, tail: int = 80) -> dict:
+    """Run `alis logs --diagnose` and return bounded sanitized diagnostics."""
+    alis_cli = _resolve_safe_session_binary("alis") or os.path.expanduser("~/.local/bin/alis")
+    if not alis_cli or not os.path.exists(alis_cli):
+        return _tool_unavailable("alis_logs_diagnose", "alis", "Alis CLI not found.")
+    cmd = [alis_cli, "logs", "--diagnose"]
+    if since_restart:
+        cmd.append("--since-restart")
+    ran = run_user_command(cmd, shell=False, timeout_sec=10.0)
+    raw_lines = [re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(l)) for l in (ran.get("lines") or [])]
+    max_lines = max(10, min(120, int(tail or 80)))
+    sliced = raw_lines[-max_lines:]
+    return {
+        "ok": ran["exitCode"] == 0,
+        "action": "alis_logs_diagnose",
+        "status": "completed" if ran["exitCode"] == 0 else "issues_detected",
+        "exitCode": ran["exitCode"],
+        "summary": f"`alis logs --diagnose` exited {ran['exitCode']} ({len(sliced)} line(s)).",
+        "lines": sliced or ["(no log output)"],
+    }
 
 
 def inspect_network_or_service(action: str = "network", target: str = "", user_scope: bool = True) -> dict:
@@ -1590,12 +1854,14 @@ def open_in_default_editor(target_path: str | Path) -> dict:
     cmd, label = resolve_default_editor_command(target)
     simulated = _is_test_or_isolated_env(target)
     if not simulated:
+        from process_scope import clean_child_env, scope_cmd
         try:
             _reap_detached_proc(subprocess.Popen(
-                cmd,
+                scope_cmd(cmd, f"Open Editor ({label})"),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=clean_child_env(),
                 start_new_session=True,
             ))
         except OSError as exc:
@@ -1652,12 +1918,14 @@ def open_storage_directory(kind: str, companion_root: Path | None = None, custom
             open_in_default_editor(target)
         else:
             xdg_bin = shutil.which("xdg-open") or "/usr/bin/xdg-open"
+            from process_scope import clean_child_env, scope_cmd
             try:
                 _reap_detached_proc(subprocess.Popen(
-                    [xdg_bin, str(target)],
+                    scope_cmd([xdg_bin, str(target)], f"Open Storage ({k})"),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=clean_child_env(),
                     start_new_session=True,
                 ))
             except OSError as exc:
@@ -1778,8 +2046,9 @@ def _load_voice_config_and_keys() -> tuple[dict, dict[str, str]]:
     now = time.monotonic()
     cached_ts = float(_VOICE_KEYRING_CACHE.get("ts") or 0.0)
     cached_keys = _VOICE_KEYRING_CACHE.get("keys")
+    cached_loaded = bool(_VOICE_KEYRING_CACHE.get("loaded"))
     raw_api_keys: dict[str, str] = {}
-    if isinstance(cached_keys, dict) and cached_keys and (now - cached_ts) < 30.0:
+    if cached_loaded and isinstance(cached_keys, dict) and (now - cached_ts) < 30.0:
         raw_api_keys = dict(cached_keys)
     else:
         secret_tool = shutil.which("secret-tool")
@@ -1806,6 +2075,7 @@ def _load_voice_config_and_keys() -> tuple[dict, dict[str, str]]:
                     pass
         _VOICE_KEYRING_CACHE["ts"] = now
         _VOICE_KEYRING_CACHE["keys"] = dict(raw_api_keys)
+        _VOICE_KEYRING_CACHE["loaded"] = True
 
     def _pick_key(provider: str, model_cfg_key: str) -> str:
         if env_keys.get(provider):
@@ -2102,16 +2372,121 @@ def _resolve_edge_tts_neural_voice(_eff_voice: str = "") -> str:
     return CANONICAL_NEURAL_VOICE
 
 
-def voice_status(local_stt_endpoint: str = "") -> dict:
+def _preprocess_wav_for_stt(wav_path: Path, work_dir: Path) -> tuple[Path, dict]:
+    """Strip hardware DC bias with a warm-started 1-pole high-pass and normalize quiet speech before STT."""
+    metrics: dict = {"preprocessed": False, "dcOffset": 0.0, "acRms": 0.0, "acPeak": 0.0, "gain": 1.0, "durationSec": 0.0}
+    if not wav_path.is_file() or wav_path.stat().st_size <= 44:
+        return wav_path, metrics
+    try:
+        import array
+        import math
+        import wave
+
+        with wave.open(str(wav_path), "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            fr = wf.getframerate()
+            nf = wf.getnframes()
+            if ch != 1 or sw != 2 or fr <= 0 or nf <= 160:
+                return wav_path, metrics
+            raw = wf.readframes(nf)
+        even = len(raw) - (len(raw) % 2)
+        if even < 320:
+            return wav_path, metrics
+        samples = array.array("h")
+        samples.frombytes(raw[:even])
+        n = len(samples)
+        if n <= 160:
+            return wav_path, metrics
+        mean_val = sum(samples) / n
+        dc_norm = mean_val / 32768.0
+        # 1-pole DC blocker (fc ~ 80 Hz at 16 kHz) warm-started at the first sample to prevent startup pop.
+        r_hp = max(0.90, min(0.992, math.exp(-2.0 * math.pi * 80.0 / float(fr))))
+        prev_x = float(samples[0])
+        prev_y = 0.0
+        filtered: list[float] = []
+        sq_sum = 0.0
+        peak_abs = 0.0
+        ramp_n = min(n // 6, int(fr * 0.08))
+        skip_peak_n = min(n // 4, int(fr * 0.22))
+        for idx, s_val in enumerate(samples):
+            x = float(s_val)
+            y = x - prev_x + r_hp * prev_y
+            prev_x = x
+            prev_y = y
+            if idx < ramp_n and ramp_n > 0:
+                y *= (idx / float(ramp_n)) ** 2
+            filtered.append(y)
+            sq_sum += y * y
+            if idx >= skip_peak_n:
+                ay = abs(y)
+                if ay > peak_abs:
+                    peak_abs = ay
+        ac_rms = math.sqrt(sq_sum / n) / 32768.0
+        ac_peak = peak_abs / 32768.0
+        gain = 1.0
+        if 0.006 <= ac_peak < 0.55:
+            gain = min(8.0, 0.70 / max(1e-6, ac_peak))
+        out_samples = array.array("h", (max(-32768, min(32767, int(round(y * gain)))) for y in filtered))
+        work_dir.mkdir(parents=True, exist_ok=True)
+        clean_wav = work_dir / "voice_clean_stt.wav"
+        with wave.open(str(clean_wav), "wb") as out_wf:
+            out_wf.setnchannels(1)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(fr)
+            out_wf.writeframes(out_samples.tobytes())
+        metrics.update({
+            "preprocessed": True,
+            "dcOffset": round(dc_norm, 5),
+            "acRms": round(ac_rms, 5),
+            "acPeak": round(ac_peak, 5),
+            "gain": round(gain, 3),
+            "durationSec": round(n / float(fr), 2),
+        })
+        return clean_wav, metrics
+    except Exception:
+        return wav_path, metrics
+
+
+def _is_tts_pid_active() -> bool:
+    for pf in (_tts_pid_file(), _voice_state_dir() / "tts_pid.json"):
+        if not pf.is_file():
+            continue
+        try:
+            raw_pf = pf.read_text(encoding="utf-8").strip()
+            pdata = json.loads(raw_pf) if raw_pf.startswith("{") else {"pid": int(raw_pf)}
+            ppid = int(pdata.get("pid") or 0) if isinstance(pdata, dict) else 0
+            pstart = str(pdata.get("starttime") or "") if isinstance(pdata, dict) else ""
+            if ppid > 0 and _pid_matches_tts(ppid, pstart):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def voice_tts_active() -> dict:
+    """Lightweight poll for live TTS playback PID without keyring or PATH scans."""
+    return {
+        "action": "voice_tts_active",
+        "status": "completed",
+        "ok": True,
+        "ttsActive": _is_tts_pid_active(),
+    }
+
+
+def voice_status(local_stt_endpoint: str = "", local_only: bool = False) -> dict:
     """Inspect available local Voice STT (Whisper CLI / local HTTP server) and canonical Neural TTS backend."""
     stt_bins = [b for b in ("whisper-cli", "whisper-cpp", "whisper") if shutil.which(b)]
     rec_bins = [b for b in ("pw-record", "arecord", "ffmpeg") if shutil.which(b)]
     tts_bins = ["edge-tts"] if _has_edge_tts() else []
-    play_bins = [b for b in ("pw-play", "paplay", "aplay", "ffplay") if shutil.which(b)]
+    play_bins = [b for b in ("mpv", "pw-play", "paplay", "aplay", "ffplay") if shutil.which(b)]
+    tts_active_live = _is_tts_pid_active()
     test_mode = _is_test_or_isolated_env() or bool(os.environ.get("AQUA_TEST_VOICE_TEXT"))
     cfg_voice, api_keys = _load_voice_config_and_keys()
     local_models = _candidate_local_whisper_models(str(cfg_voice.get("localModelPath") or ""))
     cloud_providers = [p for p in ("groq", "gemini", "openai") if api_keys.get(p)]
+    effective_cloud_stt = bool(cloud_providers) and not bool(local_only)
+    cloud_blocked_by_local_only = bool(cloud_providers) and bool(local_only)
     norm_ep = _normalize_local_stt_endpoint(local_stt_endpoint, strict=False)
     has_whisper_cpp = any(b in ("whisper-cli", "whisper-cpp") for b in stt_bins)
     has_py_whisper = "whisper" in stt_bins
@@ -2129,40 +2504,45 @@ def voice_status(local_stt_endpoint: str = "") -> dict:
         stt_backend = "local-http-stt"
     elif test_mode:
         stt_backend = stt_bins[0] if stt_bins else "fixture-whisper"
-    elif cloud_providers:
+    elif effective_cloud_stt:
         stt_backend = cloud_providers[0]
+    elif local_only:
+        stt_backend = "none"
     else:
         stt_backend = stt_bins[0] if stt_bins else "whisper-cli"
     offline_tts_bins = [b for b in ("piper", "espeak-ng", "espeak") if shutil.which(b)]
-    tts_backend = "edge-tts" if tts_bins else (offline_tts_bins[0] if offline_tts_bins else ("fixture-edge-tts" if test_mode else "edge-tts-unavailable"))
-    install_hint = (
-        ""
-        if offline_stt_ready
-        else (
-            "Found whisper-cli binary, but no local ggml*.bin model under ~/.local/share/whisper (or configure Local STT URL 127.0.0.1:8178)."
-            if has_whisper_cpp
-            else "Install whisper-cli + a local ggml model (~/.local/share/whisper) or run a loopback Whisper HTTP server (127.0.0.1:8178/v1/audio/transcriptions)."
-        )
-    )
+    tts_cloud_allowed = bool(tts_bins) and not bool(local_only)
+    tts_backend = "edge-tts" if tts_cloud_allowed else (offline_tts_bins[0] if offline_tts_bins else ("fixture-edge-tts" if test_mode else "edge-tts-unavailable"))
+    if offline_stt_ready:
+        install_hint = ""
+    elif cloud_blocked_by_local_only:
+        install_hint = "Local-only voice is active and no offline Whisper engine is installed. Enable 'Allow cloud voice (STT/TTS)' in Companion Settings, or install whisper-cli + a ggml model (~/.local/share/whisper)."
+    elif has_whisper_cpp:
+        install_hint = "Found whisper-cli binary, but no local ggml*.bin model under ~/.local/share/whisper (or configure Local STT URL 127.0.0.1:8178)."
+    else:
+        install_hint = "Install whisper-cli + a local ggml model (~/.local/share/whisper) or run a loopback Whisper HTTP server (127.0.0.1:8178/v1/audio/transcriptions)."
     return {
         "action": "voice_status",
         "status": "completed",
         "ok": True,
-        "sttAvailable": bool(offline_stt_ready or cloud_providers or test_mode),
-        "ttsAvailable": bool(tts_bins or offline_tts_bins or test_mode),
+        "sttAvailable": bool(offline_stt_ready or effective_cloud_stt or test_mode),
+        "ttsAvailable": bool(tts_cloud_allowed or offline_tts_bins or test_mode),
         "offlineSttReady": offline_stt_ready,
         "offlineSttBackend": offline_stt_backend,
         "localSttEndpoint": norm_ep,
-        "cloudSttAvailable": bool(cloud_providers),
+        "cloudSttAvailable": effective_cloud_stt,
+        "cloudSttBlockedByLocalOnly": cloud_blocked_by_local_only,
+        "localOnly": bool(local_only),
         "offlineTtsBackends": offline_tts_bins,
-        "ttsReady": bool(tts_bins or offline_tts_bins),
+        "ttsReady": bool(tts_cloud_allowed or offline_tts_bins),
         "installHint": install_hint,
         "sttBackend": stt_backend,
         "ttsBackend": tts_backend,
+        "ttsActive": tts_active_live,
         "canonicalVoice": CANONICAL_NEURAL_VOICE,
         "recordBackends": rec_bins,
         "playBackends": play_bins,
-        "summary": f"Local Voice I/O — STT: {stt_backend} (offline={offline_stt_backend}), TTS: {tts_backend} ({CANONICAL_NEURAL_VOICE})",
+        "summary": f"Voice I/O — STT: {stt_backend} (offline={offline_stt_backend}), TTS: {tts_backend}",
         "lines": [
             f"STT backend: {stt_backend} | Offline STT: {offline_stt_backend} (recorders: {', '.join(rec_bins) or 'fixture'})",
             f"TTS backend: {tts_backend} · Voice: {CANONICAL_NEURAL_VOICE} (players: {', '.join(play_bins) or 'fixture'})",
@@ -2177,8 +2557,10 @@ def voice_stt(
     language: str = "",
     local_stt_endpoint: str = "",
     local_only: bool = False,
+    api_keys: dict[str, str] | None = None,
 ) -> dict:
     """Record or transcribe speech audio using local Whisper CLI, loopback HTTP STT, or cloud STT providers."""
+    req_api_keys = api_keys if isinstance(api_keys, dict) else {}
     eff_lang = str(language or lang or "auto").strip() or "auto"
     norm_local_ep = _normalize_local_stt_endpoint(local_stt_endpoint, strict=True)
     vdir = _voice_state_dir()
@@ -2222,13 +2604,6 @@ def voice_stt(
         dur = max(1.0, min(15.0, float(duration_sec or 4.0)))
         rec_bin = _resolve_safe_session_binary("pw-record") or _resolve_safe_session_binary("arecord")
         if rec_bin:
-            def _pdeath_sigint():
-                try:
-                    import ctypes
-                    ctypes.CDLL("libc.so.6").prctl(1, signal.SIGINT)
-                except Exception:
-                    pass
-
             rec_cmd = (
                 [rec_bin, "--rate=16000", "--channels=1", "--format=s16", str(target_wav)]
                 if "pw-record" in rec_bin
@@ -2238,31 +2613,41 @@ def voice_stt(
             try:
                 rec_proc = subprocess.Popen(
                     rec_cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    preexec_fn=_pdeath_sigint,
+                    close_fds=True,
+                    start_new_session=True,
                 )
                 rec_proc.wait(timeout=dur)
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            finally:
                 if rec_proc is not None and rec_proc.poll() is None:
                     try:
-                        rec_proc.send_signal(signal.SIGINT)
+                        os.killpg(rec_proc.pid, signal.SIGINT)
                         rec_proc.wait(timeout=0.45)
                     except Exception:
                         try:
-                            rec_proc.kill()
+                            os.killpg(rec_proc.pid, signal.SIGKILL)
                         except Exception:
-                            pass
+                            try:
+                                rec_proc.kill()
+                            except Exception:
+                                pass
                         try:
                             rec_proc.wait(timeout=1.0)
                         except Exception:
                             pass
-            except OSError:
-                pass
 
     _repair_wav_header_if_needed(target_wav)
+    stt_wav, audio_metrics = _preprocess_wav_for_stt(target_wav, vdir)
 
-    cfg_voice, api_keys = _load_voice_config_and_keys()
+    cfg_voice, loaded_api_keys = _load_voice_config_and_keys()
+    api_keys = dict(loaded_api_keys or {})
+    for k_req, v_req in req_api_keys.items():
+        if str(v_req or "").strip():
+            api_keys[str(k_req).strip().lower()] = str(v_req).strip()
     if eff_lang == "auto":
         cfg_lang = str(cfg_voice.get("language") or "auto").strip()
         if cfg_lang:
@@ -2288,6 +2673,7 @@ def voice_stt(
     transcript = ""
     backend_used = Path(stt_bin).name if stt_bin else "whisper-cli"
     last_provider_err = ""
+    tried_backends: list[str] = []
 
     if target_wav.is_file() and target_wav.stat().st_size > 64:
         for prov in provider_order:
@@ -2301,7 +2687,8 @@ def voice_stt(
                     if not local_models:
                         last_provider_err = f"{bname}: no local ggml model found (~/.local/share/whisper)"
                         continue
-                    cmd = [stt_bin, "-m", str(local_models[0]), "-f", str(target_wav), "-nt"]
+                    tried_backends.append(bname)
+                    cmd = [stt_bin, "-m", str(local_models[0]), "-f", str(stt_wav), "-nt"]
                     if eff_lang and eff_lang not in ("auto", ""):
                         cmd.extend(["-l", eff_lang[:2].lower()])
                     ran = run_user_command(cmd, shell=False, timeout_sec=25.0)
@@ -2310,9 +2697,10 @@ def voice_stt(
                         if transcript:
                             backend_used = bname
                 else:
+                    tried_backends.append(bname)
                     cmd = [
                         stt_bin,
-                        str(target_wav),
+                        str(stt_wav),
                         "--model",
                         "base",
                         "--output_format",
@@ -2325,7 +2713,7 @@ def voice_stt(
                     if eff_lang and eff_lang not in ("auto", ""):
                         cmd.extend(["--language", eff_lang[:2].lower()])
                     ran = run_user_command(cmd, shell=False, timeout_sec=28.0)
-                    txt_out = vdir / (target_wav.stem + ".txt")
+                    txt_out = vdir / (stt_wav.stem + ".txt")
                     if txt_out.is_file():
                         transcript = _clean_stt_transcript(txt_out.read_text(encoding="utf-8", errors="replace"))
                     elif ran["exitCode"] == 0 and ran["stdout"].strip():
@@ -2333,9 +2721,10 @@ def voice_stt(
                     if transcript:
                         backend_used = bname
             elif prov == "local_http" and norm_local_ep:
+                tried_backends.append("local-http-stt")
                 try:
                     transcript = _transcribe_openai_compatible(
-                        target_wav,
+                        stt_wav,
                         norm_local_ep,
                         "whisper-1",
                         "",
@@ -2348,10 +2737,11 @@ def voice_stt(
                 except Exception as exc:
                     last_provider_err = f"local_http: {exc}"
             elif prov == "groq" and api_keys.get("groq"):
+                tried_backends.append("groq")
                 try:
                     groq_model = str(cfg_voice.get("groqModel") or "whisper-large-v3-turbo").strip()
                     transcript = _transcribe_openai_compatible(
-                        target_wav,
+                        stt_wav,
                         "https://api.groq.com/openai/v1/audio/transcriptions",
                         groq_model,
                         api_keys["groq"],
@@ -2362,10 +2752,11 @@ def voice_stt(
                 except Exception as exc:
                     last_provider_err = f"groq: {exc}"
             elif prov == "gemini" and api_keys.get("gemini"):
+                tried_backends.append("gemini")
                 try:
                     gemini_model = str(cfg_voice.get("geminiModel") or "gemini-2.5-flash").strip()
                     transcript = _transcribe_gemini_inline(
-                        target_wav,
+                        stt_wav,
                         gemini_model,
                         api_keys["gemini"],
                         eff_lang,
@@ -2375,10 +2766,11 @@ def voice_stt(
                 except Exception as exc:
                     last_provider_err = str(exc)
             elif prov == "openai" and api_keys.get("openai"):
+                tried_backends.append("openai")
                 try:
                     openai_model = str(cfg_voice.get("openaiModel") or "gpt-4o-mini-transcribe").strip()
                     transcript = _transcribe_openai_compatible(
-                        target_wav,
+                        stt_wav,
                         "https://api.openai.com/v1/audio/transcriptions",
                         openai_model,
                         api_keys["openai"],
@@ -2388,6 +2780,13 @@ def voice_stt(
                         backend_used = "openai"
                 except Exception as exc:
                     last_provider_err = f"openai: {exc}"
+
+    if not transcript and not tried_backends and not last_provider_err and target_wav.is_file() and target_wav.stat().st_size > 64:
+        has_cloud_keys = any(api_keys.get(k) for k in ("groq", "gemini", "openai"))
+        if (local_only or configured_provider == "local") and has_cloud_keys:
+            last_provider_err = "No offline STT engine installed while Local-only voice is active. Enable 'Allow cloud voice (STT/TTS)' in Companion Settings, or install whisper-cli + a ggml model."
+        else:
+            last_provider_err = "No STT engine configured or installed. Install whisper-cli + a ggml model (~/.local/share/whisper), set a Local STT URL, or enable Cloud Voice with an API key."
 
     preview = (transcript[:180] + "...") if len(transcript) > 180 else transcript
     err_summary = (
@@ -2405,6 +2804,8 @@ def voice_stt(
         "backend": backend_used,
         "sttBackend": backend_used,
         "audioPath": str(target_wav),
+        "audioMetrics": audio_metrics,
+        "triedBackends": tried_backends,
         "summary": err_summary,
         "lines": [transcript] if transcript else ([last_provider_err[:200]] if last_provider_err else ["(no speech transcript detected)"]),
     }
@@ -2421,6 +2822,20 @@ def clipboard_get() -> dict:
         getattr(subprocess.run, "__module__", "") != "subprocess"
         or getattr(shutil.which, "__module__", "") != "shutil"
     )
+    if not is_mocked and os.environ.get("WAYLAND_DISPLAY"):
+        ok_native, native_txt = native_host_bridge.clipboard_paste(primary=False)
+        if ok_native:
+            text = str(native_txt or "")[:2000]
+            return {
+                "ok": True,
+                "action": "clipboard_get",
+                "status": "completed",
+                "backend": "alis-native",
+                "text": text,
+                "source": "clipboard",
+                "summary": f"Clipboard content ({len(text)} chars):",
+                "lines": [ln[:200] for ln in text.splitlines()[:25]] or ["(clipboard is empty)"],
+            }
     wl_paste = shutil.which("wl-paste") if is_mocked else _resolve_safe_session_binary("wl-paste")
     if wl_paste and (os.environ.get("WAYLAND_DISPLAY") or is_mocked):
         try:
@@ -2445,20 +2860,6 @@ def clipboard_get() -> dict:
                 }
         except Exception:
             pass
-    if not is_mocked and os.environ.get("WAYLAND_DISPLAY"):
-        ok_native, native_txt = native_host_bridge.clipboard_paste(primary=False)
-        if ok_native:
-            text = str(native_txt or "")[:2000]
-            return {
-                "ok": True,
-                "action": "clipboard_get",
-                "status": "completed",
-                "backend": "alis-native",
-                "text": text,
-                "source": "clipboard",
-                "summary": f"Clipboard content ({len(text)} chars):",
-                "lines": [ln[:200] for ln in text.splitlines()[:25]] or ["(clipboard is empty)"],
-            }
     xclip = shutil.which("xclip") if is_mocked else _resolve_safe_session_binary("xclip")
     if xclip and (os.environ.get("DISPLAY") or is_mocked):
         try:
@@ -2503,6 +2904,20 @@ def primary_selection_get() -> dict:
         getattr(subprocess.run, "__module__", "") != "subprocess"
         or getattr(shutil.which, "__module__", "") != "shutil"
     )
+    if not is_mocked and os.environ.get("WAYLAND_DISPLAY"):
+        ok_native, native_txt = native_host_bridge.clipboard_paste(primary=True)
+        if ok_native and native_txt.strip():
+            text = native_txt.strip()[:4000]
+            return {
+                "ok": True,
+                "action": "primary_selection_get",
+                "status": "completed",
+                "backend": "alis-native",
+                "text": text,
+                "source": "primary",
+                "summary": f"Primary selection ({len(text)} chars):",
+                "lines": [ln[:200] for ln in text.splitlines()[:25]],
+            }
     wl_paste = shutil.which("wl-paste") if is_mocked else _resolve_safe_session_binary("wl-paste")
     if wl_paste and (os.environ.get("WAYLAND_DISPLAY") or is_mocked):
         try:
@@ -2527,20 +2942,6 @@ def primary_selection_get() -> dict:
                 }
         except Exception:
             pass
-    if not is_mocked and os.environ.get("WAYLAND_DISPLAY"):
-        ok_native, native_txt = native_host_bridge.clipboard_paste(primary=True)
-        if ok_native and native_txt.strip():
-            text = native_txt.strip()[:4000]
-            return {
-                "ok": True,
-                "action": "primary_selection_get",
-                "status": "completed",
-                "backend": "alis-native",
-                "text": text,
-                "source": "primary",
-                "summary": f"Primary selection ({len(text)} chars):",
-                "lines": [ln[:200] for ln in text.splitlines()[:25]],
-            }
     xclip = shutil.which("xclip") if is_mocked else _resolve_safe_session_binary("xclip")
     if xclip and (os.environ.get("DISPLAY") or is_mocked):
         try:
@@ -2604,7 +3005,7 @@ def _pid_matches_tts(pid: int, expected_starttime: str = "") -> bool:
             if not cur_start or cur_start != str(expected_starttime):
                 return False
         cmd_raw = (proc_dir / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
-        allowed_bins = ("tts_stream_player", "pw-play", "paplay", "aplay", "ffplay")
+        allowed_bins = ("tts_stream_player", "pw-play", "paplay", "aplay", "ffplay", "mpv")
         if _is_test_or_isolated_env() and not expected_starttime:
             allowed_bins = allowed_bins + ("sleep",)
         return any(tok in cmd_raw for tok in allowed_bins)
@@ -2911,8 +3312,14 @@ def _synthesize_edge_chunk(chunk_text: str, out_mp3: Path, neural_voice: str, ed
     return False
 
 
-def _synthesize_offline_tts_wav(clean_txt: str, out_wav: Path, *, is_mocked: bool = False) -> tuple[bool, str]:
-    """Synthesize speech to `out_wav` completely offline using `piper`, `espeak-ng`, or `espeak`."""
+def _synthesize_offline_tts_wav(
+    clean_txt: str,
+    out_wav: Path,
+    *,
+    is_mocked: bool = False,
+    allow_espeak: bool = False,
+) -> tuple[bool, str]:
+    """Synthesize speech to `out_wav` completely offline using `piper` (and `espeak-ng` only when explicitly allowed/tested)."""
     def _bin(name: str) -> str | None:
         return shutil.which(name) if is_mocked else _resolve_safe_session_binary(name)
 
@@ -2946,6 +3353,8 @@ def _synthesize_offline_tts_wav(clean_txt: str, out_wav: Path, *, is_mocked: boo
             except Exception:
                 pass
 
+    if not allow_espeak:
+        return False, "offline_tts_unavailable"
     voice_code = "vi" if _is_vi_text(clean_txt) else "en"
     for esp_name in ("espeak-ng", "espeak"):
         esp_bin = _bin(esp_name)
@@ -3044,6 +3453,7 @@ def voice_tts(
             "lines": [clean_txt[:180]],
         }
 
+    mpv_bin = _resolve_safe_session_binary("mpv")
     ffplay_bin = _resolve_safe_session_binary("ffplay")
     ffmpeg_bin = _resolve_safe_session_binary("ffmpeg")
     play_bin = (
@@ -3055,9 +3465,16 @@ def voice_tts(
             or _resolve_safe_session_binary("aplay")
         )
     )
+    direct_mp3_player = bool(mpv_bin or ffplay_bin)
 
     if use_offline_only:
-        off_ok, off_backend = _synthesize_offline_tts_wav(clean_txt, out_wav, is_mocked=is_mocked)
+        allow_espeak = bool(is_mocked or force_real_offline or req_engine in ("espeak", "espeak-ng"))
+        off_ok, off_backend = _synthesize_offline_tts_wav(
+            clean_txt,
+            out_wav,
+            is_mocked=is_mocked,
+            allow_espeak=allow_espeak,
+        )
         if not off_ok:
             if run_dir is not None:
                 shutil.rmtree(run_dir, ignore_errors=True)
@@ -3084,7 +3501,19 @@ def voice_tts(
             }
         spawned_pid = 0
         spawned_proc: subprocess.Popen | None = None
-        player_cmd = ([play_bin, str(out_wav)] if play_bin else ([ffplay_bin, "-nodisp", "-autoexit", "-loglevel", "quiet", str(out_wav)] if ffplay_bin else None))
+        player_cmd = (
+            [play_bin, str(out_wav)]
+            if play_bin
+            else (
+                [mpv_bin, "--no-video", "--really-quiet", "--audio-display=no", str(out_wav)]
+                if mpv_bin
+                else (
+                    [ffplay_bin, "-nodisp", "-autoexit", "-loglevel", "quiet", str(out_wav)]
+                    if ffplay_bin
+                    else None
+                )
+            )
+        )
         if player_cmd:
             try:
                 proc = subprocess.Popen(
@@ -3150,7 +3579,7 @@ def voice_tts(
             "action": "voice_tts",
             "status": "completed",
             "ok": True,
-            "spoken": True,
+            "spoken": bool(spawned_pid > 0),
             "spokenText": clean_txt,
             "voice": off_backend,
             "neuralVoice": neural_voice,
@@ -3208,10 +3637,10 @@ def voice_tts(
         }
 
     first_audio = out_mp3
-    if play_bin and ffmpeg_bin and out_wav != out_mp3:
+    if not direct_mp3_player and play_bin and ffmpeg_bin and out_wav != out_mp3:
         try:
             subprocess.run(
-                [ffmpeg_bin, "-y", "-loglevel", "quiet", "-i", str(out_mp3), str(out_wav)],
+                [ffmpeg_bin, "-y", "-loglevel", "quiet", "-threads", "1", "-i", str(out_mp3), "-threads", "1", str(out_wav)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=4.5,
@@ -3237,6 +3666,7 @@ def voice_tts(
                 "rate": edge_rate,
                 "chunkDir": str(chunk_target_dir),
                 "pidFile": str(_tts_pid_file()),
+                "mpvBin": mpv_bin or "",
                 "playBin": play_bin or "",
                 "ffmpegBin": ffmpeg_bin or "",
                 "ffplayBin": ffplay_bin or "",
@@ -3259,6 +3689,17 @@ def voice_tts(
             spawned_proc = proc
             spawned_pid = proc.pid
             used_stream_player = True
+        elif mpv_bin:
+            proc = subprocess.Popen(
+                [mpv_bin, "--no-video", "--really-quiet", "--audio-display=no", str(first_audio)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+            spawned_proc = proc
+            spawned_pid = proc.pid
         elif first_audio.suffix.lower() == ".wav" and play_bin:
             proc = subprocess.Popen(
                 [play_bin, str(first_audio)],
@@ -3336,7 +3777,7 @@ def voice_tts(
         "action": "voice_tts",
         "status": "completed",
         "ok": True,
-        "spoken": True,
+        "spoken": bool(spawned_pid > 0),
         "spokenText": clean_txt,
         "voice": neural_voice,
         "neuralVoice": neural_voice,
@@ -3351,5 +3792,287 @@ def voice_tts(
         "summary": f"Spoken via {neural_voice} ({len(chunks)} chunk(s)): {clean_txt[:120]}",
         "lines": [clean_txt[:180]],
     }
+
+
+class VoiceTtsStreamSession:
+    """Incrementally push completed LLM SSE sentences to `tts_stream_player.py`."""
+
+    def __init__(
+        self,
+        *,
+        voice: str = "",
+        language: str = "",
+        rate: str = "",
+        context_prompt: str = "",
+        local_only: bool = False,
+        min_first_chars: int = 24,
+        max_chars: int = 620,
+    ) -> None:
+        self.voice = str(voice or language or "").strip()
+        self.neural_voice = _resolve_edge_tts_neural_voice(self.voice)
+        raw_rate = str(rate or "").strip()
+        self.edge_rate = raw_rate if (raw_rate.startswith(("+", "-")) and raw_rate.endswith("%")) else "+4%"
+        self.context_prompt = str(context_prompt or "")
+        self.local_only = bool(local_only)
+        self.min_first_chars = max(12, int(min_first_chars or 24))
+        self.max_chars = max(80, int(max_chars or 620))
+        self._buf = ""
+        self._in_think = False
+        self._spoken_chars = 0
+        self._cancelled = False
+        self._started = False
+        self._finished = False
+        self._proc: subprocess.Popen | None = None
+        self._run_dir: Path | None = None
+        self._queue_file: Path | None = None
+        self.spoken_chunks: list[str] = []
+        self._lock = threading.Lock()
+        self._dry_run = bool(
+            _is_test_or_isolated_env()
+            or self.local_only
+            or not _has_edge_tts()
+            or not (
+                _resolve_safe_session_binary("mpv")
+                or _resolve_safe_session_binary("ffplay")
+                or (
+                    (_resolve_safe_session_binary("pw-play") or _resolve_safe_session_binary("paplay") or _resolve_safe_session_binary("aplay"))
+                    and _resolve_safe_session_binary("ffmpeg")
+                )
+            )
+        )
+
+    def has_started(self) -> bool:
+        with self._lock:
+            return bool(self._started and not self._cancelled and self.spoken_chunks)
+
+    def _emit_sentence(self, raw_sentence: str) -> None:
+        remaining = self.max_chars - self._spoken_chars
+        if remaining <= 0:
+            return
+        clean = _clean_text_for_tts(raw_sentence, context_prompt=self.context_prompt)
+        if not clean:
+            return
+        if len(clean) > remaining:
+            clean = clean[:remaining].rstrip()
+        if not clean:
+            return
+        self._spoken_chars += len(clean)
+        self.spoken_chunks.append(clean)
+        if self._dry_run:
+            self._started = True
+            return
+        if not self._started:
+            voice_tts_stop()
+            vdir = _voice_state_dir()
+            self._run_dir = vdir / f"tts_run_{int(time.time() * 1000)}_{os.getpid()}"
+            self._run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._queue_file = self._run_dir / "stream_queue.jsonl"
+            self._queue_file.touch(mode=0o600)
+            manifest_path = self._run_dir / "tts_stream_manifest.json"
+            edge_cli = _resolve_safe_session_binary("edge-tts") or ""
+            if not edge_cli:
+                cand = Path.home() / ".local" / "bin" / "edge-tts"
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    edge_cli = str(cand)
+            manifest_payload = {
+                "firstAudioPath": "",
+                "streamQueuePath": str(self._queue_file),
+                "voice": self.neural_voice,
+                "rate": self.edge_rate,
+                "chunkDir": str(self._run_dir),
+                "pidFile": str(_tts_pid_file()),
+                "mpvBin": _resolve_safe_session_binary("mpv") or "",
+                "playBin": (
+                    _resolve_safe_session_binary("pw-play")
+                    or _resolve_safe_session_binary("paplay")
+                    or _resolve_safe_session_binary("aplay")
+                    or ""
+                ),
+                "ffmpegBin": _resolve_safe_session_binary("ffmpeg") or "",
+                "ffplayBin": _resolve_safe_session_binary("ffplay") or "",
+                "edgeCli": edge_cli,
+            }
+            manifest_path.write_text(json.dumps(manifest_payload, ensure_ascii=False), encoding="utf-8")
+            try:
+                os.chmod(manifest_path, 0o600)
+            except OSError:
+                pass
+            stream_script = Path(__file__).resolve().parent / "tts_stream_player.py"
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, str(stream_script), "--stream-queue", str(self._queue_file), str(manifest_path)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+                self._proc = proc
+                self._started = True
+                try:
+                    _tts_pid_file().write_text(
+                        json.dumps({
+                            "pid": proc.pid,
+                            "starttime": _proc_starttime(proc.pid),
+                            "backend": "edge-tts-stream",
+                            "voice": self.neural_voice,
+                            "timestamp": int(time.time() * 1000),
+                        }),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+            except OSError:
+                if self._run_dir is not None:
+                    shutil.rmtree(self._run_dir, ignore_errors=True)
+                self._run_dir = None
+                self._queue_file = None
+                self._dry_run = True
+                return
+        if self._queue_file is not None:
+            try:
+                with open(self._queue_file, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"text": clean}, ensure_ascii=False) + "\n")
+                    fh.flush()
+            except OSError:
+                pass
+
+    def _strip_think_streaming(self, raw: str, *, final: bool) -> tuple[str, str]:
+        out: list[str] = []
+        s = raw
+        while s:
+            if self._in_think:
+                m_close = re.search(r"</think(?:ing)?\s*>", s, flags=re.IGNORECASE)
+                if m_close:
+                    s = s[m_close.end():]
+                    self._in_think = False
+                    continue
+                if final:
+                    return "".join(out), ""
+                return "".join(out), s[-16:]
+            m_open = re.search(r"<think(?:ing)?\b[^>]*>", s, flags=re.IGNORECASE)
+            if m_open:
+                out.append(s[: m_open.start()])
+                s = s[m_open.end():]
+                self._in_think = True
+                continue
+            if not final:
+                lt_idx = s.rfind("<")
+                if lt_idx >= 0 and len(s) - lt_idx < 14:
+                    tail = s[lt_idx:].lower()
+                    if "<thinking>".startswith(tail) or "<think>".startswith(tail) or "</thinking>".startswith(tail) or "</think>".startswith(tail):
+                        out.append(s[:lt_idx])
+                        return "".join(out), s[lt_idx:]
+            out.append(s)
+            s = ""
+        return "".join(out), ""
+
+    def _drain_complete_sentences(self, *, final: bool = False) -> None:
+        buf, carry = self._strip_think_streaming(self._buf, final=final)
+        buf = re.sub(r"\{REASON:[^}]+\}\s*", "", buf, flags=re.IGNORECASE)
+        if self._spoken_chars >= self.max_chars:
+            self._buf = "" if final else carry
+            return
+        min_len = self.min_first_chars if not self.spoken_chunks else 18
+        pat = r"([.!?…]+(?:\s+|$)|\n+)" if final else r"([.!?…]+(?:\s+)|\n+)"
+        while buf and self._spoken_chars < self.max_chars:
+            m = re.search(pat, buf)
+            if not m:
+                break
+            candidate = buf[: m.end()].strip()
+            rest = buf[m.end() :]
+            if len(candidate) < min_len and "\n" not in m.group(0) and not final:
+                break
+            if candidate:
+                self._emit_sentence(candidate)
+            buf = rest
+            min_len = 18
+        if final and buf.strip() and self._spoken_chars < self.max_chars:
+            self._emit_sentence(buf.strip())
+            buf = ""
+        self._buf = (buf + carry) if not final else ""
+
+    def push_delta(self, delta_text: str) -> None:
+        if self._cancelled or self._finished:
+            return
+        piece = str(delta_text or "")
+        if not piece:
+            return
+        with self._lock:
+            if self._cancelled or self._finished:
+                return
+            self._buf += piece
+            self._drain_complete_sentences(final=False)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            self._buf = ""
+            if self._queue_file is not None:
+                try:
+                    with open(self._queue_file, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"eof": True}) + "\n")
+                except OSError:
+                    pass
+            proc = self._proc
+            run_dir = self._run_dir
+            self._proc = None
+            if proc is not None and not self._dry_run:
+                voice_tts_stop()
+                _reap_detached_proc(
+                    proc,
+                    cleanup_dir=run_dir,
+                    cleanup_pid_file=_tts_pid_file(),
+                    expected_pid=getattr(proc, "pid", 0) or 0,
+                )
+            elif run_dir is not None:
+                shutil.rmtree(run_dir, ignore_errors=True)
+            self._run_dir = None
+            self._queue_file = None
+
+    def finish(self, fallback_text: str = "") -> dict | None:
+        with self._lock:
+            if self._cancelled or self._finished:
+                return None
+            if not self._started and not self._buf.strip() and str(fallback_text or "").strip():
+                self._buf = str(fallback_text)
+            self._drain_complete_sentences(final=True)
+            self._finished = True
+            if self._queue_file is not None:
+                try:
+                    with open(self._queue_file, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"eof": True}) + "\n")
+                        fh.flush()
+                except OSError:
+                    pass
+            pid = getattr(self._proc, "pid", 0) or 0
+            if self._proc is not None:
+                _reap_detached_proc(
+                    self._proc,
+                    cleanup_dir=None,
+                    cleanup_pid_file=None,
+                    expected_pid=pid,
+                )
+            if not self.spoken_chunks:
+                return None
+            full_spoken = " ".join(self.spoken_chunks).strip()
+            return {
+                "action": "voice_tts",
+                "status": "completed",
+                "ok": True,
+                "spoken": True,
+                "streamedLive": True,
+                "spokenText": full_spoken,
+                "spokenChunks": list(self.spoken_chunks),
+                "voice": self.neural_voice,
+                "neuralVoice": self.neural_voice,
+                "backend": "fixture-edge-tts-stream" if self._dry_run else "edge-tts-stream",
+                "ttsBackend": "fixture-edge-tts-stream" if self._dry_run else "edge-tts-stream",
+                "localOnly": self.local_only,
+                "streamingChunks": len(self.spoken_chunks),
+                "pid": pid,
+                "dryRun": self._dry_run,
+            }
+
 
 

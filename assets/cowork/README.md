@@ -1,51 +1,21 @@
-# Original 3D laptop staging assets
+# Cowork 3D Laptop Assets & Performance Contract
 
-These two editable Blender 4.3 scenes add eight **new** laptop performances per
-character to copies of the original 30-action rigs. The shipped Aqua/Octo scenes,
-60 motion exports and liquid shaders remain unchanged. The installer excludes
-this directory; no desktop context source or live actor imports this bundle.
+This directory stores the exported F-curve laptop performances (`AquaLaptopMotion.json`, `OctoLaptopMotion.json`) and shared staging helper (`CoworkPerformance.js`) consumed at runtime by `services/AquaCoworkController.qml` and `modules/abyss/companion/AquaLaptopProp.qml`.
 
-`AquaLaptopMotion.json` and `OctoLaptopMotion.json` contain the actual stored
-LINEAR F-curve keys, not rendered sprites or a substitute `working` expression.
-The shared phases are open, typing loop, thinking loop, agent loop, pause, close,
-success and alert. Aqua reaches with exactly two hands; Octo reaches with two
-of its four opaque tentacles, including their moving suction cups. A real hinge,
-rounded shell, keyboard, trackpad and abstract screen form the original prop.
-The preview-only 3D iris/catchlights follow the existing eye-closing drivers.
+`AquaLaptopMotion.json` and `OctoLaptopMotion.json` contain stored LINEAR F-curve keys across eight shared phases (`open`, `typing` loop, `thinking` loop, `agent` loop, `pause`, `close`, `success`, and `alert`). Aqua reaches with two hands; Octo reaches with two of its four opaque tentacles including moving suction cups. A real hinge, rounded shell, keyboard, trackpad, and abstract screen form the prop.
 
-Re-author into a **new** output directory using the existing authoring cache:
+Validate the exported motion tracks and live QML runtime controller silently with:
 
 ```sh
-uv run --offline --python 3.11 --with bpy==4.3.0 --with 'numpy<2' python scripts/companion-author-laptop.py --output /new/owned/bundle
 node scripts/test-aqua-laptop-motion.cjs
-uv run --offline --python 3.11 --with bpy==4.3.0 --with 'numpy<2' python scripts/companion-verify-laptop.py --output /new/owned/proof --render
+node scripts/test-aqua-cowork-performance.cjs
+env -u WAYLAND_DISPLAY -u DISPLAY QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+  python3 scripts/test-aqua-cowork-qml.py
 ```
 
-The verifier reopens both saved scenes, checks exported interpolation, alternating
-keyboard motion, unchanged actor volume, four-rim parent transforms, opaque
-Octo tentacles and complete prop removal after close. A fixed five-pose render
-schedule supports visual inspection. The reflective studio disc is a preview
-surface, not a desktop effect. Four-rim geometry is **not** Niri/input acceptance.
+`services/AquaCoworkController.qml` connects `CoworkPerformance.js` (`AquaCoworkPerformance.js`) to the live actor (`AquaLaptopProp.qml`) using a caller-owned monotonic clock, epoch-guarded intro/loop/cue/outro transitions, 140 ms loop crossfades, immediate yield on drag/chat/modal/travel/lock/fullscreen/reduced-motion, and deadline-parked idle timers once `quietSettled` or `userIdle` is reached so steady-state cowork introduces zero background wakeups. Only the permitted host owner supplies semantics and cues; AI output cannot drive it directly.
 
-Runtime mesh/material integration, theme binding, interrupted motion ownership,
-real four-rim visuals/input and GPU costs are tracked in
-[Alis-Companion GitHub Issues](https://github.com/llocphann/Alis-Companion/issues). These
-assets do not qualify original G0, strict lossless rendering, resource savings
-or reference parity. No private model, desktop screenshot or vault is a fixture.
-
-`CoworkPerformance.js` stages the presentation policy with the existing Behavior
-Director and a caller-owned monotonic clock. Opening, looping, close and optional
-bounded success/alert cues use epoch tokens. Drag/chat/modal/travel, cast change,
-lock/fullscreen, off/quiet, reduced motion, unsupported placement and clock failure
-release the prop immediately. Brief context changes use a one-second exit grace;
-an interrupted opening reverses its current authored pose. Late or early finished
-signals cannot restart an intro. Loop switches blend poses for 140 ms.
-
-This library is a **synthetic staging contract**, not the live actor or an
-authorization API. Only the permitted host owner may supply semantics and cues;
-AI text cannot call it. No desktop event subscription, permanent timer, inference
-or new window is created. Runtime integration still needs one explicit actor
-owner and physical acceptance; the library does not authorize rollout.
+Further visual, four-rim, and native acceptance items are tracked in [Alis-Companion GitHub Issues](https://github.com/llocphann/Alis-Companion/issues). No private model, desktop screenshot, or user vault is used as a fixture.
 
 ## Private native 3D preview
 

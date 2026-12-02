@@ -29,6 +29,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from viet_text import VIET_WORD_RE, has_vietnamese_diacritics
+
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -1056,7 +1058,7 @@ def clean_search_query(raw_query: str, for_plan: bool = False) -> str:
         low = s.lower()
         is_code = bool(re.search(r"\b(?:code|repo|git|python|qml|rust|js|ts|api|database|sql|bug|test|shader|module|refactor)\b", low))
         has_plan_kw = bool(re.search(r"\b(?:checklist|guide|ideas|schedule|itinerary|template|kế\s+hoạch|lịch\s+trình|cẩm\s+nang|thực\s+đơn|trò\s+chơi)\b", low))
-        has_vi = bool(re.search(r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]", s))
+        has_vi = has_vietnamese_diacritics(s)
         if not is_code and not has_plan_kw and len(s) <= 80:
             if has_vi and re.search(r"\b(?:tiệc|tiec|sinh\s+nhật|liên\s+hoan|party)\b", low):
                 s = f"tổ chức {s} thực đơn trò chơi"
@@ -1079,18 +1081,18 @@ def _filter_and_rank_search_results(results: list[dict], query: str, limit: int 
         q_low,
         flags=re.I,
     )
-    has_vi_query = bool(re.search(r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]", q_low))
+    has_vi_query = has_vietnamese_diacritics(q_low)
     raw_tokens = [
-        tok for tok in re.findall(r"[0-9a-zA-ZăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]+", q_core)
+        tok for tok in VIET_WORD_RE.findall(q_core)
         if len(tok) >= 2 and tok not in _SEARCH_STOPWORDS and not tok.isdigit()
     ]
     if not raw_tokens:
         raw_tokens = [
-            tok for tok in re.findall(r"[0-9a-zA-ZăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]+", q_low)
+            tok for tok in VIET_WORD_RE.findall(q_low)
             if len(tok) >= 2 and tok not in _SEARCH_STOPWORDS and not tok.isdigit()
         ]
     # Keep track of diacritic tokens so Vietnamese homographs (e.g. "tiệc" vs "tiếc") are not confused
-    diacritic_tokens = [t for t in raw_tokens if re.search(r"[ăâđêôơưáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]", t)]
+    diacritic_tokens = [t for t in raw_tokens if has_vietnamese_diacritics(t)]
     party_aliases = ("tiệc", "bữa tiệc", "buổi tiệc", "party", "sinh nhật", "liên hoan", "tiệc tối", "buffet", "bbq")
     is_party_query = any(re.search(rf"(?<!\w){re.escape(k)}(?!\w)", q_low) for k in ("tiệc", "party", "sinh nhật", "liên hoan"))
 
@@ -1193,7 +1195,7 @@ def web_search(
             results = _search_github_repos(q, max_results=limit, timeout_sec=timeout_sec)
             used_engine = "github"
         elif eng in ("wikipedia", "wiki"):
-            has_vi = bool(re.search(r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]", q))
+            has_vi = has_vietnamese_diacritics(q)
             results = _search_wikipedia(q, lang="vi" if has_vi else "en", max_results=limit, timeout_sec=timeout_sec)
             if not results and has_vi:
                 results = _search_wikipedia(q, lang="en", max_results=limit, timeout_sec=timeout_sec)
@@ -1235,7 +1237,7 @@ def web_search(
 
             if len(results) < 2:
                 try:
-                    has_vi = bool(re.search(r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]", q))
+                    has_vi = has_vietnamese_diacritics(q)
                     wiki_raw = _search_wikipedia(q, lang="vi" if has_vi else "en", max_results=fetch_limit, timeout_sec=timeout_sec)
                     wiki_res = _filter_and_rank_search_results(wiki_raw, q, limit=limit)
                     seen_urls = {r["url"] for r in results}
@@ -1802,12 +1804,16 @@ def _run_browser_opener(cmd: list[str], env: dict[str, str], wait_sec: float = 1
     """Launch a browser opener (`gio open`, `flatpak run`, or `xdg-open`), wait for stderr handoff
     completion without killing detached browsers on timeout, and reject `bwrap:` / launch errors.
     """
+    from process_scope import clean_child_env, scope_cmd
+
+    launch_cmd = scope_cmd(cmd, "Alis Companion Browser")
+    launch_env = clean_child_env(env)
     try:
         proc = subprocess.Popen(
-            cmd,
+            launch_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            env=env,
+            env=launch_env,
             start_new_session=True,
         )
     except Exception:

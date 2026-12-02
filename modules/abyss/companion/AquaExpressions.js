@@ -12,6 +12,8 @@ var bubbleSin = bubblePhase.map(Math.sin)
 var focusedExpressions = ["sleepy", "working", "thinking", "sad"]
 
 function resolve(expression, mood, activity) {
+    if (expression === "calm") return "idle"
+    if (expression === "curious") return "thinking"
     if (names.indexOf(expression) >= 0 || expression==="angry" || expression==="panicked") return expression
     if (activity === "error") return "sad"
     if (activity === "warning") return "alert"

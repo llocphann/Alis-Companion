@@ -26,29 +26,39 @@ Item {
     readonly property bool hasSidebarInputFocus: chatSidebarLoader.active && Boolean(chatSidebarLoader.item?.hasActiveInputFocus)
     property bool wantsKeyboardFocus: false
     property bool swarmOpen: false
+    property bool wardrobeOpen: false
+    property bool _destroyed: false
+    Component.onDestruction: _destroyed = true
     readonly property AquaSwarmPane activeSwarmPane: (root.visible && swarmPaneLoader.active) ? (swarmPaneLoader.item as AquaSwarmPane) : null
     readonly property bool hasSwarmInputFocus: Boolean(activeSwarmPane && activeSwarmPane.visible && activeSwarmPane.hasActiveInputFocus)
+    readonly property AquaWardrobePane activeWardrobePane: (root.visible && wardrobePaneLoader.active) ? (wardrobePaneLoader.item as AquaWardrobePane) : null
+    readonly property Item wardrobePaneItem: (activeWardrobePane && activeWardrobePane.visible) ? activeWardrobePane : null
+    readonly property bool wardrobePaneHovered: Boolean(activeWardrobePane && activeWardrobePane.visible && activeWardrobePane.hovered)
+    readonly property bool hasWardrobeInputFocus: Boolean(activeWardrobePane && activeWardrobePane.visible && activeWardrobePane.hasActiveInputFocus)
     property int focusedA2uiInputCount: 0
     readonly property bool hasA2uiInputFocus: focusedA2uiInputCount > 0
-    readonly property bool hasActiveTextInputFocus: message.activeFocus || sudoPasswordField.activeFocus || editorTextArea.activeFocus || clarificationCustomField.activeFocus || chatWeightField.activeFocus || root.hasSidebarInputFocus || root.hasSwarmInputFocus || root.hasA2uiInputFocus || root.anySelectableTextFocused || root.voiceStageActive
+    readonly property bool hasActiveTextInputFocus: message.activeFocus || sudoPasswordField.activeFocus || editorTextArea.activeFocus || clarificationCustomField.activeFocus || chatWeightField.activeFocus || root.hasSidebarInputFocus || root.hasSwarmInputFocus || root.hasWardrobeInputFocus || root.hasA2uiInputFocus || root.anySelectableTextFocused || root.voiceStageActive
     readonly property bool keyboardFocusActive: root.visible && (root.wantsKeyboardFocus || root.hasActiveTextInputFocus)
     readonly property bool cloudHovered: root.visible && talkCloudHover.hovered
     readonly property AquaPocketPane activePocketPane: (root.visible && pocketPaneLoader.active) ? (pocketPaneLoader.item as AquaPocketPane) : null
     readonly property Item pocketPaneItem: (activePocketPane && activePocketPane.visible) ? activePocketPane : null
     readonly property bool pocketPaneHovered: Boolean(activePocketPane && activePocketPane.visible && activePocketPane.hovered)
-    readonly property bool popupOpen: root.visible && !root.embeddedMode && (root.panelMode || root.editing || root.swarmOpen || root.pocketOpen || AquaMind.conversationOpen || AquaMind.contextOpen || root.voiceStageActive || AquaMind.text.length > 0)
+    readonly property bool popupOpen: root.visible && !root.embeddedMode && (root.panelMode || root.editing || root.swarmOpen || root.pocketOpen || root.wardrobeOpen || AquaMind.conversationOpen || AquaMind.contextOpen || root.voiceStageActive || AquaMind.text.length > 0)
     PointHandler {
         id: talkCloudFocusTap
         acceptedButtons: Qt.AllButtons
         onActiveChanged: {
             if (active && root.visible && !root.embeddedMode) {
                 if (!root.editing && AquaMind.source === "mascot") {
+                    if ((mascotActionChipRow.visible && mascotActionChipBtn.hovered)
+                            || (mascotHoverActions.visible && (mascotReplyBtn.hovered || mascotDismissBtn.hovered)))
+                        return;
                     AquaMind.dismissMascotRemark();
                     return;
                 }
                 root.wantsKeyboardFocus = true;
                 Qt.callLater(() => {
-                    if (root.visible && !root.embeddedMode && !root.hasActiveTextInputFocus)
+                    if (!root._destroyed && root.visible && !root.embeddedMode && !root.hasActiveTextInputFocus)
                         root.focusPrimaryInput();
                 });
             }
@@ -174,15 +184,29 @@ Item {
         }
     }
     onPocketOpenChanged: {
-        if (pocketOpen)
+        if (pocketOpen) {
             root.swarmOpen = false;
+            root.wardrobeOpen = false;
+        }
         if (pocketOpen && !embeddedMode) {
             sidebarOpen = false;
             if (AquaMind.editorPopupOpen)
                 AquaMind.closeEditorPopup();
         }
     }
-    readonly property bool editing: (embeddedMode ? (parent?.objectName === "aquaCompanionChatView" ? Boolean(parent.hostSidebarOpen) : visible) : (visible && AquaMind.conversationOpen)) && !pocketOpen
+    onWardrobeOpenChanged: {
+        if (wardrobeOpen) {
+            root.swarmOpen = false;
+            if (root.embeddedMode)
+                root.embeddedPocketOpen = false;
+            else
+                AquaPocket.close();
+            root.sidebarOpen = false;
+            if (AquaMind.editorPopupOpen)
+                AquaMind.closeEditorPopup();
+        }
+    }
+    readonly property bool editing: (embeddedMode ? (parent?.objectName === "aquaCompanionChatView" ? Boolean(parent.hostSidebarOpen) : visible) : (visible && AquaMind.conversationOpen)) && !pocketOpen && !wardrobeOpen
     readonly property bool editorMode: root.editing && AquaMind.editorPopupOpen && AquaMind.editorFilePath.length > 0
     readonly property bool voiceStageActive: root.editing && (AquaMind.voiceModeOpen || AquaMind.voiceRecording || AquaMind.voiceTranscribing)
     readonly property real activeVoiceLevel: Math.max(0.0, Math.min(1.0, Number(AquaMind.voiceInputLevel) || 0.0))
@@ -229,6 +253,87 @@ Item {
         const m = Math.floor(s / 60);
         const r = s % 60;
         return (m < 10 ? "0" + m : String(m)) + ":" + (r < 10 ? "0" + r : String(r));
+    }
+    function _extractDroppedUrls(event): var {
+        if (!event)
+            return [];
+        if (event.hasUrls && event.urls && event.urls.length > 0)
+            return Array.from(event.urls, u => String(u)).filter(Boolean);
+        if (event.source && Array.isArray(event.source.dragUrls) && event.source.dragUrls.length > 0)
+            return event.source.dragUrls.map(u => String(u)).filter(Boolean);
+        return [];
+    }
+    function _extractDroppedFileUrlsForPocket(event): var {
+        if (!event)
+            return [];
+        if (event.source && Array.isArray(event.source.dragFileUrls))
+            return event.source.dragFileUrls.map(u => String(u)).filter(Boolean);
+        return root._extractDroppedUrls(event);
+    }
+    function _acceptsFileDrag(event, maxCount = 32): bool {
+        if (!event || (event.supportedActions & Qt.CopyAction) === 0)
+            return false;
+        const urls = root._extractDroppedUrls(event);
+        if (urls.length > 0 && urls.length <= maxCount)
+            return true;
+        return Boolean(event.hasText && String(event.text ?? "").trim().length > 0);
+    }
+    function _acceptsPocketTabDrag(event): bool {
+        if (!AquaPocket.permitted || !AquaPocket.canSelect || !event || (event.supportedActions & Qt.CopyAction) === 0)
+            return false;
+        const urls = root._extractDroppedFileUrlsForPocket(event);
+        return urls.length > 0 && urls.length <= 32;
+    }
+    function _attachDroppedEventToChat(drop): bool {
+        if (!drop || (drop.supportedActions & Qt.CopyAction) === 0)
+            return false;
+        let handled = false;
+        const urls = root._extractDroppedUrls(drop);
+        for (let i = 0; i < urls.length; ++i) {
+            const u = urls[i];
+            if (AquaMind.attachImage(u) || AquaMind.attachFile(u))
+                handled = true;
+        }
+        if (!handled && drop.hasText && drop.text) {
+            const lines = String(drop.text).split(/\r?\n/);
+            for (let j = 0; j < lines.length; ++j) {
+                const ln = String(lines[j] ?? "").trim();
+                if (ln && (AquaMind.attachImage(ln) || AquaMind.attachFile(ln)))
+                    handled = true;
+            }
+        }
+        if (handled) {
+            drop.accept(Qt.CopyAction);
+            if (root.pocketOpen) {
+                if (root.embeddedMode)
+                    root.embeddedPocketOpen = false;
+                else
+                    AquaMind.openChat();
+            }
+            if (root.wardrobeOpen) {
+                root.wardrobeOpen = false;
+                if (!root.embeddedMode)
+                    AquaMind.openChat();
+            }
+            Qt.callLater(() => {
+                if (root.editing && !root.voiceStageActive && message.visible && message.enabled)
+                    message.forceActiveFocus();
+            });
+        }
+        return handled;
+    }
+    function _saveDroppedEventToPocket(drop): bool {
+        if (!root._acceptsPocketTabDrag(drop))
+            return false;
+        const urls = root._extractDroppedFileUrlsForPocket(drop).slice(0, 32);
+        const ok = urls.length <= 8
+            ? AquaPocket.addFiles(urls, "drop", !root.embeddedMode)
+            : AquaPocket.addFilesBatched(urls, "drop", !root.embeddedMode);
+        if (ok) {
+            drop.accept(Qt.CopyAction);
+            root.openPocket();
+        }
+        return ok;
     }
     function voiceBarHeight(index, total, phase, recording, transcribing, inputLevel = 0.0, bands = null): real {
         const count = Math.max(2, Number(total) || 32);
@@ -291,9 +396,9 @@ Item {
         }
     }
     readonly property real editorScaleFactor: 1.0 + (0.5 * root.editorExpandProgress)
-    readonly property bool panelMode: embeddedMode || editing || swarmOpen || AquaMind.contextOpen || pocketOpen
+    readonly property bool panelMode: embeddedMode || editing || swarmOpen || AquaMind.contextOpen || pocketOpen || wardrobeOpen
     readonly property real bodyTop: panelMode ? (editorMode ? 84 : 46) : 12
-    readonly property bool controlsVisible: visible && (pocketOpen || swarmOpen || editing || AquaMind.contextOpen || AquaMind.checkInStage.length > 0)
+    readonly property bool controlsVisible: visible && (pocketOpen || wardrobeOpen || swarmOpen || editing || AquaMind.contextOpen || AquaMind.checkInStage.length > 0)
     property real customSidebarWidth: AquaMind.customSidebarWidth > 0 ? AquaMind.customSidebarWidth : 144
     onCustomSidebarWidthChanged: if (AquaMind.customSidebarWidth !== customSidebarWidth)
         AquaMind.customSidebarWidth = customSidebarWidth
@@ -443,6 +548,46 @@ Item {
             category: "Code",
             icon: "difference",
             desc: "Attach git status & diff",
+            needsArgs: true,
+            isMention: true
+        },
+        {
+            name: "files",
+            cmd: "@files",
+            usage: "@files",
+            category: "Files",
+            icon: "folder_open",
+            desc: "Attach Alis Files pane state",
+            needsArgs: true,
+            isMention: true
+        },
+        {
+            name: "selected",
+            cmd: "@selected",
+            usage: "@selected",
+            category: "Files",
+            icon: "checklist",
+            desc: "Attach Alis Files selected items",
+            needsArgs: true,
+            isMention: true
+        },
+        {
+            name: "split",
+            cmd: "@split",
+            usage: "@split",
+            category: "Files",
+            icon: "splitscreen",
+            desc: "Attach both Alis Files split panes",
+            needsArgs: true,
+            isMention: true
+        },
+        {
+            name: "trash",
+            cmd: "@trash",
+            usage: "@trash",
+            category: "Files",
+            icon: "delete",
+            desc: "Attach Alis Files Trash summary",
             needsArgs: true,
             isMention: true
         }
@@ -599,6 +744,15 @@ Item {
             category: "Desktop",
             icon: "photo_camera",
             desc: "Capture screen or active window",
+            needsArgs: false
+        },
+        {
+            name: "routine",
+            cmd: "/routine",
+            usage: "/routine [list|run <id>]",
+            category: "Automation",
+            icon: "bolt",
+            desc: "Run zero-token automated routines",
             needsArgs: false
         },
         {
@@ -1345,7 +1499,7 @@ Item {
 
     readonly property bool backgroundThinkingBubble: false
 
-    readonly property real compactPanelWidth: (sidebarOpen && editing) ? Math.min(Math.max(574, outputWidth - 24), Math.max(420, 380 + sidebarOffset)) : Math.min(380, Math.max(240, outputWidth - 32))
+    readonly property real compactPanelWidth: (sidebarOpen && editing) ? Math.min(Math.max(574, outputWidth - 24), Math.max(420, 380 + sidebarOffset)) : (wardrobeOpen ? Math.min(440, Math.max(280, outputWidth - 32)) : Math.min(380, Math.max(240, outputWidth - 32)))
     readonly property real expandedSwarmWidth: Math.min(Math.max(420, outputWidth - 24), Math.round(compactPanelWidth + swarmSidebarTargetWidth + 10))
     readonly property real baseCloudWidth: embeddedMode ? (parent ? parent.width : outputWidth) : panelMode ? Math.round(compactPanelWidth + (expandedSwarmWidth - compactPanelWidth) * swarmExpandProgress) : Math.min(380, Math.max(220, outputWidth - 32))
     width: embeddedMode ? baseCloudWidth : Math.round(baseCloudWidth * editorScaleFactor)
@@ -1355,6 +1509,7 @@ Item {
         root.chatCheckInField = "";
         root.slashMenuDismissed = false;
         root.swarmOpen = false;
+        root.wardrobeOpen = false;
         if (root.embeddedMode) {
             if (root.pocketOpen)
                 root.embeddedPocketOpen = false;
@@ -1379,9 +1534,13 @@ Item {
         if (root.profileStage !== 0) {
             root.profileStage = 0;
             Qt.callLater(() => {
-                if (root.editing && !root.voiceStageActive)
+                if (!root._destroyed && root.editing && !root.voiceStageActive)
                     root.focusPrimaryInput();
             });
+            return true;
+        }
+        if (root.chatCheckInField !== "") {
+            root.chatCheckInField = "";
             return true;
         }
         if (root.hasA2uiInputFocus) {
@@ -1397,8 +1556,23 @@ Item {
             AquaMind.closeEditorPopup();
             return true;
         }
-        if (root.embeddedMode)
+        if (root.wardrobeOpen && root.activeWardrobePane && root.activeWardrobePane.clearSearchIfActive())
+            return true;
+        if (root.embeddedMode) {
+            if (root.wardrobeOpen) {
+                root.wardrobeOpen = false;
+                return true;
+            }
+            if (root.swarmOpen) {
+                root.swarmOpen = false;
+                return true;
+            }
+            if (root.embeddedPocketOpen) {
+                root.embeddedPocketOpen = false;
+                return true;
+            }
             return false;
+        }
         root.closePopup();
         return true;
     }
@@ -1411,6 +1585,11 @@ Item {
         onActivatedAmbiguously: root.handleEscape()
     }
     Keys.onPressed: event => {
+        if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Period && AquaMind.isWorking) {
+            AquaMind.cancel();
+            event.accepted = true;
+            return;
+        }
         if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_C && root.copyActiveSelection()) {
             event.accepted = true;
             return;
@@ -1430,15 +1609,19 @@ Item {
         target: AquaMind
         function onContextOpenChanged(): void {
             if (AquaMind.contextOpen) {
+                root.wardrobeOpen = false;
                 AquaPocket.close();
                 if (!root.editing)
-                    Qt.callLater(() => root.forceActiveFocus());
+                    Qt.callLater(() => {
+                        if (typeof root !== "undefined" && root && AquaMind.contextOpen && !root.editing)
+                            root.forceActiveFocus();
+                    });
             }
         }
         function onHistoryChanged(): void {
             if (root.pendingJumpTurnIndex >= 0 && (!root.pendingJumpThreadId || root.pendingJumpThreadId === AquaMind.activeThreadId)) {
                 Qt.callLater(() => {
-                    if (root.pendingJumpTurnIndex >= 0 && (!root.pendingJumpThreadId || root.pendingJumpThreadId === AquaMind.activeThreadId)) {
+                    if (typeof root !== "undefined" && root && root.pendingJumpTurnIndex >= 0 && (!root.pendingJumpThreadId || root.pendingJumpThreadId === AquaMind.activeThreadId)) {
                         const targetIdx = root.pendingJumpTurnIndex;
                         root.stickToBottom = false;
                         if (root.jumpToChatTurn(targetIdx)) {
@@ -1451,18 +1634,18 @@ Item {
             }
             if (root.editing && !AquaMind.historyLoadingOlder) {
                 Qt.callLater(() => {
-                    if (root.editing && !AquaMind.historyLoadingOlder)
+                    if (typeof root !== "undefined" && root && root.editing && !AquaMind.historyLoadingOlder)
                         root.scrollToLatestMessage();
                 });
             }
         }
     }
-    readonly property real nonEditingContentHeight: AquaMind.contextOpen ? content.implicitHeight : speechText.implicitHeight + (AquaMind.checkInStage.length > 0 ? content.spacing + 28 : 0)
-    readonly property real compactPanelHeight: Math.min(440, Math.max(280, outputHeight - 48))
+    readonly property real nonEditingContentHeight: AquaMind.contextOpen ? content.implicitHeight : speechText.implicitHeight + (AquaMind.checkInStage.length > 0 ? content.spacing + 28 : 0) + (mascotActionChipRow.visible ? content.spacing + mascotActionChipRow.height : 0)
+    readonly property real compactPanelHeight: wardrobeOpen ? Math.min(540, Math.max(320, outputHeight - 48)) : Math.min(440, Math.max(280, outputHeight - 48))
     readonly property real expandedSwarmHeight: Math.min(540, Math.max(340, outputHeight - 48))
-    readonly property real baseCloudHeight: embeddedMode ? (parent ? parent.height : outputHeight) : (editing || pocketOpen || swarmOpen || swarmExpandProgress > 0.001) ? Math.round(compactPanelHeight + (expandedSwarmHeight - compactPanelHeight) * swarmExpandProgress) : nonEditingContentHeight + bodyTop + 12
+    readonly property real baseCloudHeight: embeddedMode ? (parent ? parent.height : outputHeight) : (editing || pocketOpen || wardrobeOpen || swarmOpen || swarmExpandProgress > 0.001) ? Math.round(compactPanelHeight + (expandedSwarmHeight - compactPanelHeight) * swarmExpandProgress) : nonEditingContentHeight + bodyTop + 12
     height: embeddedMode ? baseCloudHeight : Math.round(baseCloudHeight * editorScaleFactor)
-    visible: embeddedMode || (allowed && actor && actor.visible && actor.inputReady && (pocketOpen || swarmOpen || AquaMind.text.length > 0 || AquaMind.conversationOpen || AquaMind.contextOpen))
+    visible: embeddedMode || (allowed && actor && actor.visible && actor.inputReady && (pocketOpen || wardrobeOpen || swarmOpen || AquaMind.text.length > 0 || AquaMind.conversationOpen || AquaMind.contextOpen))
     readonly property real actorVisualScale: (visible && actor) ? Math.max(.1, Number(actor.scale) || 1) : 1
     readonly property real actorVisualWidth: (visible && actor) ? actor.width * actorVisualScale : 0
     readonly property real actorVisualHeight: (visible && actor) ? actor.height * actorVisualScale : 0
@@ -1525,6 +1708,10 @@ Item {
     RowLayout {
         id: unifiedHeader
         objectName: "aquaUnifiedHeader"
+        readonly property bool _lightSurface: Qt.color(root.colTonalBase).hslLightness > 0.55
+        readonly property color _ink: _lightSurface ? Appearance.colors.colOnLayer1 : AbyssStyle.textColor
+        readonly property color _mutedInk: _lightSurface ? ColorUtils.applyAlpha(Appearance.colors.colOnLayer1, 0.68) : AbyssStyle.textColorMuted
+        readonly property color _accent: _lightSurface ? Appearance.colors.colPrimary : AbyssStyle.accent
         visible: root.panelMode
         x: 12
         y: 10
@@ -1546,6 +1733,11 @@ Item {
             colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.24)
             colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.32)
             onClicked: {
+                if (root.wardrobeOpen) {
+                    root.wardrobeOpen = false;
+                    if (!root.embeddedMode)
+                        AquaMind.openChat();
+                }
                 if (root.pocketOpen) {
                     if (root.embeddedMode)
                         root.embeddedPocketOpen = false;
@@ -1568,7 +1760,7 @@ Item {
                     anchors.centerIn: parent
                     text: root.sidebarOpen ? "left_panel_close" : "left_panel_open"
                     iconSize: 16
-                    color: sidebarToggleBtn.toggled ? AbyssStyle.accent : AbyssStyle.textColor
+                    color: sidebarToggleBtn.toggled ? unifiedHeader._accent : unifiedHeader._ink
                 }
             }
         }
@@ -1581,7 +1773,7 @@ Item {
             radius: 15
             color: root.colBoxLayer
             border.width: 1
-            border.color: Qt.alpha(AbyssStyle.textColor, 0.09)
+            border.color: Qt.alpha(unifiedHeader._ink, 0.10)
             RowLayout {
                 anchors.fill: parent
                 anchors.margins: 3
@@ -1590,19 +1782,66 @@ Item {
                     id: chatTabBtn
                     objectName: "aquaUnifiedChatTab"
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     Layout.fillHeight: true
                     implicitHeight: 24
                     buttonRadius: 12
                     toggled: root.editing
                     colBackground: "transparent"
-                    colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.12)
-                    colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.22)
-                    colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.30)
+                    colBackgroundHover: Qt.alpha(unifiedHeader._accent, 0.12)
+                    colBackgroundToggled: Qt.alpha(unifiedHeader._accent, 0.22)
+                    colBackgroundToggledHover: Qt.alpha(unifiedHeader._accent, 0.30)
                     onClicked: {
+                        root.wardrobeOpen = false;
                         if (root.embeddedMode)
                             root.embeddedPocketOpen = false;
                         else
                             AquaMind.openChat();
+                    }
+                    Timer {
+                        id: chatTabSpringTimer
+                        interval: 350
+                        repeat: false
+                        onTriggered: {
+                            if (chatTabDropArea.containsDrag && (root.pocketOpen || root.wardrobeOpen)) {
+                                root.wardrobeOpen = false;
+                                if (root.embeddedMode)
+                                    root.embeddedPocketOpen = false;
+                                else
+                                    AquaMind.openChat();
+                            }
+                        }
+                    }
+                    DropArea {
+                        id: chatTabDropArea
+                        objectName: "aquaUnifiedChatTabDropArea"
+                        anchors.fill: parent
+                        onEntered: drag => {
+                            drag.accepted = false;
+                            if (root._acceptsFileDrag(drag)) {
+                                drag.accept(Qt.CopyAction);
+                                if (root.pocketOpen || root.wardrobeOpen)
+                                    chatTabSpringTimer.restart();
+                            }
+                        }
+                        onPositionChanged: drag => {
+                            drag.accepted = false;
+                            if (root._acceptsFileDrag(drag))
+                                drag.accept(Qt.CopyAction);
+                        }
+                        onExited: chatTabSpringTimer.stop()
+                        onDropped: drop => {
+                            chatTabSpringTimer.stop();
+                            drop.accepted = false;
+                            root._attachDroppedEventToChat(drop);
+                        }
+                    }
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 12
+                        color: "transparent"
+                        border.width: chatTabDropArea.containsDrag ? 1.5 : 0
+                        border.color: unifiedHeader._accent
                     }
                     StyledToolTip {
                         extraVisibleCondition: chatTabBtn.buttonHovered
@@ -1610,23 +1849,40 @@ Item {
                     }
                     contentItem: Item {
                         clip: true
-                        Row {
+                        RowLayout {
                             anchors.centerIn: parent
-                            spacing: 5
+                            width: Math.min(implicitWidth, Math.max(0, parent.width - 6))
+                            spacing: 4
                             MaterialSymbol {
-                                anchors.verticalCenter: parent.verticalCenter
+                                Layout.alignment: Qt.AlignVCenter
                                 text: AquaMind.activeProject ? "folder_special" : "auto_awesome"
                                 iconSize: 15
-                                color: chatTabBtn.toggled ? AbyssStyle.accent : AbyssStyle.textColorMuted
+                                color: chatTabBtn.toggled ? unifiedHeader._accent : unifiedHeader._mutedInk
                             }
                             StyledText {
-                                anchors.verticalCenter: parent.verticalCenter
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                Layout.alignment: Qt.AlignVCenter
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
                                 text: Translation.tr("Chat")
                                 wrapMode: Text.NoWrap
                                 elide: Text.ElideRight
                                 font.pixelSize: Appearance.font.pixelSize.smallest
                                 font.weight: chatTabBtn.toggled ? Font.DemiBold : Font.Normal
-                                color: chatTabBtn.toggled ? AbyssStyle.textColor : AbyssStyle.textColorMuted
+                                color: chatTabBtn.toggled ? unifiedHeader._ink : unifiedHeader._mutedInk
+                            }
+                            Rectangle {
+                                id: chatThinkingDot
+                                objectName: "aquaChatThinkingDot"
+                                visible: (root.pocketOpen || root.wardrobeOpen) && (AquaMind.busy || AquaMind.isWorking)
+                                Layout.alignment: Qt.AlignVCenter
+                                Layout.preferredWidth: 6
+                                Layout.preferredHeight: 6
+                                width: 6
+                                height: 6
+                                radius: 3
+                                color: unifiedHeader._accent
                             }
                         }
                     }
@@ -1636,34 +1892,130 @@ Item {
                     objectName: "aquaUnifiedPocketTab"
                     visible: AquaPocket.permitted
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     Layout.fillHeight: true
                     implicitHeight: 24
                     buttonRadius: 12
                     toggled: root.pocketOpen
                     colBackground: "transparent"
-                    colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.12)
-                    colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.22)
-                    colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.30)
+                    colBackgroundHover: Qt.alpha(unifiedHeader._accent, 0.12)
+                    colBackgroundToggled: Qt.alpha(unifiedHeader._accent, 0.22)
+                    colBackgroundToggledHover: Qt.alpha(unifiedHeader._accent, 0.30)
                     onClicked: {
                         root.swarmOpen = false;
                         root.openPocket();
                     }
+                    Timer {
+                        id: pocketTabSpringTimer
+                        interval: 350
+                        repeat: false
+                        onTriggered: {
+                            if (pocketTabDropArea.containsDrag && !root.pocketOpen) {
+                                root.swarmOpen = false;
+                                root.openPocket();
+                            }
+                        }
+                    }
+                    DropArea {
+                        id: pocketTabDropArea
+                        objectName: "aquaUnifiedPocketTabDropArea"
+                        anchors.fill: parent
+                        enabled: AquaPocket.permitted && AquaPocket.canSelect
+                        onEntered: drag => {
+                            drag.accepted = false;
+                            if (root._acceptsPocketTabDrag(drag)) {
+                                drag.accept(Qt.CopyAction);
+                                if (!root.pocketOpen)
+                                    pocketTabSpringTimer.restart();
+                            }
+                        }
+                        onPositionChanged: drag => {
+                            drag.accepted = false;
+                            if (root._acceptsPocketTabDrag(drag))
+                                drag.accept(Qt.CopyAction);
+                        }
+                        onExited: pocketTabSpringTimer.stop()
+                        onDropped: drop => {
+                            pocketTabSpringTimer.stop();
+                            drop.accepted = false;
+                            root._saveDroppedEventToPocket(drop);
+                        }
+                    }
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 12
+                        color: "transparent"
+                        border.width: pocketTabDropArea.containsDrag ? 1.5 : 0
+                        border.color: unifiedHeader._accent
+                    }
                     contentItem: Item {
-                        Row {
+                        clip: true
+                        RowLayout {
                             anchors.centerIn: parent
-                            spacing: 5
+                            width: Math.min(implicitWidth, Math.max(0, parent.width - 6))
+                            spacing: 3
                             MaterialSymbol {
-                                anchors.verticalCenter: parent.verticalCenter
+                                Layout.alignment: Qt.AlignVCenter
                                 text: "inventory_2"
-                                iconSize: 15
-                                color: pocketTabBtn.toggled ? AbyssStyle.accent : AbyssStyle.textColorMuted
+                                iconSize: 14
+                                color: pocketTabBtn.toggled ? unifiedHeader._accent : unifiedHeader._mutedInk
                             }
                             StyledText {
-                                anchors.verticalCenter: parent.verticalCenter
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                Layout.alignment: Qt.AlignVCenter
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
                                 text: AquaPocket.items.length > 0 ? Translation.tr("Pocket") + " (" + AquaPocket.items.length + ")" : Translation.tr("Pocket")
+                                elide: Text.ElideRight
                                 font.pixelSize: Appearance.font.pixelSize.smallest
                                 font.weight: pocketTabBtn.toggled ? Font.DemiBold : Font.Normal
-                                color: pocketTabBtn.toggled ? AbyssStyle.textColor : AbyssStyle.textColorMuted
+                                color: pocketTabBtn.toggled ? unifiedHeader._ink : unifiedHeader._mutedInk
+                            }
+                        }
+                    }
+                }
+                RippleButton {
+                    id: wardrobeTabBtn
+                    objectName: "aquaUnifiedWardrobeTab"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.fillHeight: true
+                    implicitHeight: 24
+                    buttonRadius: 12
+                    toggled: root.wardrobeOpen
+                    colBackground: "transparent"
+                    colBackgroundHover: Qt.alpha(unifiedHeader._accent, 0.12)
+                    colBackgroundToggled: Qt.alpha(unifiedHeader._accent, 0.22)
+                    colBackgroundToggledHover: Qt.alpha(unifiedHeader._accent, 0.30)
+                    onClicked: root.openWardrobe()
+                    StyledToolTip {
+                        extraVisibleCondition: wardrobeTabBtn.buttonHovered
+                        text: Translation.tr("Habit Rewards & Wardrobe")
+                    }
+                    contentItem: Item {
+                        clip: true
+                        RowLayout {
+                            anchors.centerIn: parent
+                            width: Math.min(implicitWidth, Math.max(0, parent.width - 6))
+                            spacing: 3
+                            MaterialSymbol {
+                                Layout.alignment: Qt.AlignVCenter
+                                text: "checkroom"
+                                iconSize: 14
+                                color: wardrobeTabBtn.toggled ? unifiedHeader._accent : unifiedHeader._mutedInk
+                            }
+                            StyledText {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                Layout.alignment: Qt.AlignVCenter
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                text: Translation.tr("Wardrobe")
+                                elide: Text.ElideRight
+                                font.pixelSize: Appearance.font.pixelSize.smallest
+                                font.weight: wardrobeTabBtn.toggled ? Font.DemiBold : Font.Normal
+                                color: wardrobeTabBtn.toggled ? unifiedHeader._ink : unifiedHeader._mutedInk
                             }
                         }
                     }
@@ -1721,7 +2073,7 @@ Item {
                     anchors.centerIn: parent
                     text: "keep"
                     iconSize: 14
-                    color: pinChatQuickBtn.toggled ? AbyssStyle.accent : AbyssStyle.textColorMuted
+                    color: pinChatQuickBtn.toggled ? unifiedHeader._accent : unifiedHeader._mutedInk
                 }
             }
         }
@@ -1736,9 +2088,9 @@ Item {
             buttonRadius: 15
             toggled: root.swarmOpen
             colBackground: root.colBoxLayer
-            colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.16)
-            colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.24)
-            colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.32)
+            colBackgroundHover: Qt.alpha(unifiedHeader._accent, 0.16)
+            colBackgroundToggled: Qt.alpha(unifiedHeader._accent, 0.24)
+            colBackgroundToggledHover: Qt.alpha(unifiedHeader._accent, 0.32)
             onClicked: {
                 if (root.swarmOpen) {
                     root.swarmOpen = false;
@@ -1755,7 +2107,7 @@ Item {
                     anchors.centerIn: parent
                     text: root.swarmOpen ? "right_panel_close" : "right_panel_open"
                     iconSize: 16
-                    color: swarmSidebarToggleBtn.toggled || AquaMind.swarmBusy ? AbyssStyle.accent : AbyssStyle.textColor
+                    color: swarmSidebarToggleBtn.toggled || AquaMind.swarmBusy ? unifiedHeader._accent : unifiedHeader._ink
                 }
                 Rectangle {
                     visible: AquaMind.swarmBusy || AquaMind.swarmMembers.length > 1
@@ -1806,7 +2158,7 @@ Item {
     Loader {
         id: chatSidebarLoader
         objectName: "aquaChatSidebar"
-        active: root.sidebarOpen && root.editing && !root.pocketOpen && !root.swarmCoversChatBody
+        active: root.sidebarOpen && root.editing && !root.pocketOpen && !root.wardrobeOpen && !root.swarmCoversChatBody
         visible: active
         z: 4
         x: 12
@@ -1820,7 +2172,7 @@ Item {
         function threadMatchesFilter(thread): bool {
             return item ? item.threadMatchesFilter(thread) : false;
         }
-        asynchronous: false
+        asynchronous: (Quickshell.env("QT_QUICK_BACKEND") !== "software") && status !== Loader.Ready
         sourceComponent: Component {
             AquaChatSidebar {
                 anchors.fill: parent
@@ -1831,7 +2183,7 @@ Item {
                     root.pendingJumpTurnIndex = Number(matchedTurnIndex);
                     if (!targetThread || targetThread === AquaMind.activeThreadId) {
                         Qt.callLater(() => {
-                            if (root.pendingJumpTurnIndex >= 0 && (!root.pendingJumpThreadId || root.pendingJumpThreadId === AquaMind.activeThreadId)) {
+                            if (typeof root !== "undefined" && root && root.pendingJumpTurnIndex >= 0 && (!root.pendingJumpThreadId || root.pendingJumpThreadId === AquaMind.activeThreadId)) {
                                 const targetIdx = root.pendingJumpTurnIndex;
                                 if (root.jumpToChatTurn(targetIdx)) {
                                     root.pendingJumpTurnIndex = -1;
@@ -1893,7 +2245,7 @@ Item {
 
     Item {
         id: content
-        visible: !root.pocketOpen
+        visible: !root.pocketOpen && !root.wardrobeOpen
         z: 6
         x: 12 + root.sidebarOffset
         y: root.bodyTop
@@ -1939,6 +2291,110 @@ Item {
             font.pixelSize: Appearance.font.pixelSize.small
             Accessible.description: AquaMind.source === "ai" ? "AI reply" : "Companion message"
             onLinkActivated: link => root.handleBubbleLink(link, -1)
+        }
+        Row {
+            id: mascotHoverActions
+            objectName: "aquaMascotHoverActions"
+            visible: !root.editing && !AquaMind.contextOpen && AquaMind.source === "mascot" && root.cloudHovered && AquaMind.text.length > 0
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.topMargin: -4
+            anchors.rightMargin: -2
+            spacing: 4
+            z: 22
+            RippleButton {
+                id: mascotReplyBtn
+                objectName: "aquaMascotReplyBtn"
+                height: 22
+                implicitHeight: 22
+                implicitWidth: mascotReplyInner.implicitWidth + 12
+                padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
+                buttonRadius: 11
+                colBackground: Qt.alpha(AbyssStyle.accent, 0.16)
+                colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.28)
+                onClicked: AquaMind.replyToMascotRemark()
+                contentItem: Item {
+                    anchors.fill: parent
+                    Row {
+                        id: mascotReplyInner
+                        anchors.centerIn: parent
+                        spacing: 3
+                        MaterialSymbol { anchors.verticalCenter: parent.verticalCenter; text: "chat_bubble_outline"; iconSize: 12; color: AbyssStyle.accent }
+                        StyledText { anchors.verticalCenter: parent.verticalCenter; text: Translation.tr("Reply"); font.pixelSize: Appearance.font.pixelSize.smallest - 1; color: AbyssStyle.textColor }
+                    }
+                }
+            }
+            RippleButton {
+                id: mascotDismissBtn
+                objectName: "aquaMascotDismissBtn"
+                width: 22; height: 22
+                implicitWidth: 22; implicitHeight: 22
+                padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
+                buttonRadius: 11
+                colBackground: root.colBoxLayer
+                colBackgroundHover: root.colBoxHover
+                onClicked: AquaMind.dismissMascotRemark()
+                contentItem: MaterialSymbol { anchors.centerIn: parent; text: "close"; iconSize: 13; color: Appearance.colors.colSubtext }
+            }
+        }
+        Row {
+            id: mascotActionChipRow
+            objectName: "aquaMascotActionChipRow"
+            visible: !root.editing && AquaMind.source === "mascot" && Boolean(AquaMind.lastMascotActionChip && AquaMind.lastMascotActionChip.label)
+            x: 0
+            y: speechText.y + speechText.implicitHeight + content.spacing
+            width: content.width
+            height: visible ? 26 : 0
+            spacing: 6
+            RippleButton {
+                id: mascotActionChipBtn
+                objectName: "aquaMascotActionChipBtn"
+                height: 24
+                width: Math.min(content.width, mascotChipInnerRow.implicitWidth + 18)
+                implicitWidth: width
+                implicitHeight: 24
+                padding: 0
+                leftPadding: 0
+                rightPadding: 0
+                topPadding: 0
+                bottomPadding: 0
+                buttonRadius: 12
+                colBackground: Qt.alpha(AbyssStyle.accent, 0.14)
+                colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.24)
+                onClicked: {
+                    const chip = AquaMind.lastMascotActionChip;
+                    AquaMind.dismissMascotRemark();
+                    if (chip && chip.prompt) {
+                        AquaMind.openChat();
+                        AquaMind.sendMessage(String(chip.prompt));
+                    }
+                }
+                contentItem: Item {
+                    anchors.fill: parent
+                    clip: true
+                    Row {
+                        id: mascotChipInnerRow
+                        anchors.centerIn: parent
+                        spacing: 5
+                        MaterialSymbol {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "auto_awesome"
+                            iconSize: 12
+                            color: AbyssStyle.accent
+                        }
+                        StyledText {
+                            id: mascotChipLbl
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: String(AquaMind.lastMascotActionChip?.label ?? "")
+                            maximumLineCount: 1
+                            elide: Text.ElideRight
+                            font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                            font.weight: Font.Medium
+                            color: AbyssStyle.textColor
+                        }
+                    }
+                }
+            }
         }
         ColumnLayout {
             id: todayContextRows
@@ -2094,7 +2550,7 @@ Item {
                                     root.chatCheckInField = "weight";
                                     chatWeightField.text = AquaMind.userWeight;
                                     Qt.callLater(() => {
-                                        if (chatWeightField.visible) {
+                                        if (!root._destroyed && chatWeightField && chatWeightField.visible) {
                                             chatWeightField.forceActiveFocus();
                                             chatWeightField.selectAll();
                                         }
@@ -5063,11 +5519,137 @@ Item {
             }
 
             Rectangle {
+                id: crashRecoveryBanner
+                objectName: "aquaCrashRecoveryBanner"
+                visible: root.editing && !root.voiceStageActive && AquaMind.crashRecoveryVisible === true
+                x: 0
+                y: (profileBox.visible ? profileBox.height + controlsColumn.spacing : 0) + (clarificationCard.visible ? clarificationCard.height + controlsColumn.spacing : 0) + (slashCommandPopup.visible ? slashCommandPopup.height + controlsColumn.spacing : 0) + (toastBanner.visible ? toastBanner.height + controlsColumn.spacing : 0)
+                width: content.width
+                height: visible ? implicitHeight : 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: visible ? implicitHeight : 0
+                implicitHeight: crashRow.implicitHeight + 10
+                radius: Math.max(9, Math.min(12, root.edgeRadius - 6))
+                color: Qt.alpha(Appearance.colors.colError, 0.14)
+                border.width: 1
+                border.color: Qt.alpha(Appearance.colors.colError, 0.36)
+                clip: true
+
+                RowLayout {
+                    id: crashRow
+                    anchors.fill: parent
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 6
+                    anchors.topMargin: 5
+                    anchors.bottomMargin: 5
+                    spacing: 5
+
+                    MaterialSymbol {
+                        text: "healing"
+                        iconSize: 15
+                        textRenderType: Text.CurveRendering
+                        color: Appearance.colors.colError
+                    }
+                    StyledText {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: String(AquaMind.crashRecoveryMessage || "Companion turn failed.")
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                        font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                        color: AbyssStyle.textColor
+                    }
+                    RippleButton {
+                        objectName: "aquaCrashRetryBtn"
+                        Layout.preferredWidth: retryLbl.implicitWidth + 10
+                        Layout.preferredHeight: 20
+                        implicitHeight: 20
+                        buttonRadius: 10
+                        colBackground: Qt.alpha(AbyssStyle.accent, 0.22)
+                        colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.34)
+                        onClicked: AquaMind.retryLastTurn()
+                        contentItem: StyledText {
+                            id: retryLbl
+                            anchors.fill: parent
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            text: "Retry"
+                            font.pixelSize: Appearance.font.pixelSize.smallest - 2
+                            font.weight: Font.DemiBold
+                            color: AbyssStyle.accent
+                        }
+                    }
+                    RippleButton {
+                        objectName: "aquaCrashLocalBtn"
+                        visible: !AquaMind.localOnly
+                        Layout.preferredWidth: localBtnLbl.implicitWidth + 10
+                        Layout.preferredHeight: 20
+                        implicitHeight: 20
+                        buttonRadius: 10
+                        colBackground: root.colBoxLayer
+                        colBackgroundHover: root.colBoxHover
+                        onClicked: AquaMind.switchToLocalFallbackAndRetry()
+                        contentItem: StyledText {
+                            id: localBtnLbl
+                            anchors.fill: parent
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            text: "Local"
+                            font.pixelSize: Appearance.font.pixelSize.smallest - 2
+                            color: AbyssStyle.textColor
+                        }
+                    }
+                    RippleButton {
+                        objectName: "aquaCrashDiagBtn"
+                        Layout.preferredWidth: diagBtnLbl.implicitWidth + 10
+                        Layout.preferredHeight: 20
+                        implicitHeight: 20
+                        buttonRadius: 10
+                        enabled: !AquaMind.crashDiagnoseBusy
+                        colBackground: root.colBoxLayer
+                        colBackgroundHover: root.colBoxHover
+                        onClicked: AquaMind.runAlisLogsDiagnose()
+                        contentItem: StyledText {
+                            id: diagBtnLbl
+                            anchors.fill: parent
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            text: AquaMind.crashDiagnoseBusy ? "…" : "Diagnose"
+                            font.pixelSize: Appearance.font.pixelSize.smallest - 2
+                            color: AbyssStyle.textColor
+                        }
+                    }
+                    RippleButton {
+                        objectName: "aquaCrashDismissBtn"
+                        Layout.preferredWidth: 20
+                        Layout.preferredHeight: 20
+                        implicitWidth: 20
+                        implicitHeight: 20
+                        buttonRadius: 10
+                        colBackground: "transparent"
+                        colBackgroundHover: root.colBoxHover
+                        onClicked: AquaMind.dismissCrashRecovery()
+                        contentItem: Item {
+                            MaterialSymbol {
+                                anchors.centerIn: parent
+                                text: "close"
+                                iconSize: 13
+                                textRenderType: Text.CurveRendering
+                                color: Appearance.colors.colSubtext
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
                 id: composer
                 objectName: "aquaChatComposer"
                 visible: root.editing
                 x: 0
-                y: (profileBox.visible ? profileBox.height + controlsColumn.spacing : 0) + (clarificationCard.visible ? clarificationCard.height + controlsColumn.spacing : 0) + (slashCommandPopup.visible ? slashCommandPopup.height + controlsColumn.spacing : 0) + (toastBanner.visible ? toastBanner.height + controlsColumn.spacing : 0)
+                y: (profileBox.visible ? profileBox.height + controlsColumn.spacing : 0) + (clarificationCard.visible ? clarificationCard.height + controlsColumn.spacing : 0) + (slashCommandPopup.visible ? slashCommandPopup.height + controlsColumn.spacing : 0) + (toastBanner.visible ? toastBanner.height + controlsColumn.spacing : 0) + (crashRecoveryBanner.visible ? crashRecoveryBanner.height + controlsColumn.spacing : 0)
                 width: content.width
                 height: implicitHeight
                 Layout.fillWidth: true
@@ -5076,7 +5658,7 @@ Item {
                 radius: Math.max(12, Math.min(18, root.edgeRadius - 4))
                 color: root.voiceStageActive ? ColorUtils.transparentize(ColorUtils.mix(root.voiceLayer1Color, root.voiceContainerColor, 0.78), 0.08) : root.colBoxLayer
                 border.width: 1
-                border.color: chatImageDropArea.containsDrag ? AbyssStyle.accent : (root.voiceStageActive ? ColorUtils.transparentize(root.voiceAccentColor, 0.45) : (root.slashMenuOpen ? Qt.alpha(AbyssStyle.accent, 0.35) : Qt.alpha(AbyssStyle.textColor, .09)))
+                border.color: (chatImageDropArea.containsDrag || chatBodyDropArea.containsDrag) ? AbyssStyle.accent : (root.voiceStageActive ? ColorUtils.transparentize(root.voiceAccentColor, 0.45) : (root.slashMenuOpen ? Qt.alpha(AbyssStyle.accent, 0.35) : Qt.alpha(AbyssStyle.textColor, .09)))
                 Behavior on color {
                     ColorAnimation {
                         duration: 160
@@ -5093,24 +5675,19 @@ Item {
                     id: chatImageDropArea
                     objectName: "aquaChatDropArea"
                     anchors.fill: parent
+                    onEntered: drag => {
+                        drag.accepted = false;
+                        if (root._acceptsFileDrag(drag))
+                            drag.accept(Qt.CopyAction);
+                    }
+                    onPositionChanged: drag => {
+                        drag.accepted = false;
+                        if (root._acceptsFileDrag(drag))
+                            drag.accept(Qt.CopyAction);
+                    }
                     onDropped: drop => {
-                        let handled = false;
-                        if (drop.hasUrls && Array.isArray(drop.urls)) {
-                            for (let i = 0; i < drop.urls.length; ++i) {
-                                const u = String(drop.urls[i]);
-                                if (AquaMind.attachImage(u) || AquaMind.attachFile(u))
-                                    handled = true;
-                            }
-                        }
-                        if (!handled && drop.hasText && drop.text) {
-                            const lines = String(drop.text).split(/\r?\n/);
-                            for (let j = 0; j < lines.length; ++j) {
-                                if (AquaMind.attachImage(lines[j]) || AquaMind.attachFile(lines[j]))
-                                    handled = true;
-                            }
-                        }
-                        if (handled)
-                            drop.accept(Qt.CopyAction);
+                        drop.accepted = false;
+                        root._attachDroppedEventToChat(drop);
                     }
                 }
                 Item {
@@ -5574,7 +6151,7 @@ Item {
                                 if (root.profileStage === 2) {
                                     root.profileStage = 0;
                                     Qt.callLater(() => {
-                                        if (root.editing)
+                                        if (!root._destroyed && root.editing && message)
                                             message.forceActiveFocus();
                                     });
                                 } else {
@@ -5588,7 +6165,7 @@ Item {
                                     event.accepted = true;
                                     root.profileStage = 0;
                                     Qt.callLater(() => {
-                                        if (root.editing && !root.voiceStageActive)
+                                        if (!root._destroyed && root.editing && !root.voiceStageActive)
                                             root.focusPrimaryInput();
                                     });
                                 } else if (root.handleEscape()) {
@@ -5636,7 +6213,7 @@ Item {
                                 if (root.profileStage === 1) {
                                     root.profileStage = 0;
                                     Qt.callLater(() => {
-                                        if (root.editing)
+                                        if (!root._destroyed && root.editing && message)
                                             message.forceActiveFocus();
                                     });
                                 } else {
@@ -5648,7 +6225,7 @@ Item {
                                     event.accepted = true;
                                     root.profileStage = 0;
                                     Qt.callLater(() => {
-                                        if (root.editing && !root.voiceStageActive)
+                                        if (!root._destroyed && root.editing && !root.voiceStageActive)
                                             root.focusPrimaryInput();
                                     });
                                 } else if (root.handleEscape()) {
@@ -5759,27 +6336,13 @@ Item {
                         readonly property color voiceOnAccentColor: root.voiceOnAccentColor
                         readonly property color voiceOnContainerColor: root.voiceOnContainerColor
 
-                        // Ambient radial/linear glow backdrop inside the voice stage
+                        // Solid-tonal Voice Stage Backdrop (no Gradient overlays)
                         Rectangle {
                             id: voiceStageBackdrop
                             objectName: "aquaVoiceStageBackdrop"
                             anchors.fill: parent
                             radius: Math.max(10, composer.radius - 4)
-                            gradient: Gradient {
-                                orientation: Gradient.Horizontal
-                                GradientStop {
-                                    position: 0.0
-                                    color: ColorUtils.transparentize(root.voiceContainerColor, 0.55)
-                                }
-                                GradientStop {
-                                    position: 0.52
-                                    color: ColorUtils.transparentize(root.voiceLayer1Color, 0.25)
-                                }
-                                GradientStop {
-                                    position: 1.0
-                                    color: ColorUtils.transparentize(Appearance.colors.colSecondaryContainer, 0.65)
-                                }
-                            }
+                            color: ColorUtils.transparentize(ColorUtils.mix(root.voiceLayer1Color, root.voiceContainerColor, 0.36), 0.14)
                         }
 
                         // Top Header Row: Status Badge + Live Elapsed Timer
@@ -5799,9 +6362,13 @@ Item {
                                 width: Math.max(44, Math.min(parent.width - timerBadgePill.width - 6, statusBadgeRow.implicitWidth + 12))
                                 radius: 8.5
                                 clip: true
-                                color: ColorUtils.transparentize(root.voiceContainerColor, 0.35)
+                                color: AquaMind.voiceErrorNotice.length > 0 ? ColorUtils.transparentize(Appearance.colors.colErrorContainer ?? root.voiceContainerColor, 0.30) : ColorUtils.transparentize(root.voiceContainerColor, 0.35)
                                 border.width: 1
-                                border.color: ColorUtils.transparentize(root.voiceAccentColor, 0.55)
+                                border.color: AquaMind.voiceErrorNotice.length > 0 ? ColorUtils.transparentize(Appearance.colors.colError, 0.45) : ColorUtils.transparentize(root.voiceAccentColor, 0.55)
+                                StyledToolTip {
+                                    extraVisibleCondition: AquaMind.voiceErrorNotice.length > 0
+                                    text: AquaMind.voiceErrorNotice
+                                }
 
                                 Row {
                                     id: statusBadgeRow
@@ -5816,7 +6383,7 @@ Item {
                                         height: 6
                                         radius: 3
                                         anchors.verticalCenter: parent.verticalCenter
-                                        color: root.voiceAccentColor
+                                        color: AquaMind.voiceErrorNotice.length > 0 ? Appearance.colors.colError : root.voiceAccentColor
                                         opacity: (root.hasVoiceAudioInput || AquaMind.voiceTranscribing) ? (0.55 + 0.45 * Math.abs(Math.sin(root.voiceWavePhase * 1.4))) : 0.78
                                     }
 
@@ -5824,12 +6391,12 @@ Item {
                                         id: voiceStatusLabel
                                         objectName: "aquaVoiceStatusLabel"
                                         anchors.verticalCenter: parent.verticalCenter
-                                        width: Math.max(24, Math.min(180, voiceStageHeader.width - timerBadgePill.width - 30, implicitWidth))
-                                        text: AquaMind.voiceTranscribing ? "Transcribing..." : "Listening"
+                                        width: Math.max(24, Math.min(220, voiceStageHeader.width - timerBadgePill.width - 30, implicitWidth))
+                                        text: AquaMind.voiceTranscribing ? "Transcribing..." : (AquaMind.voiceErrorNotice.length > 0 ? (AquaMind.cloudSttBlockedByLocalOnly ? "Local-only (STT blocked)" : "STT unavailable") : "Listening")
                                         elide: Text.ElideRight
                                         font.pixelSize: Appearance.font.pixelSize.smallest - 1
                                         font.weight: Font.DemiBold
-                                        color: root.voiceOnContainerColor
+                                        color: AquaMind.voiceErrorNotice.length > 0 ? Appearance.colors.colError : root.voiceOnContainerColor
                                     }
                                 }
                             }
@@ -5926,18 +6493,7 @@ Item {
                                     width: 16
                                     height: 16
                                     radius: 8
-                                    readonly property color coreTopColor: root.voiceAccentColor
-                                    readonly property color coreBottomColor: ColorUtils.mix(root.voiceAccentColor, root.voiceContainerColor, 0.65)
-                                    gradient: Gradient {
-                                        GradientStop {
-                                            position: 0.0
-                                            color: orbCoreCircle.coreTopColor
-                                        }
-                                        GradientStop {
-                                            position: 1.0
-                                            color: orbCoreCircle.coreBottomColor
-                                        }
-                                    }
+                                    color: root.voiceAccentColor
 
                                     MaterialSymbol {
                                         id: orbCoreIcon
@@ -5982,8 +6538,6 @@ Item {
                                             objectName: "aquaVoiceWaveBar-" + index
                                             readonly property real barFraction: index / Math.max(1, voiceWaveform.barCount - 1)
                                             readonly property real targetBarHeight: root.voiceBarHeight(index, voiceWaveform.barCount, root.voiceWavePhase, AquaMind.voiceRecording, AquaMind.voiceTranscribing, root.activeVoiceLevel, AquaMind.voiceInputHasBands ? AquaMind.voiceInputBands : null)
-                                            readonly property color topStopColor: ColorUtils.mix(root.voiceAccentColor, root.voiceOnContainerColor, 0.72 - 0.35 * waveBar.barFraction)
-                                            readonly property color bottomStopColor: ColorUtils.transparentize(ColorUtils.mix(root.voiceAccentColor, root.voiceContainerColor, 0.55), 0.18)
                                             width: Math.max(2.0, Math.min(5.0, (voiceWaveform.width - (voiceWaveform.barCount - 1) * waveBarRow.spacing) / voiceWaveform.barCount))
                                             height: targetBarHeight
                                             Behavior on height {
@@ -5995,16 +6549,7 @@ Item {
                                             }
                                             anchors.verticalCenter: parent.verticalCenter
                                             radius: width / 2
-                                            gradient: Gradient {
-                                                GradientStop {
-                                                    position: 0.0
-                                                    color: waveBar.topStopColor
-                                                }
-                                                GradientStop {
-                                                    position: 1.0
-                                                    color: waveBar.bottomStopColor
-                                                }
-                                            }
+                                            color: ColorUtils.mix(root.voiceAccentColor, root.voiceOnContainerColor, 0.65 - 0.30 * waveBar.barFraction)
                                         }
                                     }
                                 }
@@ -6208,6 +6753,63 @@ Item {
                 }
             }
         }
+        DropArea {
+            id: chatBodyDropArea
+            objectName: "aquaChatBodyDropArea"
+            anchors.fill: parent
+            z: 40
+            enabled: root.editing && !root.pocketOpen && !root.wardrobeOpen
+            onEntered: drag => {
+                drag.accepted = false;
+                if (root._acceptsFileDrag(drag))
+                    drag.accept(Qt.CopyAction);
+            }
+            onPositionChanged: drag => {
+                drag.accepted = false;
+                if (root._acceptsFileDrag(drag))
+                    drag.accept(Qt.CopyAction);
+            }
+            onDropped: drop => {
+                drop.accepted = false;
+                root._attachDroppedEventToChat(drop);
+            }
+        }
+        Rectangle {
+            id: chatDropOverlay
+            objectName: "aquaChatDropOverlay"
+            anchors.fill: parent
+            z: 41
+            visible: chatBodyDropArea.containsDrag || chatImageDropArea.containsDrag
+            radius: 12
+            color: Qt.alpha(AbyssStyle.accent, 0.10)
+            border.width: 2
+            border.color: AbyssStyle.accent
+            Rectangle {
+                anchors.centerIn: parent
+                height: 30
+                width: Math.min(parent.width - 20, chatDropPillRow.implicitWidth + 20)
+                radius: 15
+                color: root.colBoxLayer
+                border.width: 1
+                border.color: AbyssStyle.accent
+                RowLayout {
+                    id: chatDropPillRow
+                    anchors.centerIn: parent
+                    spacing: 6
+                    MaterialSymbol {
+                        text: "attach_file"
+                        iconSize: 15
+                        color: AbyssStyle.accent
+                    }
+                    StyledText {
+                        text: Translation.tr("Drop to attach to Chat")
+                        font.pixelSize: Appearance.font.pixelSize.smaller
+                        font.weight: Font.DemiBold
+                        color: AbyssStyle.textColor
+                    }
+                }
+            }
+        }
     }
     // Draggable edge resize handle for Chatbox Right Swarm Sidebar
     Item {
@@ -6274,8 +6876,10 @@ Item {
                 onPrefillChatRequested: text => {
                     message.text = text;
                     Qt.callLater(() => {
-                        message.forceActiveFocus();
-                        message.cursorPosition = message.text.length;
+                        if (!root._destroyed && message) {
+                            message.forceActiveFocus();
+                            message.cursorPosition = message.text.length;
+                        }
                     });
                 }
             }
@@ -6297,7 +6901,24 @@ Item {
             }
         }
     }
+    Loader {
+        id: wardrobePaneLoader
+        x: 12
+        y: root.bodyTop
+        width: parent.width - 24
+        height: Math.max(0, parent.height - root.bodyTop - 12)
+        active: root.wardrobeOpen
+        asynchronous: status !== Loader.Ready && (typeof Quickshell === "undefined" || Quickshell.env("QT_QUICK_BACKEND") !== "software")
+        sourceComponent: Component {
+            AquaWardrobePane {
+                actor: root.actor
+                embeddedMode: root.embeddedMode
+                onCloseRequested: root.wardrobeOpen = false
+            }
+        }
+    }
     function openSwarm(): void {
+        root.wardrobeOpen = false;
         if (root.pocketOpen) {
             if (root.embeddedMode)
                 root.embeddedPocketOpen = false;
@@ -6313,14 +6934,15 @@ Item {
         root.swarmOpen = true;
         root.wantsKeyboardFocus = true;
         Qt.callLater(() => {
-            if (root.editing && !root.voiceStageActive && message.visible && message.enabled)
+            if (!root._destroyed && root.editing && !root.voiceStageActive && message && message.visible && message.enabled)
                 message.forceActiveFocus();
         });
     }
     function openPocket(): void {
-        if (AquaMind.busy || !AquaPocket.permitted)
+        if (!AquaPocket.permitted)
             return;
         root.swarmOpen = false;
+        root.wardrobeOpen = false;
         if (root.embeddedMode) {
             root.embeddedPocketOpen = true;
             AquaPocket.refresh();
@@ -6329,12 +6951,34 @@ Item {
                 AquaMind.closeEditorPopup();
             return;
         }
-        if (AquaPocket.show()) {
+        if (AquaPocket.opened || AquaPocket.show()) {
+            root.sidebarOpen = false;
+            if (AquaMind.editorPopupOpen)
+                AquaMind.closeEditorPopup();
+            AquaMind.dismiss();
+        } else if (AquaPocket.busy) {
+            AquaPocket.opened = true;
             root.sidebarOpen = false;
             if (AquaMind.editorPopupOpen)
                 AquaMind.closeEditorPopup();
             AquaMind.dismiss();
         }
+    }
+    function openWardrobe(): void {
+        root.swarmOpen = false;
+        if (root.embeddedMode) {
+            root.embeddedPocketOpen = false;
+        } else {
+            AquaPocket.close();
+            if (AquaMind.conversationOpen)
+                AquaMind.dismiss();
+        }
+        root.sidebarOpen = false;
+        if (AquaMind.editorPopupOpen)
+            AquaMind.closeEditorPopup();
+        root.wardrobeOpen = true;
+        if (typeof AquaGamification !== "undefined" && AquaGamification?.refresh)
+            AquaGamification.refresh();
     }
     Connections {
         target: AquaMind
@@ -6345,21 +6989,31 @@ Item {
         }
         function onConversationOpenChanged(): void {
             if (AquaMind.conversationOpen) {
+                root.wardrobeOpen = false;
                 AquaPocket.close();
-                Qt.callLater(() => root.scrollToLatestMessage());
+                Qt.callLater(() => {
+                    if (typeof root !== "undefined" && root)
+                        root.scrollToLatestMessage();
+                });
             } else if (!root.embeddedMode) {
                 root.swarmOpen = false;
             }
         }
         function onSidebarChatOpenChanged(): void {
             if (AquaMind.sidebarChatOpen && root.editing) {
-                Qt.callLater(() => root.scrollToLatestMessage());
+                Qt.callLater(() => {
+                    if (typeof root !== "undefined" && root)
+                        root.scrollToLatestMessage();
+                });
             }
         }
         function onActiveThreadIdChanged(): void {
             root._renderedCodeBlockRegistry = ({});
             root.resetSelectionState();
-            Qt.callLater(() => root.scrollToLatestMessage());
+            Qt.callLater(() => {
+                if (typeof root !== "undefined" && root)
+                    root.scrollToLatestMessage();
+            });
         }
         function onHistoryChanged(): void {
             if (!Array.isArray(AquaMind.history) || AquaMind.history.length === 0)
@@ -6370,21 +7024,26 @@ Item {
                 sudoPasswordField.text = "";
                 if (root.editing && !root.voiceStageActive)
                     Qt.callLater(() => {
-                        if (AquaMind.pendingSudoPassword && sudoPasswordField.visible)
+                        if (typeof root !== "undefined" && root && typeof sudoPasswordField !== "undefined" && sudoPasswordField
+                                && AquaMind.pendingSudoPassword && sudoPasswordField.visible)
                             sudoPasswordField.forceActiveFocus();
                     });
             } else {
                 sudoPasswordField.text = "";
                 if (root.editing && !root.voiceStageActive && root.wantsKeyboardFocus)
                     Qt.callLater(() => {
-                        if (!AquaMind.pendingSudoPassword && message.visible)
+                        if (typeof root !== "undefined" && root && typeof message !== "undefined" && message
+                                && !AquaMind.pendingSudoPassword && message.visible)
                             message.forceActiveFocus();
                     });
             }
         }
         function onHistoryLoadedChanged(): void {
             if (AquaMind.historyLoaded && root.editing) {
-                Qt.callLater(() => root.scrollToLatestMessage());
+                Qt.callLater(() => {
+                    if (typeof root !== "undefined" && root)
+                        root.scrollToLatestMessage();
+                });
             }
         }
         function onCustomSidebarWidthChanged(): void {
@@ -6399,7 +7058,8 @@ Item {
                 const existing = String(message.text ?? "").trim();
                 message.text = existing.length > 0 ? (existing + " " + String(transcript).trim()) : String(transcript).trim();
                 Qt.callLater(() => {
-                    if (root.editing && !root.voiceStageActive) {
+                    if (typeof root !== "undefined" && root && typeof message !== "undefined" && message
+                            && root.editing && !root.voiceStageActive) {
                         message.forceActiveFocus();
                         message.cursorPosition = message.text.length;
                     }
@@ -6442,7 +7102,7 @@ Item {
             root.wantsKeyboardFocus = true;
             root.scrollToLatestMessage();
             Qt.callLater(() => {
-                if (root.editing && root.wantsKeyboardFocus) {
+                if (!root._destroyed && root.editing && root.wantsKeyboardFocus) {
                     root.scrollToLatestMessage();
                     if (!root.voiceStageActive)
                         root.focusPrimaryInput();

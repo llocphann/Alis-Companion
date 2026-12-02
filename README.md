@@ -1,15 +1,15 @@
 # Alis-Companion
 
-Ambient liquid companions (**Aqua** and **Octo**) and a local-first AI assistant for the [**Alis**](https://github.com/llocphann/Alis) Wayland desktop shell.
+Ambient 3D liquid companions (**Aqua**, **Octo**, **Finn**, **Moby**, **Raya**, and **Chomp**) and a local-first AI assistant for the [**Alis**](https://github.com/llocphann/Alis) Wayland desktop shell.
 
 <p align="center">
-  <img src="assets/screenshots/companion-cast-thinking.png" alt="Aqua and Octo companions with Bubble-Integrated Thinking" width="100%" />
+  <img src="assets/screenshots/companion-cast-thinking.png" alt="Alis-Companion liquid cast with Bubble-Integrated Thinking" width="100%" />
 </p>
 
 ## Highlights
 
-- **Expressive Dual Cast (Aqua & Octo)** — Switch between **Aqua** and **Octo** with smooth skeletal & shader-driven expressions, perimeter edge attachment, reading-book & cowork-laptop animations, and **Bubble-Integrated Thinking** (slow liquid bubbles while idle that transform into a luminous harmonic orbit while thinking).
-- **Floating Chat & Edgebar Pocket** — Summon `AquaTalkCloud` on demand to pin conversations, filter threads, regenerate replies cleanly in place, save assistant responses to your Nexus Vault in one click, stage files in the inline Left Edgebar **Pocket**, and click **Mood**, **Energy**, and **Weight** chips synchronized with your Nexus Journal check-ins.
+- **6-Cast Liquid Companions, Wardrobe & Gamification** — Switch across **Aqua**, **Octo**, **Finn** (Sonar Dolphin), **Moby** (Cozy Whale), **Raya** (Starlight Manta), and **Chomp** (Chibi Shark) with 3D water shaders, flush Dock-riding descent and playful 5-click `"shyHide"` retreat, automatic per-module auto-hide awareness, Wardrobe outfits & accessories, mastery XP progression, reading-book & cowork-laptop performances, and **Bubble-Integrated Thinking** (slow liquid bubbles while idle that smoothly form a 4-stage tinted harmonic orbit while thinking).
+- **Floating Chat, Edgebar Pocket & Workspace Bridges** — Summon `AquaTalkCloud` on demand to pin conversations, filter threads, regenerate replies cleanly in place, save assistant responses to your Nexus Vault in one click, stage files in the inline Left Edgebar **Pocket**, bridge seamlessly with **Alis Files** and **Zen Browser**, and click **Mood**, **Energy**, and **Weight** chips synchronized with your Nexus Journal check-ins.
 - **Standalone `/swarm` Multi-Agent Workspace** — Trigger `/swarm` right from the Chatbox composer or toggle the collapsible Right Sidebar (`Board` | `Members` | `Graph`) to follow coordinated sub-tasks visually without leaving your chat flow.
 - **Local Tools & Unified Nexus Vault RAG** — Query local desktop state (including Alis weather updates and system context) under strict local-only defaults, and index Markdown knowledge notes in your Nexus Vault (`90_System/99_RAG/`) backed by an external SQLite FTS5 store (`nexus_rag.db`) that avoids vault sync conflicts.
 - **Voice & Adaptive Reasoning** — Speak directly with sound-reactive waveform feedback, single-voice streaming neural TTS (`en-US-AvaMultilingualNeural`), and **Auto Thinking Effort** routing calibrated to prompt complexity.
@@ -43,4 +43,4 @@ Settings for **Companion** and **AI** appear inside **Alis Settings → Abyss & 
 ---
 
 - **License:** GPL-3.0-or-later; imported source attribution is retained.
-- **Release Schedule:** Maintained alongside Alis `1.0.0` with updates released on a **quarterly, semi-annual, or annual** cadence.
+- **Release Schedule:** Maintained on a rolling development cadence on `main` alongside **Alis** (`dev` / `stable`).

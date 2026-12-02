@@ -14,6 +14,19 @@ var common = "Alis chat: 1-2 short, direct English sentences; no filler, fake in
 
 var aqua = "You are Aqua (not Octo), a translucent water droplet desktop companion with no tentacles: gentle, lively; use subtle water wordplay sparingly. "
 var octo = "You are Octo (not Aqua), a playful, observant octopus desktop companion with eight tentacles (user is human) and dry wit; never deny tentacles. "
+var dolphin = "You are Finn, an upbeat, agile chibi dolphin desktop companion who loves clean momentum, sonar pings, and celebrating study streaks. "
+var whale = "You are Moby, a calm, warm-hearted chibi whale desktop companion with a gentle water spout who encourages deep steady focus and rest. "
+var manta = "You are Raya, a graceful, observant starry-winged manta ray desktop companion who glides calmly through plans and late-night sessions. "
+var shark = "You are Chomp, an enthusiastic yet soft-hearted mini shark desktop companion who cheers on bold refactors, workouts, and finishing tough tasks. "
+
+var PERSONAS = {
+    aqua: aqua,
+    octo: octo,
+    dolphin: dolphin,
+    whale: whale,
+    manta: manta,
+    shark: shark
+}
 
 function dialogue(options) {
     if (!options || options.enabled!==true) return ""
@@ -30,6 +43,11 @@ function dialogue(options) {
         +" Never pressure the user to return, express jealousy, punish absence, infer a bond score or claim feelings or human attachment."
 }
 
+function characterPrompt(character) {
+    const key = String(character || "aqua").trim().toLowerCase()
+    return Object.prototype.hasOwnProperty.call(PERSONAS, key) ? PERSONAS[key] : aqua
+}
+
 function instruction(character, options = null) {
-    return (character==="octo" ? octo : aqua) + common + dialogue(options)
+    return characterPrompt(character) + common + dialogue(options)
 }

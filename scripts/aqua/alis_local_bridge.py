@@ -24,6 +24,11 @@ SAFE_INSTANT_CLIENT_ACTIONS = frozenset({
     "pomodoro_pause",
     "pomodoro_reset",
     "pomodoro_preset",
+    "countdown_start",
+    "countdown_toggle",
+    "countdown_stop",
+    "countdown_reset",
+    "countdown_duration",
     "stopwatch_toggle",
     "stopwatch_reset",
     "night_light_set",
@@ -32,6 +37,13 @@ SAFE_INSTANT_CLIENT_ACTIONS = frozenset({
     "gamemode_toggle",
     "dnd_set",
     "dnd_toggle",
+    "global_action",
+    "theme_set",
+    "wallpaper_random",
+    "wallpaper_apply",
+    "screenshot_capture",
+    "settings_open",
+    "notifications_clear",
     "nexus_open",
     "nexus_open_note",
     "nexus_open_daily",
@@ -784,6 +796,51 @@ def format_live_state(snapshot: dict | None, topic: str = "all", query: str = ""
     elif t in ("system", "desktop"):
         md, data = _format_system(snap.get("system") or {}, snap.get("desktop") or {}, lang)
         spoken = _spoken_system(snap.get("system") or {}, snap.get("desktop") or {}, lang)
+    elif t == "files":
+        fl = snap.get("files") if isinstance(snap.get("files"), dict) else {}
+        cur = str(fl.get("currentPath") or "")
+        sec = str(fl.get("secondaryPath") or "")
+        split_on = bool(fl.get("splitOpen"))
+        sel = list(fl.get("selectedPaths") or [])
+        trash_n = int(fl.get("trashCount") or 0)
+        is_open = bool(fl.get("isOpen"))
+        if lang == "vi":
+            lines = [
+                f"- **Alis Files**: {'Đang mở' if is_open else 'Đang ẩn'} | Thư mục hiện tại: `{cur or 'N/A'}`",
+                f"- **Split view**: {'Bật (`' + sec + '`)' if split_on else 'Tắt'} | **Trash**: {trash_n} mục",
+                f"- **Đang chọn ({len(sel)})**: " + (", ".join(f"`{os.path.basename(p)}`" for p in sel[:6]) if sel else "(không có)"),
+            ]
+            spoken = f"Alis Files đang ở {os.path.basename(cur.rstrip('/')) or 'Home'}, chọn {len(sel)} mục."
+        else:
+            lines = [
+                f"- **Alis Files**: {'Open' if is_open else 'Hidden'} | Current: `{cur or 'N/A'}`",
+                f"- **Split view**: {'On (`' + sec + '`)' if split_on else 'Off'} | **Trash**: {trash_n} item(s)",
+                f"- **Selected ({len(sel)})**: " + (", ".join(f"`{os.path.basename(p)}`" for p in sel[:6]) if sel else "(none)"),
+            ]
+            spoken = f"Alis Files is at {os.path.basename(cur.rstrip('/')) or 'Home'} with {len(sel)} selected item(s)."
+        md = "\n".join(lines)
+        data = fl
+    elif t == "notifications":
+        nf = snap.get("notifications") if isinstance(snap.get("notifications"), dict) else {}
+        unr = int(nf.get("unread") or 0)
+        sil = bool(nf.get("silent"))
+        rec = list(nf.get("recent") or [])
+        n_lines = [f"- **Notifications**: {unr} unread · DND={'on' if sil else 'off'}"]
+        for r in rec[:8]:
+            n_lines.append(f"  - **{r.get('appName') or 'App'}**: {r.get('summary') or ''}")
+        md = "\n".join(n_lines)
+        spoken = f"You have {unr} unread notification(s)." if lang != "vi" else f"Bạn có {unr} thông báo chưa đọc."
+        data = nf
+    elif t in ("clipboard", "clipboard_history"):
+        import native_host_bridge
+        entries = native_host_bridge.clipboard_history(limit=10)
+        if entries:
+            md = "\n".join(f"- `@clip:{idx}` (`{e['id']}`): {e['preview']}" for idx, e in enumerate(entries, start=1))
+            spoken = f"Found {len(entries)} clipboard history entries."
+        else:
+            md = "(Clipboard history is empty)"
+            spoken = "Clipboard history is empty."
+        data = {"entries": entries}
     else:
         sections = [
             _format_weather(snap.get("weather") or {}, query, lang)[0],

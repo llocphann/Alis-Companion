@@ -18,7 +18,7 @@ for(const module of [aqua,octo])for(const [name,clip] of Object.entries(module.c
         }
     }
 }
-for(const character of ['aqua','octo'])for(const alternate of [false,true]){
+for(const character of ['aqua','octo','dolphin','whale','manta','shark'])for(const alternate of [false,true]){
     const parsed=prefs.normalize(JSON.parse(JSON.stringify({...prefs.defaults(),character,alternateCompanions:alternate})));
     assert.equal(parsed.character,character);assert.equal(parsed.alternateCompanions,alternate);
 }

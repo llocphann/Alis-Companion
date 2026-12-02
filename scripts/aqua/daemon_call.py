@@ -8,6 +8,7 @@ to `local_mind.py --use-daemon` on cold start or version mismatch.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -33,6 +34,21 @@ _CORE_MTIME_FILES = (
     "cdp_client.py",
     "mcp_client.py",
     "native_host_bridge.py",
+    "alis_files_bridge.py",
+    "shell_session.py",
+    "zen_browser_bridge.py",
+    "routine_store.py",
+    "gamification_store.py",
+    "swarm_store.py",
+    "nexus_rag.py",
+    "rag_store.py",
+    "ambient_commentary.py",
+    "tts_stream_player.py",
+    "web_tools.py",
+    "code_tools.py",
+    "wardrobe_catalog.py",
+    "process_scope.py",
+    "viet_text.py",
 )
 
 
@@ -95,19 +111,82 @@ def _resolve_live_parent_pid(env: dict[str, str]) -> int | None:
     return None
 
 
-def _fallback_to_local_mind(raw_stdin: bytes, argv: list[str]) -> int:
+def _is_non_keepalive_request(parsed: dict) -> bool:
+    action = str(parsed.get("action") or "").strip()
+    if action == "ambient_commentary":
+        return True
+    op = str(parsed.get("op") or "").strip().lower()
+    if action == "scheduler_action" and op == "poll_due":
+        return True
+    if action == "agent_rules" and op in ("startup_grace", "evaluate"):
+        return True
+    return False
+
+
+def _run_ambient_commentary_direct(parsed: dict) -> int:
+    """Execute lightweight ephemeral mascot commentary directly without spawning the daemon."""
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    try:
+        import ambient_commentary
+        res = ambient_commentary.generate_mascot_commentary(parsed)
+        envelope: dict = {"ok": True, "result": res}
+    except Exception as exc:
+        envelope = {
+            "ok": False,
+            "error": {
+                "code": "ambient_commentary_error",
+                "message": f"{type(exc).__name__}: {str(exc)[:140]}",
+            },
+        }
+    sys.stdout.write(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def _fallback_to_local_mind(raw_stdin: bytes, argv: list[str], *, spawn_daemon: bool = True) -> int:
     cmd = [sys.executable, str(SCRIPT_DIR / "local_mind.py")]
-    if "--use-daemon" not in argv:
-        cmd.append("--use-daemon")
-    cmd.extend(argv)
+    if spawn_daemon:
+        if "--use-daemon" not in argv:
+            cmd.append("--use-daemon")
+        cmd.extend(argv)
+    else:
+        cmd.extend(a for a in argv if a != "--use-daemon")
     env = dict(os.environ)
     live_parent = _resolve_live_parent_pid(env)
     if live_parent is not None:
         env["ALIS_PARENT_PID"] = str(live_parent)
     else:
         env.pop("ALIS_PARENT_PID", None)
-    proc = subprocess.run(cmd, input=raw_stdin, env=env, check=False)
-    return int(proc.returncode)
+    raw_timeout = str(env.get("ALIS_COMPANION_FALLBACK_TIMEOUT_SEC") or "").strip()
+    timeout_sec = 240.0
+    if raw_timeout:
+        try:
+            parsed_timeout = float(raw_timeout)
+            if math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                timeout_sec = max(5.0, min(3600.0, parsed_timeout))
+        except ValueError:
+            pass
+    try:
+        proc = subprocess.run(cmd, input=raw_stdin, env=env, check=False, timeout=timeout_sec)
+        return int(proc.returncode)
+    except subprocess.TimeoutExpired:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "daemon_fallback_timeout",
+                        "message": f"Companion request timed out after {int(timeout_sec)}s",
+                    },
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+        sys.stdout.flush()
+        return 124
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -116,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(raw) > MAX_REQUEST_BYTES:
         sys.stdout.write(json.dumps({"ok": False, "error": {"code": "request_too_large", "message": "Companion request exceeded the limit"}}) + "\n")
         return 0
-    if not raw.strip() or os.environ.get("ALIS_COMPANION_NO_DAEMON") == "1":
+    if not raw.strip():
         return _fallback_to_local_mind(raw, args)
     try:
         parsed = json.loads(raw)
@@ -125,20 +204,33 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(parsed, dict):
         return _fallback_to_local_mind(raw, args)
 
+    action = str(parsed.get("action") or "").strip()
+    non_keepalive = _is_non_keepalive_request(parsed)
+    if "--host-root" in args:
+        hr_idx = args.index("--host-root")
+        if hr_idx + 1 < len(args) and args[hr_idx + 1]:
+            os.environ.setdefault("ALIS_ROOT", args[hr_idx + 1])
+            parsed.setdefault("_hostRoot", args[hr_idx + 1])
+
+    def _fallback() -> int:
+        if action == "ambient_commentary":
+            return _run_ambient_commentary_direct(parsed)
+        if non_keepalive:
+            return _fallback_to_local_mind(raw, args, spawn_daemon=False)
+        return _fallback_to_local_mind(raw, args)
+
+    if os.environ.get("ALIS_COMPANION_NO_DAEMON") == "1":
+        return _fallback()
+
     sock_path = _resolve_socket_path()
     if not sock_path.exists():
-        return _fallback_to_local_mind(raw, args)
+        return _fallback()
 
     req_id = str(parsed.get("requestId") or parsed.get("_aqua_request_id") or "").strip()
     if not req_id:
         req_id = f"cli_{int(time.time() * 1000)}_{os.getpid()}"
     parsed["requestId"] = req_id
     parsed["_aqua_request_id"] = req_id
-    if "--host-root" in args:
-        hr_idx = args.index("--host-root")
-        if hr_idx + 1 < len(args) and args[hr_idx + 1]:
-            os.environ.setdefault("ALIS_ROOT", args[hr_idx + 1])
-            parsed.setdefault("_hostRoot", args[hr_idx + 1])
     parsed.setdefault("_expectedSourceMtime", _compute_core_source_mtime())
 
     wire = (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -190,19 +282,19 @@ def main(argv: list[str] | None = None) -> int:
                     payload = msg["payload"]
                     err_code = str(((payload.get("error") or {}).get("code") or ""))
                     if err_code == "daemon_version_mismatch":
-                        return _fallback_to_local_mind(raw, args)
+                        return _fallback()
                     sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
                     sys.stdout.flush()
                     return 0
                 elif "ok" in msg:
                     err_code = str(((msg.get("error") or {}).get("code") or ""))
                     if err_code == "daemon_version_mismatch":
-                        return _fallback_to_local_mind(raw, args)
+                        return _fallback()
                     sys.stdout.write(json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
                     sys.stdout.flush()
                     return 0
     except OSError:
-        return _fallback_to_local_mind(raw, args)
+        return _fallback()
     finally:
         try:
             if prev_term is not None:
@@ -211,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
                 signal.signal(signal.SIGINT, prev_int)
         except Exception:
             pass
-    return _fallback_to_local_mind(raw, args)
+    return _fallback()
 
 
 if __name__ == "__main__":

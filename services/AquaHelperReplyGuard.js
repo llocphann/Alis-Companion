@@ -191,7 +191,7 @@ function validResult(action, result) {
         && Array.isArray(result.projects) && result.projects.length <= 64
     if (action === "memory_list") return Array.isArray(result.memories) && result.memories.length<=128
         && result.memories.every(row=>object(row) && positiveId(row.id)
-            && ["aqua","octo","shared"].includes(row.scope) && string(row.text,320,false)
+            && ["aqua","octo","dolphin","whale","manta","shark","shared"].includes(row.scope) && string(row.text,320,false)
             && !/[\u0000-\u001f\u007f]/.test(row.text) && row.source==="explicit_user"
             && integer(row.created_ms,0,Number.MAX_SAFE_INTEGER) && integer(row.expires_ms,0,Number.MAX_SAFE_INTEGER))
     if (action === "memory_save") return result.saved===true && positiveId(result.id)
@@ -238,13 +238,17 @@ function validResult(action, result) {
         && Array.isArray(result.items)
     if (action === "chat") return chat(result)
     if (action === "probe") return probe(result)
+    if (action === "gamification_action") return object(result.state)
+        && integer(result.state.totalXp, 0, Number.MAX_SAFE_INTEGER)
+        && integer(result.state.level, 1, 999)
+        && integer(result.state.pearls, 0, Number.MAX_SAFE_INTEGER)
     return false
 }
 
 function invalid() { return {ok:false, malformed:true, error:{message:invalidMessage}} }
 
 function parse(action, raw, exitCode) {
-    if (typeof raw !== "string" || raw.length > (["memory_list", "agent_file_op", "file_receipt_rollback", "read_spill", "context_enqueue", "context_drain", "primary_selection_get", "export_finetune", "pocket_save_item", "agent_turn", "a2ui_action", "scheduler_action", "rag_action", "mcp_action", "skill_action", "swarm_action", "agent_status", "chat_threads", "history", "history_append", "history_append_cancelled", "history_clear"].includes(action) ? 786432 : 32768) || exitCode !== 0) return invalid()
+    if (typeof raw !== "string" || raw.length > (["memory_list", "agent_file_op", "file_receipt_rollback", "read_spill", "context_enqueue", "context_drain", "primary_selection_get", "export_finetune", "pocket_save_item", "agent_turn", "a2ui_action", "scheduler_action", "rag_action", "mcp_action", "skill_action", "swarm_action", "agent_status", "chat_threads", "history", "history_append", "history_append_cancelled", "history_clear", "gamification_action"].includes(action) ? 786432 : 32768) || exitCode !== 0) return invalid()
     const cleaned = raw.indexOf("__AQUA_") !== -1
         ? raw.split("\n").filter(ln => !ln.startsWith("__AQUA_CURSOR__:") && !ln.startsWith("__AQUA_STEP__:") && !ln.startsWith("__AQUA_SWARM__:") && !ln.startsWith("__AQUA_PROGRESS__:")).join("\n")
         : raw

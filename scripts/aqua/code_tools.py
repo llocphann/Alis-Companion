@@ -69,9 +69,11 @@ def search_code(workspace_dir, query, max_results=20):
 
     if rg_bin and os.environ.get("ALIS_AQUA_RG_BIN", "") != "__MISSING__":
         try:
+            rg_workers = str(max(1, min(4, (os.cpu_count() or 4) // 3)))
             proc = subprocess.run(
                 [
                     rg_bin,
+                    "-j", rg_workers,
                     "--line-number",
                     "--no-heading",
                     "--color", "never",

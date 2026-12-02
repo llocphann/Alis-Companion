@@ -129,6 +129,7 @@ Singleton {
         id:deadline;interval:6000
         onTriggered: {
             root.epoch++;root.pending=null;root.busy=false
+            root._queuedAddBatches=[]
             root.notice="Pocket timed out. Reopen Pocket to refresh saved references."
             if (worker.running) {root.draining=true;worker.running=false}
         }

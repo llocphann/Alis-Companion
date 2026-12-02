@@ -62,6 +62,9 @@ Item {
     property double hiddenUntil: 0
     property int annoyance: 0
     property double lastDisturbance: 0
+    property int directClickCount: 0
+    property double lastDirectClickMs: 0
+    property string pendingHideClip: ""
     property double lastBalance: 0
     property bool pointerFresh: false
     property bool pointerReactionsEnabled: true
@@ -458,6 +461,7 @@ Item {
         return true
     }
     function hideImmediately(): void {
+        pendingHideClip=""
         clearMotion()
         appearanceOffsetX=0;appearanceOffsetY=0
         peekDeadline.stop(); peekIntro=false
@@ -470,6 +474,7 @@ Item {
         resetRequested(targetX,targetY,emergenceEdge)
     }
     function appear(selected): void {
+        pendingHideClip=""
         clearOcclusionState()
         const useHome=!selected && homeEdge.length>0
         if (!selected) {
@@ -556,16 +561,18 @@ Item {
         placement=Scene.annotate(scene,here,support?.edge ?? placement.edge,support ? (isEdge ? "edge" : "surface") : placement.kind,support ? support.key : placement.key)
     }
     function beginTurn(clip): void {
+        pendingHideClip=""
         handoffActive=true
         clearMotion();peekDeadline.stop();surfaceDeadline.stop();fullVisitDeadline.stop()
         peekIntro=false;peekOnly=false;fullyPresentSince=0
         hideClip=clip
-        setReaction("panicked",5600)
-        disturb(clip==="sink" ? "sink" : clip==="pulled" ? "pulled" : "dive",placement)
+        setReaction(clip==="sink" ? "panicked" : clip==="pulled" ? "surprised" : clip==="stalk" ? "alert" : "happy",5600)
+        disturb(clip==="sink" || clip==="pulled" ? clip : "dive",placement)
         renderedReveal=0
     }
     function finishTurn(selected): void {
         if (!actor) return
+        pendingHideClip=""
         const revealed=permitted && requestedReveal>0
         placement=selected;destination=selected;targetX=selected.x;targetY=selected.y
         hideClip="dive";appearClip="emerge";appearanceOffsetX=0;appearanceOffsetY=0
@@ -580,6 +587,7 @@ Item {
         preferredMode=Motion.travelMode(preferredMode)
         if (Motion.retired(preferredMode)) return false
         if (handoffActive || portalActive || !permitted || !actor || actor.presentation<.99 || dragging || (peekIntro && !exit)) return false
+        if (!exit) pendingHideClip=""
         const here=Object.assign(position(),{edge:emergenceEdge})
         // Portal openings are travel-only: never replace an appearance, peek,
         // withdrawal or an explicitly requested physical movement.
@@ -706,6 +714,14 @@ Item {
             placement=destination; targetX=placement.x; targetY=placement.y
             traveling=false; releasedFlight=false; supportRecovery=false; returningForChat=false; waypoints=[]
             if (exiting) {
+                if (pendingHideClip.length > 0) {
+                    const chosenClip = pendingHideClip
+                    pendingHideClip = ""
+                    hideClip = chosenClip
+                    disturb(chosenClip === "sink" ? "sink" : "dive", placement)
+                    visitActive = false; renderedReveal = 0; surfaceDeadline.stop()
+                    return
+                }
                 handoffRequested()
                 if (handoffActive) return
                 const exitRoll=random()
@@ -755,8 +771,12 @@ Item {
         if (!motionEnabled || !actor) {hideImmediately();return}
         if (actor.presentation<.99) {
             // A peek is already at its water opening: simply retract there.
+            if (pendingHideClip.length > 0) {
+                hideClip = pendingHideClip
+                pendingHideClip = ""
+            }
             disturb("dive",placement)
-            clearMotion();visitActive=false;renderedReveal=0;surfaceDeadline.stop();return
+            clearMotion();retreating=true;visitActive=false;renderedReveal=0;surfaceDeadline.stop();return
         }
         const water=Scene.nearestWater(scene,position())
         if (!water.qualified || !moveTo(water.placement,true)) hideImmediately()
@@ -870,17 +890,23 @@ Item {
         let from=position()
         const sizeChanged=Number.isFinite(placement?.hostWidth)
             && (Math.abs(placement.hostWidth-scene.hostWidth)>.1 || Math.abs(placement.hostHeight-scene.hostHeight)>.1)
-        const supportLost=!!placement?.support?.key && !Scene.edges.includes(placement.support.key)
-            && !scene.surfaces.some(s=>s.key===placement.support.key)
+        const supportLost=(!!placement?.support?.key && !Scene.edges.includes(placement.support.key)
+            && !scene.surfaces.some(s=>s.key===placement.support.key))
+            || (placement?.key==="dock" && !scene.surfaces.some(s=>s.key==="dock"))
         const ride=(grounded || sizeChanged || supportLost || !Scene.clearAt(scene,from))
             ? Scene.ride(scene,from,placement) : ({qualified:false})
-        if (ride.qualified && (sizeChanged || Scene.distance(from,ride)>.25 || placement.support?.key!==ride.support?.key)) {
-            const oldKey=placement.support?.key,delta=Scene.distance(from,ride)
+        if (ride.qualified && (sizeChanged || Scene.distance(from,ride)>.25
+                || placement.support?.key!==ride.support?.key || placement.key!==ride.key)) {
+            const oldKey=placement.key==="dock" ? "dock" : placement.support?.key
+            const delta=Scene.distance(from,ride)
             const closedToEdge=!Scene.edges.includes(oldKey) && Scene.edges.includes(ride.key)
+            const tangentStable=placement.support?.axis==="y"
+                ? Math.abs(ride.y-from.y)<1 : Math.abs(ride.x-from.x)<1
+            const calmDockDescent=oldKey==="dock" && ride.key==="dock" && tangentStable
             if (delta>.25) {directionX=ride.x-from.x;directionY=ride.y-from.y}
             clearMotion();placement=ride;destination=ride;targetX=ride.x;targetY=ride.y
             actor.carryTo(ride.x+(actor.scale-1)*actor.width/2,ride.y+(actor.scale-1)*actor.height/2)
-            if (!sizeChanged && !closedToEdge && (oldKey!==ride.key || delta>6*scene.scale)) balance()
+            if (!sizeChanged && !closedToEdge && !calmDockDescent && (oldKey!==ride.key || delta>6*scene.scale)) balance()
             return
         }
         if (!Scene.clearAt(scene,from)) {
@@ -1077,10 +1103,73 @@ Item {
         scheduleSurface()
         scheduleHomeReturn()
     }
-    function hideForAWhile(): void {
-        hiddenUntil=Date.now()+20000+Math.floor(random()*15000)
-        recoveryDeadline.interval=Math.round(hiddenUntil-Date.now());recoveryDeadline.restart()
+    function hideForAWhile(clip = ""): void {
+        const now = Date.now()
+        hiddenUntil = now + 20000 + Math.floor(random() * 15000)
+        recoveryDeadline.interval = Math.round(hiddenUntil - now)
+        recoveryDeadline.restart()
+        const chosenClip = String(clip ?? "")
+        if (chosenClip.length > 0 && motionEnabled && actor) {
+            const here = position()
+            const liveSupport = !dragging && !portalActive
+                && (!traveling || ["walk", "run"].includes(Motion.travelMode(mode)))
+                ? Scene.supportAt(scene, here, emergenceEdge)
+                : null
+            if (liveSupport) {
+                const isEdge = Scene.edges.includes(liveSupport.key)
+                const groundedHere = Scene.annotate(scene, here, liveSupport.edge,
+                    isEdge ? "edge" : "surface", liveSupport.key)
+                if (groundedHere.qualified && groundedHere.grounded && groundedHere.contact) {
+                    pendingHideClip = ""
+                    peekDeadline.stop(); peekIntro = false; peekOnly = false
+                    fullVisitDeadline.stop(); surfaceDeadline.stop(); homeReturnDeadline.stop()
+                    clearMotion()
+                    placement = groundedHere; destination = groundedHere
+                    targetX = groundedHere.x; targetY = groundedHere.y
+                    retreating = true
+                    hideClip = chosenClip
+                    disturb("dive", placement)
+                    visitActive = false
+                    renderedReveal = 0
+                    return
+                }
+            }
+        }
+        pendingHideClip = chosenClip
         retreat()
+        if (hiddenUntil > Date.now() && !recoveryDeadline.running) {
+            recoveryDeadline.interval = Math.max(100, Math.round(hiddenUntil - Date.now()))
+            recoveryDeadline.restart()
+        }
+    }
+    function registerDirectClick(): bool {
+        if (!permitted || !visitActive || dragging || retreating)
+            return false
+        const now = Date.now()
+        directClickCount = (now - lastDirectClickMs < 4000) ? (directClickCount + 1) : 1
+        lastDirectClickMs = now
+        if (directClickCount >= 2 && returningForChat) {
+            const here = position()
+            const liveSupport = Scene.supportAt(scene, here, emergenceEdge)
+            if (liveSupport) {
+                pause(true)
+            } else if (placement?.qualified && placement?.grounded && Scene.clearAt(scene, placement)
+                    && Scene.distance(here, placement) <= 220 * sceneScale
+                    && moveTo(placement, false, "fly")) {
+                returningForChat = false
+            } else {
+                pause(true)
+            }
+        }
+        if (directClickCount >= 5) {
+            directClickCount = 0
+            lastDirectClickMs = 0
+            annoyance = 0
+            setReaction("sad", 4000)
+            hideForAWhile("shyHide")
+            return true
+        }
+        return false
     }
     function evade(): void {
         if (!permitted || dragging || !motionEnabled || actor.presentation<.99) return

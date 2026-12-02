@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -399,7 +400,7 @@ def _ensure_daemon_and_query(prompt: str) -> dict[str, float] | None:
                     spawn_env.pop("ALIS_PARENT_PID", None)
             elif raw_parent:
                 spawn_env.pop("ALIS_PARENT_PID", None)
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 spawn_cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -408,6 +409,7 @@ def _ensure_daemon_and_query(prompt: str) -> dict[str, float] | None:
                 start_new_session=True,
                 close_fds=True,
             )
+            threading.Thread(target=proc.wait, daemon=True).start()
 
         deadline = time.monotonic() + 2.8
         while time.monotonic() < deadline:

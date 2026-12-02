@@ -173,6 +173,13 @@ AGENT_TOOL_SCHEMAS = [
                             "power_profile",
                             "session_power",
                             "screenshot",
+                            "niri_layout_save",
+                            "niri_layout_list",
+                            "niri_layout_restore",
+                            "alis_logs_diagnose",
+                            "zen_history",
+                            "zen_bookmarks",
+                            "zen_profiles",
                         ],
                     },
                     "action_type": {"type": "string"},
@@ -480,6 +487,8 @@ AGENT_TOOL_SCHEMAS = [
                             "fitness",
                             "system",
                             "desktop",
+                            "files",
+                            "clipboard_history",
                         ],
                     },
                     "query": {"type": "string"},
@@ -518,9 +527,11 @@ AGENT_TOOL_SCHEMAS = [
             "name": "alis_service_control",
             "description": (
                 "Control live Alis desktop services: playback & local music search (`music_toggle`, `music_next`, `music_prev`, "
-                "`music_shuffle`, `music_stop`, `music_play_query`), Pomodoro/stopwatch (`pomodoro_toggle`, `pomodoro_start`, "
-                "`pomodoro_pause`, `pomodoro_reset`, `stopwatch_toggle`, `stopwatch_reset`), display/power modes "
-                "(`night_light_set`, `night_light_toggle`, `gamemode_set`, `gamemode_toggle`, `dnd_set`, `dnd_toggle`), "
+                "`music_shuffle`, `music_stop`, `music_play_query`), Pomodoro/countdown/stopwatch (`pomodoro_toggle`, `pomodoro_start`, "
+                "`pomodoro_pause`, `pomodoro_reset`, `countdown_start`, `countdown_toggle`, `countdown_stop`, `countdown_reset`, "
+                "`stopwatch_toggle`, `stopwatch_reset`), display/power/shell (`night_light_set`, `night_light_toggle`, "
+                "`gamemode_set`, `gamemode_toggle`, `dnd_set`, `dnd_toggle`, `global_action`, `theme_set`, `wallpaper_random`, "
+                "`wallpaper_apply`, `screenshot_capture`, `settings_open`, `notifications_clear`), "
                 "`weather_refresh`, Nexus navigation (`nexus_open`, `nexus_open_note`, `nexus_open_daily`), "
                 "or confirmation-gated creation (`todo_add`, `quicknote_add`)."
             ),
@@ -557,6 +568,85 @@ AGENT_TOOL_SCHEMAS = [
                     },
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "alis_files",
+            "description": (
+                "Interact directly with the live Alis Files manager daemon (list/search directories, analyze disk usage, "
+                "find duplicate files, preview or apply bulk renames, batch move/organize files into folders, trash/restore/undo, "
+                "inspect properties/checksums, compress/extract archives, or reveal a file inside Alis Files)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status", "list", "search", "disk_usage", "find_duplicates",
+                            "bulk_rename_preview", "bulk_rename_apply", "batch_move",
+                            "trash", "restore", "undo", "redo", "properties", "checksum",
+                            "compress", "extract", "reveal", "bookmarks"
+                        ],
+                        "description": "Alis Files daemon operation to perform.",
+                    },
+                    "path": {"type": "string", "description": "Target file or directory path."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "List of file/folder paths."},
+                    "pairs": {"type": "array", "description": "Array of {from, to} objects for batch_move."},
+                    "query": {"type": "string", "description": "Search query when action='search'."},
+                    "find": {"type": "string", "description": "Substring or regex to match for bulk_rename."},
+                    "replace": {"type": "string", "description": "Replacement text for bulk_rename."},
+                    "use_regex": {"type": "boolean"},
+                    "prefix": {"type": "string"},
+                    "suffix": {"type": "string"},
+                    "case_transform": {"type": "string", "enum": ["none", "lowercase", "uppercase", "title"]},
+                    "add_numbering": {"type": "boolean"},
+                    "recursive": {"type": "boolean"},
+                    "algo": {"type": "string", "description": "Checksum algorithm (sha256, md5, sha1, sha512)."},
+                    "dest_dir": {"type": "string"},
+                    "name": {"type": "string"},
+                    "format": {"type": "string", "enum": ["zip", "tar.gz", "tar.zst", "tar.xz", "7z"]},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "shell_session",
+            "description": "Stateful persistent PTY shell session where working directory and env vars persist across turns (`open|run|read|interrupt|close|list`).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["open", "run", "read", "interrupt", "close", "list"]},
+                    "session_id": {"type": "string"},
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "timeout": {"type": "number"},
+                },
+                "required": ["op"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "routine_manage",
+            "description": "Manage or execute 0-token deterministic multi-step desktop/Alis-files routines (`list|run|save|delete`).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "run", "save", "delete"]},
+                    "routine_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "steps": {"type": "array", "description": "Array of deterministic step objects for save."},
+                },
+                "required": ["action"],
             },
         },
     },

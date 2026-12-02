@@ -13,6 +13,12 @@ layout(std140,binding=0) uniform buf {
     vec4 rendering; // quality tier 0..2, liquid translucency 0..0.35
     vec4 pose; // pitch, roll (radians), local X/Y scale minus one
 };
+vec4 poseCS;
+vec2 pitchCS;
+vec3 S;
+vec3 invS;
+mat2 envSpinMat;
+
 const float BOTTOM=-0.87, TOP=0.99, DEPTH=0.91;
 float verticalScale() { return optics.y>2.5 && optics.y<3.5 ? 0.40 : 1.0; }
 float depthScale() { return optics.y>2.5 && optics.y<3.5 ? 0.55 : DEPTH; }
@@ -40,17 +46,16 @@ float centerAt(float y) {
     return clamp(motion.y,-1.0,1.0)*0.008*t*t*t;
 }
 mat3 rotation() {
-    float cy=cos(optics.x),sy=sin(optics.x),cp=cos(pose.x),sp=sin(pose.x),cr=cos(pose.y),sr=sin(pose.y);
+    float cy=poseCS.x,sy=poseCS.y,cp=pitchCS.x,sp=pitchCS.y,cr=poseCS.z,sr=poseCS.w;
     return mat3(cr*cy,sr*cy,-sy,
         cr*sy*sp-sr*cp,sr*sy*sp+cr*cp,cy*sp,
         cr*sy*cp+sr*sp,sr*sy*cp-cr*sp,cy*cp);
 }
 vec3 modelScale() {
-    vec2 s=max(vec2(0.4),vec2(1.0)+pose.zw);
-    return vec3(s,1.0/(s.x*s.y));
+    return S;
 }
 vec3 modelPoint(vec3 p) {
-    return transpose(rotation())*p/modelScale();
+    return transpose(rotation())*p*invS;
 }
 vec3 worldVector(vec3 p) {
     return rotation()*(p*modelScale());
@@ -69,13 +74,13 @@ vec3 normalAt(vec3 world) {
     float dc=(centerAt(p.y+0.002)-centerAt(p.y-0.002))/0.004;
     float depth=depthScale();
     vec3 n=vec3(x,-x*dc-r*dr,p.z/(depth*depth));
-    return normalize(rotation()*(n/modelScale())+vec3(0.0,0.000001,0.0));
+    return normalize(rotation()*(n*invS)+vec3(0.0,0.000001,0.0));
 }
 // A tilted droplet changes its 3D silhouette, front/back interfaces and light
 // paths. The common unpitched pose retains the exact analytic fast path.
 bool frontInterface(vec2 q, out vec3 surface, out float distance) {
     if(abs(pose.x)<0.00001) {
-        float cr=cos(pose.y),sr=sin(pose.y),c=cos(optics.x),s=sin(optics.x);
+        float cr=poseCS.z,sr=poseCS.w,c=poseCS.x,s=poseCS.y;
         vec2 v=vec2(cr*q.x+sr*q.y,-sr*q.x+cr*q.y);
         vec3 scale=modelScale();
         float y=v.y/scale.y,r=radiusAt(y),center=centerAt(y),depth=depthScale()*scale.z;
@@ -130,10 +135,37 @@ float backInterface(vec3 entry, vec3 direction) {
     }
     return max(0.002,(inside+outside)*0.5);
 }
-float boxLight(vec3 direction, vec3 axis, vec2 size) {
-    axis=normalize(axis);
-    vec3 horizontal=normalize(cross(vec3(0.0,1.0,0.0),axis));
-    vec3 vertical=cross(axis,horizontal);
+const vec3 L0_A=vec3(-0.889108419,0.400098801,-0.222277105);
+const vec3 L0_H=vec3(-0.242535621,0.0,0.970142484);
+const vec3 L0_V=vec3(0.388152838,0.916472018,0.0970382094);
+const vec3 L1_A=vec3(0.792453706,0.5547176,-0.25358519);
+const vec3 L1_H=vec3(-0.304775715,0.0,-0.952424169);
+const vec3 L1_V=vec3(-0.528326452,0.832038701,0.169064462);
+const vec3 L2_A=vec3(-0.692960799,0.61904496,0.369579077);
+const vec3 L2_H=vec3(0.470588237,0.0,0.882352948);
+const vec3 L2_V=vec3(0.54621613,0.785355568,-0.291315287);
+const vec3 L3_A=vec3(0.880450904,0.176090181,0.440225452);
+const vec3 L3_H=vec3(0.44721359,0.0,-0.89442718);
+const vec3 L3_V=vec3(-0.15749985,0.984374046,-0.0787499249);
+const vec3 L4_A=vec3(0.658145189,0.658145189,0.3656362);
+const vec3 L4_H=vec3(0.48564294,0.0,-0.87415725);
+const vec3 L4_V=vec3(-0.57532239,0.752891064,-0.31962356);
+const vec3 L5_A=vec3(-0.232873216,0.931492865,-0.279447854);
+const vec3 L5_H=vec3(-0.768221259,0.0,0.640184402);
+const vec3 L5_V=vec3(0.596327186,0.363759607,0.715592623);
+const vec3 LB_A=vec3(0.0995037183,-0.796029747,0.597022295);
+const vec3 LB_H=vec3(0.986393929,0.0,-0.164398983);
+const vec3 LB_V=vec3(0.130866483,0.605257511,0.785198927);
+const vec3 C0_A=vec3(-0.529840469,0.692868292,0.489083499);
+const vec3 C0_H=vec3(0.678280115,0.0,0.734803438);
+const vec3 C0_V=vec3(0.509122014,0.72106421,-0.469958752);
+const vec3 C1_A=vec3(0.780398965,-0.346843988,0.520265996);
+const vec3 C1_H=vec3(0.554700196,0.0,-0.832050323);
+const vec3 C1_V=vec3(0.288591653,0.937922835,0.192394435);
+const vec3 C2_A=vec3(-0.4767313,-0.572077572,0.667423785);
+const vec3 C2_H=vec3(0.813733459,0.0,0.58123821);
+const vec3 C2_V=vec3(-0.332513332,0.820199549,0.465518653);
+float boxLightBasis(vec3 direction, vec3 axis, vec3 horizontal, vec3 vertical, vec2 size) {
     float facing=dot(direction,axis);
     vec2 uv=vec2(dot(direction,horizontal),dot(direction,vertical))/max(0.001,facing);
     vec2 edge=abs(uv)-size;
@@ -141,10 +173,7 @@ float boxLight(vec3 direction, vec3 axis, vec2 size) {
     return (1.0-smoothstep(-0.045,0.055,distance))*step(0.0,facing);
 }
 float hash(vec2 p) { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
-float ovalLight(vec3 direction, vec3 axis, vec2 size) {
-    axis=normalize(axis);
-    vec3 horizontal=normalize(cross(vec3(0.0,1.0,0.0),axis));
-    vec3 vertical=cross(axis,horizontal);
+float ovalLightBasis(vec3 direction, vec3 axis, vec3 horizontal, vec3 vertical, vec2 size) {
     float facing=dot(direction,axis);
     vec2 uv=vec2(dot(direction,horizontal),dot(direction,vertical))/max(0.001,facing);
     uv/=size;
@@ -153,8 +182,7 @@ float ovalLight(vec3 direction, vec3 axis, vec2 size) {
 vec3 environment(vec3 direction, vec3 hue) {
     direction=normalize(direction);
     // Private procedural light rig: no wallpaper/window/desktop texture.
-    float rotation=motion.x*0.10;
-    direction.xz=mat2(cos(rotation),-sin(rotation),sin(rotation),cos(rotation))*direction.xz;
+    direction.xz = envSpinMat * direction.xz;
     vec3 sky=vec3(0.003,0.006,0.016)+hue*(0.020+0.060*pow(1.0-abs(direction.y),3.0));
     vec2 uv=vec2(atan(direction.x,direction.z)*9.0,(direction.y+0.35)*17.0);
     vec2 cell=floor(uv), local=abs(fract(uv)-0.5);
@@ -169,17 +197,17 @@ vec3 environment(vec3 direction, vec3 hue) {
     // Broad colored illumination surrounds the narrow white light catches.
     // The tint follows the material: blue gains a cyan edge, warm palettes
     // retain their amber light instead of receiving a fixed blue overlay.
-    sky+=waterLight*ovalLight(direction,vec3(-1.0,0.45,-0.25),vec2(0.15,0.75))*26.0;
-    sky+=waterLight*ovalLight(direction,vec3(1.0,0.70,-0.32),vec2(0.22,0.37))*28.0;
-    sky+=white*ovalLight(direction,vec3(-1.0,0.45,-0.25),vec2(0.065,0.65))*100.0;
-    sky+=white*ovalLight(direction,vec3(1.0,0.70,-0.32),vec2(0.12,0.25))*125.0;
+    sky+=waterLight*ovalLightBasis(direction,L0_A,L0_H,L0_V,vec2(0.15,0.75))*26.0;
+    sky+=waterLight*ovalLightBasis(direction,L1_A,L1_H,L1_V,vec2(0.22,0.37))*28.0;
+    sky+=white*ovalLightBasis(direction,L0_A,L0_H,L0_V,vec2(0.065,0.65))*100.0;
+    sky+=white*ovalLightBasis(direction,L1_A,L1_H,L1_V,vec2(0.12,0.25))*125.0;
     if (rendering.x>0.5) {
-        sky+=white*ovalLight(direction,vec3(-0.75,0.67,0.40),vec2(0.045,0.11))*55.0;
-        sky+=white*ovalLight(direction,vec3(0.90,0.18,0.45),vec2(0.08,0.15))*110.0;
-        sky+=white*ovalLight(direction,vec3(0.72,0.72,0.40),vec2(0.055,0.10))*65.0;
+        sky+=white*ovalLightBasis(direction,L2_A,L2_H,L2_V,vec2(0.045,0.11))*55.0;
+        sky+=white*ovalLightBasis(direction,L3_A,L3_H,L3_V,vec2(0.08,0.15))*110.0;
+        sky+=white*ovalLightBasis(direction,L4_A,L4_H,L4_V,vec2(0.055,0.10))*65.0;
     }
-    sky+=white*ovalLight(direction,vec3(-0.25,1.0,-0.30),vec2(0.18,0.10))*55.0;
-    sky+=hue*boxLight(direction,vec3(0.1,-0.8,0.6),vec2(0.70,0.06))*8.0;
+    sky+=white*ovalLightBasis(direction,L5_A,L5_H,L5_V,vec2(0.18,0.10))*55.0;
+    sky+=hue*boxLightBasis(direction,LB_A,LB_H,LB_V,vec2(0.70,0.06))*8.0;
     return sky;
 }
 float fresnel(float cosine) {
@@ -243,6 +271,14 @@ vec3 film(vec3 color) {
     return pow(clamp(compressed,0.0,1.0),vec3(1.0/2.2));
 }
 void main() {
+    poseCS = vec4(cos(optics.x), sin(optics.x), cos(pose.y), sin(pose.y));
+    pitchCS = vec2(cos(pose.x), sin(pose.x));
+    vec2 sc = max(vec2(0.4), vec2(1.0) + pose.zw);
+    S = vec3(sc, 1.0 / (sc.x * sc.y));
+    invS = 1.0 / S;
+    float spin = motion.x * 0.10;
+    envSpinMat = mat2(cos(spin), -sin(spin), sin(spin), cos(spin));
+
     vec2 q=vec2((qt_TexCoord0.x-0.5)*2.15,(0.515-qt_TexCoord0.y)*2.15);
     vec3 surface;float d;
     bool hit=frontInterface(q,surface,d);
@@ -276,9 +312,9 @@ void main() {
         vec2 iris=(q-vec2(optics.z*0.26-0.05,optics.w*0.20-0.40))/vec2(0.39,0.23);
         vec3 color=hue*(0.004+exp(-dot(iris,iris)*1.5)*3.2);
         color+=environment(ray,hue)*f*0.12;
-        color+=white*ovalLight(ray,vec3(-0.65,0.85,0.60),vec2(0.50,0.45))*f*230.0;
-        color+=white*ovalLight(ray,vec3(0.90,-0.40,0.60),vec2(0.13,0.13))*f*110.0;
-        color+=hue*ovalLight(ray,vec3(-0.50,-0.60,0.70),vec2(0.20,0.17))*3.0;
+        color+=white*ovalLightBasis(ray,C0_A,C0_H,C0_V,vec2(0.50,0.45))*f*230.0;
+        color+=white*ovalLightBasis(ray,C1_A,C1_H,C1_V,vec2(0.13,0.13))*f*110.0;
+        color+=hue*ovalLightBasis(ray,C2_A,C2_H,C2_V,vec2(0.20,0.17))*3.0;
         fragColor=(cover>0.0 ? vec4(film(color)*cover,cover) : vec4(pow(hue,vec3(1.0/2.2))*halo,halo))*qt_Opacity;
         return;
     }

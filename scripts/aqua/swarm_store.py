@@ -261,6 +261,44 @@ def emit_swarm_state(state: dict) -> None:
         pass
 
 
+def _normalize_loaded_state(data: dict, now_ms: int | None = None) -> dict:
+    fallback = default_state(now_ms)
+    if not isinstance(data.get("members"), list) or not data["members"]:
+        data["members"] = fallback["members"]
+    else:
+        clean_members = [m for m in data["members"] if isinstance(m, dict) and str(m.get("id") or "").strip()]
+        data["members"] = clean_members or fallback["members"]
+    if not isinstance(data.get("board"), list):
+        data["board"] = []
+    else:
+        data["board"] = [b for b in data["board"] if isinstance(b, dict)]
+    raw_status = str(data.get("status") or "idle").strip().lower()
+    data["status"] = raw_status if raw_status in ("idle", "running", "completed", "stopped") else "idle"
+    data["schemaVersion"] = SCHEMA_VERSION
+    try:
+        cur_next = int(data.get("nextSeq") or 1)
+    except (TypeError, ValueError):
+        cur_next = 1
+    max_seq = 0
+    for m in data["board"]:
+        try:
+            max_seq = max(max_seq, int(m.get("seq") or 0))
+        except (TypeError, ValueError):
+            pass
+    data["nextSeq"] = max(1, cur_next, max_seq + 1)
+    data["graph"] = _rebuild_graph(data)
+    return data
+
+
+def _backup_corrupt_state_file(fpath: Path) -> None:
+    try:
+        bak = fpath.with_suffix(".corrupt")
+        if fpath.is_file() and not bak.exists():
+            fpath.replace(bak)
+    except OSError:
+        pass
+
+
 def load_state(now_ms: int | None = None) -> dict:
     fpath = _state_file()
     if not fpath.is_file():
@@ -268,53 +306,83 @@ def load_state(now_ms: int | None = None) -> dict:
     try:
         data = json.loads(fpath.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
+            _backup_corrupt_state_file(fpath)
             return default_state(now_ms)
-        if not isinstance(data.get("members"), list) or not data["members"]:
-            data["members"] = default_state(now_ms)["members"]
-        if not isinstance(data.get("board"), list):
-            data["board"] = []
-        data["schemaVersion"] = SCHEMA_VERSION
-        data["nextSeq"] = max(
-            int(data.get("nextSeq") or 1),
-            max((int(m.get("seq") or 0) for m in data["board"] if isinstance(m, dict)), default=0) + 1,
-        )
-        data["graph"] = _rebuild_graph(data)
-        return data
-    except Exception:
+        return _normalize_loaded_state(data, now_ms)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        _backup_corrupt_state_file(fpath)
         return default_state(now_ms)
 
 
-def save_state(state: dict, *, emit: bool = True, now_ms: int | None = None) -> dict:
+def _save_state_unlocked(state: dict, fpath: Path, *, emit: bool = True, now_ms: int | None = None) -> dict:
     ts = _now_ms(now_ms)
     state["schemaVersion"] = SCHEMA_VERSION
     state["updatedMs"] = ts
     if isinstance(state.get("board"), list) and len(state["board"]) > MAX_BOARD_MESSAGES:
         state["board"] = state["board"][-MAX_BOARD_MESSAGES:]
     state["graph"] = _rebuild_graph(state)
-    fpath = _state_file()
-    lock_path = fpath.with_suffix(".lock")
     payload = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    with open(lock_path, "a+") as lock_f:
-        fcntl.flock(lock_f, fcntl.LOCK_EX)
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix=".swarm_state.", dir=str(fpath.parent))
-            tmp = Path(tmp_name)
+    fd, tmp_name = tempfile.mkstemp(prefix=".swarm_state.", dir=str(fpath.parent))
+    tmp = Path(tmp_name)
+    fd_handed_off = False
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd_handed_off = True
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, fpath)
+        os.chmod(fpath, 0o600)
+    except BaseException:
+        if not fd_handed_off:
             try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp, fpath)
-                os.chmod(fpath, 0o600)
+                os.close(fd)
             except OSError:
-                tmp.unlink(missing_ok=True)
-                raise
-        finally:
-            fcntl.flock(lock_f, fcntl.LOCK_UN)
+                pass
+        tmp.unlink(missing_ok=True)
+        raise
     if emit:
         emit_swarm_state(state)
     return state
+
+
+def save_state(state: dict, *, emit: bool = True, now_ms: int | None = None) -> dict:
+    fpath = _state_file()
+    lock_path = fpath.with_suffix(".lock")
+    with open(lock_path, "a+") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        try:
+            return _save_state_unlocked(state, fpath, emit=emit, now_ms=now_ms)
+        finally:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
+
+
+def _locked_update_state(fallback_state: dict, mutator, *, emit: bool = True, now_ms: int | None = None) -> dict:
+    fpath = _state_file()
+    lock_path = fpath.with_suffix(".lock")
+    with open(lock_path, "a+") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        try:
+            if fpath.is_file():
+                try:
+                    raw = json.loads(fpath.read_text(encoding="utf-8"))
+                    cur = _normalize_loaded_state(raw, now_ms) if isinstance(raw, dict) else dict(fallback_state)
+                except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                    cur = dict(fallback_state)
+            else:
+                cur = dict(fallback_state)
+            updated, changed = mutator(cur)
+            if changed:
+                saved = _save_state_unlocked(updated, fpath, emit=emit, now_ms=now_ms)
+            else:
+                saved = updated
+            if isinstance(fallback_state, dict) and fallback_state is not saved:
+                fallback_state.clear()
+                fallback_state.update(saved)
+            return saved
+        finally:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
 
 
 def _append_board_post(
@@ -478,14 +546,19 @@ def start_swarm_mission(
 
 
 def mark_worker_working(state: dict, worker_id: str, *, now_ms: int | None = None, emit: bool = True) -> dict:
-    for m in state.get("members", []):
-        if m.get("id") == worker_id:
-            m["status"] = "working"
-            m["summary"] = "Executing assigned brief..."
-        elif m.get("id") == "coordinator" and state.get("status") == "running":
-            m["status"] = "waiting"
-            m["summary"] = f"Waiting on @{worker_id}..."
-    return save_state(state, emit=emit, now_ms=now_ms)
+    def _mutate(cur: dict) -> tuple[dict, bool]:
+        if cur.get("status") == "stopped":
+            return cur, False
+        for m in cur.get("members", []):
+            if m.get("id") == worker_id:
+                m["status"] = "working"
+                m["summary"] = "Executing assigned brief..."
+            elif m.get("id") == "coordinator" and cur.get("status") == "running":
+                m["status"] = "waiting"
+                m["summary"] = f"Waiting on @{worker_id}..."
+        return cur, True
+
+    return _locked_update_state(state, _mutate, emit=emit, now_ms=now_ms)
 
 
 def record_worker_completion(
@@ -501,24 +574,31 @@ def record_worker_completion(
     tool_count = int(sub_res.get("toolCount") or 0)
     elapsed_ms = int(sub_res.get("elapsedMs") or 0)
     kind = "verdict" if str(sub_res.get("role") or "").startswith("verifier") or worker_id.startswith("verifier") else "finding"
-    for m in state.get("members", []):
-        if m.get("id") == worker_id:
-            m["status"] = "done"
-            m["summary"] = raw_summary[:480]
-            m["toolCount"] = tool_count
-            m["elapsedMs"] = elapsed_ms
-            if sub_res.get("model"):
-                m["model"] = str(sub_res["model"])[:120]
-            break
-    _append_board_post(
-        state,
-        sender=worker_id,
-        kind=kind,
-        mentions=["coordinator"],
-        text=f"@coordinator {raw_summary}",
-        now_ms=ts,
-    )
-    return save_state(state, emit=emit, now_ms=ts)
+    final_status = "error" if str(sub_res.get("status") or "").lower() == "error" else "done"
+
+    def _mutate(cur: dict) -> tuple[dict, bool]:
+        if cur.get("status") == "stopped":
+            return cur, False
+        for m in cur.get("members", []):
+            if m.get("id") == worker_id:
+                m["status"] = final_status
+                m["summary"] = raw_summary[:480]
+                m["toolCount"] = tool_count
+                m["elapsedMs"] = elapsed_ms
+                if sub_res.get("model"):
+                    m["model"] = str(sub_res["model"])[:120]
+                break
+        _append_board_post(
+            cur,
+            sender=worker_id,
+            kind=kind,
+            mentions=["coordinator"],
+            text=f"@coordinator {raw_summary}",
+            now_ms=ts,
+        )
+        return cur, True
+
+    return _locked_update_state(state, _mutate, emit=emit, now_ms=ts)
 
 
 def finish_swarm_mission(
@@ -530,23 +610,30 @@ def finish_swarm_mission(
     emit: bool = True,
 ) -> dict:
     ts = _now_ms(now_ms)
-    state["status"] = status if status in ("completed", "stopped") else "completed"
+    target_status = status if status in ("completed", "stopped") else "completed"
     clean_synth = str(synthesis_text or "All swarm workers finished.").strip()
-    for m in state.get("members", []):
-        if m.get("id") == "coordinator":
-            m["status"] = "done" if state["status"] == "completed" else "stopped"
-            m["summary"] = clean_synth[:480]
-        elif m.get("status") == "working":
-            m["status"] = "done" if state["status"] == "completed" else "stopped"
-    _append_board_post(
-        state,
-        sender="coordinator",
-        kind="synthesis",
-        mentions=["all"],
-        text=f"@all **Synthesis ({state['status']})**: {clean_synth[:1400]}",
-        now_ms=ts,
-    )
-    return save_state(state, emit=emit, now_ms=ts)
+
+    def _mutate(cur: dict) -> tuple[dict, bool]:
+        if cur.get("status") == "stopped" and target_status != "stopped":
+            return cur, False
+        cur["status"] = target_status
+        for m in cur.get("members", []):
+            if m.get("id") == "coordinator":
+                m["status"] = "done" if cur["status"] == "completed" else "stopped"
+                m["summary"] = clean_synth[:480]
+            elif m.get("status") == "working":
+                m["status"] = "done" if cur["status"] == "completed" else "stopped"
+        _append_board_post(
+            cur,
+            sender="coordinator",
+            kind="synthesis",
+            mentions=["all"],
+            text=f"@all **Synthesis ({cur['status']})**: {clean_synth[:1400]}",
+            now_ms=ts,
+        )
+        return cur, True
+
+    return _locked_update_state(state, _mutate, emit=emit, now_ms=ts)
 
 
 def add_member_to_state(
@@ -657,7 +744,8 @@ def format_swarm_markdown(state: dict, lang: str = "en") -> str:
     for m in members:
         badge = str(m.get("status") or "waiting").upper()
         ro = "RO" if m.get("readOnly") else "RW"
-        summ = str(m.get("summary") or m.get("task") or "").splitlines()[0][:140]
+        summ_lines = str(m.get("summary") or m.get("task") or "").splitlines()
+        summ = (summ_lines[0] if summ_lines else "")[:140]
         lines.append(f"- **`@{m.get('id')}`** ({m.get('title')} · `{badge}` · `{ro}`): {summ}")
     if board:
         lines.append("")

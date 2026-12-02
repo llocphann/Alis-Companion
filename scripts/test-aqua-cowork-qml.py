@@ -83,6 +83,13 @@ ShellRoot {
                 root.stamp+=750
                 runtimeController.step()
                 check(runtimeController.phase==="loop" && runtimeController.clip==="laptop_agent_loop" && runtimeController.renderProp,"runtime agent loop failed")
+                // Verify Wayland userIdle pauses high-frequency loop polling without losing prop/phase
+                // and resumes instantly on input (markActivity / userIdle=false).
+                runtimeController.userIdle=true
+                check(runtimeController.phase==="loop" && runtimeController.renderProp,"userIdle dropped cowork prop")
+                runtimeController.userIdle=false
+                runtimeController.markActivity()
+                check(runtimeController.phase==="loop" && runtimeController.renderProp,"resume from userIdle lost cowork loop")
                 check(runtimeController.triggerCue("alert") && runtimeController.phase==="cue" && runtimeController.clip==="laptop_alert","runtime cue failed")
                 root.stamp+=1200
                 runtimeController.step()

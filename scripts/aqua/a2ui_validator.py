@@ -64,10 +64,12 @@ ALLOWED_FUNCTION_CALLS = frozenset({
     "clientAction",
     "copyText",
     "openFile",
+    "revealFile",
 })
 
 PRIVILEGED_FUNCTION_CALLS = frozenset({
     "openFile",
+    "revealFile",
 })
 
 ALLOWED_SERVER_EVENTS = frozenset({

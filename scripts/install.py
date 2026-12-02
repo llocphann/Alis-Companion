@@ -29,6 +29,11 @@ def assemble(source, target, binary, sha):
     executable = native / "alis-companiond"
     shutil.copy2(binary, executable)
     executable.chmod(0o755)
+    # Symlink alias for ephemeral `--call-daemon` RPC invocations so argv[0]
+    # cleanly distinguishes short-lived socket clients from the single
+    # persistent `alis-companiond` motion daemon.
+    call_alias = native / "alis-companion-call"
+    call_alias.symlink_to("alis-companiond")
     manifest = json.loads((target / "manifest.json").read_text())
     manifest["sourceSha"] = sha
     files = {}
@@ -87,30 +92,50 @@ def _prune_old_releases(releases, active_release, keep=5):
             shutil.rmtree(entry, ignore_errors=True)
 
 
-def install(data_root, source=ROOT, binary=None):
+def _verify_existing_release(release, expected_sha):
+    manifest = json.loads((release / "manifest.json").read_text())
+    if manifest.get("sourceSha") != expected_sha:
+        raise ValueError("Existing release identity does not match")
+    for name, digest in manifest["files"].items():
+        if hashlib.sha256((release / name).read_bytes()).hexdigest() != digest:
+            raise ValueError("Existing release was modified; preserve it before reinstalling")
+
+
+def install(data_root, source=ROOT, binary=None, allow_dirty=False):
     source = Path(source).resolve()
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     dirty = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=source, text=True)
-    if dirty:
-        raise ValueError("Commit source changes before installing an exact Alis-Companion revision")
+    if dirty and not allow_dirty:
+        raise ValueError("Commit source changes before installing an exact Alis-Companion revision (or pass --allow-dirty)")
     binary = Path(binary or source / "native/target/release/alis-companiond")
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("Build the native runtime with make build first")
     releases = data_root / "releases"
     releases.mkdir(parents=True, exist_ok=True)
-    release = releases / sha
-    if release.exists():
-        manifest = json.loads((release / "manifest.json").read_text())
-        if manifest.get("sourceSha") != sha:
-            raise ValueError("Existing release identity does not match")
-        for name, digest in manifest["files"].items():
-            if hashlib.sha256((release / name).read_bytes()).hexdigest() != digest:
-                raise ValueError("Existing release was modified; preserve it before reinstalling")
+    if not dirty:
+        sha = base_sha
+        release = releases / sha
+        if release.exists():
+            _verify_existing_release(release, sha)
+        else:
+            with tempfile.TemporaryDirectory(prefix=".stage-", dir=releases) as stage:
+                payload = Path(stage) / "payload"
+                assemble(source, payload, binary, sha)
+                os.replace(payload, release)
     else:
         with tempfile.TemporaryDirectory(prefix=".stage-", dir=releases) as stage:
             payload = Path(stage) / "payload"
-            assemble(source, payload, binary, sha)
-            os.replace(payload, release)
+            assemble(source, payload, binary, f"{base_sha}-dirty")
+            manifest = json.loads((payload / "manifest.json").read_text())
+            digest = hashlib.sha256(json.dumps(sorted(manifest["files"].items())).encode()).hexdigest()[:12]
+            sha = f"{base_sha}-dirty-{digest}"
+            manifest["sourceSha"] = sha
+            (payload / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            release = releases / sha
+            if release.exists():
+                _verify_existing_release(release, sha)
+            else:
+                os.replace(payload, release)
     activate(data_root, release)
     _prune_old_releases(releases, release, keep=5)
     return release
@@ -128,17 +153,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "uninstall"))
     parser.add_argument("--data-home", type=Path, default=Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")))
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow installing from a dirty git working tree (for local verification)")
     args = parser.parse_args()
     data_root = (args.data_home / "alis-companion").resolve()
     data_root.mkdir(parents=True, exist_ok=True)
     with (data_root / ".install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.action == "install":
-            print(f"Installed Alis-Companion: {install(data_root)}")
+            print(f"Installed Alis-Companion: {install(data_root, allow_dirty=args.allow_dirty)}")
         else:
             uninstall(data_root)
             print("Disabled the Alis-Companion installation; releases and user data are preserved")
-    print("Run alis ipc alis-companion refresh, or restart Alis, to apply the change")
+    print("Run alis ipc alisCompanion refresh, or restart Alis, to apply the change")
 
 
 if __name__ == "__main__":

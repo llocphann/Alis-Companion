@@ -17,6 +17,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import zlib
 
 _COMPANION_ROOT = Path(__file__).resolve().parents[2]
@@ -55,6 +56,12 @@ def _candidate_host_roots(host_root: Path | None = None) -> list[Path]:
     # live Alis host lives at ~/.config/quickshell/alis.
     _add(Path.home() / ".config/quickshell/alis")
     return roots
+
+
+def discover_host_root(host_root: Path | None = None) -> Path | None:
+    """Return the first valid Alis host directory if present."""
+    roots = _candidate_host_roots(host_root)
+    return roots[0] if roots else None
 
 
 def find_native_binary(binary_name: str, host_root: Path | None = None) -> str | None:
@@ -729,6 +736,38 @@ def clipboard_copy(text: str, *, primary: bool = False, host_root: Path | None =
     return False, err or "clipboard_copy_failed"
 
 
+def clipboard_copy_files(paths: list[str], *, primary: bool = False, host_root: Path | None = None) -> tuple[bool, str]:
+    """Copy local paths to Wayland clipboard using multi-MIME `text/uri-list` + UTF-8 text aliases."""
+    clean_paths = [str(Path(p).expanduser()) for p in (paths or []) if str(p or "").strip()]
+    if not clean_paths:
+        return False, "empty_paths"
+    uris = []
+    for p in clean_paths:
+        try:
+            uris.append(Path(p).resolve(strict=False).as_uri())
+        except ValueError:
+            uris.append("file://" + p)
+    payload = "\r\n".join(uris) + "\r\n"
+    if not has_wayland_session():
+        return False, "no_wayland_session"
+    args = ["copy", "--type", "text/uri-list"]
+    if primary:
+        args.append("--primary")
+    proc = _run_native(
+        "clipboard",
+        args,
+        direct_binary="alis-native",
+        direct_args=["clipboard", *args],
+        input_bytes=payload.encode("utf-8"),
+        timeout=3.0,
+        host_root=host_root,
+    )
+    if proc is not None and proc.returncode == 0:
+        return True, "alis-native:text/uri-list"
+    err = (proc.stderr or b"").decode("utf-8", errors="replace").strip() if proc is not None else "clipboard_unavailable"
+    return False, err or "clipboard_copy_files_failed"
+
+
 def clipboard_paste(*, primary: bool = False, host_root: Path | None = None) -> tuple[bool, str]:
     """Read current Wayland clipboard text via `alis-native clipboard paste`."""
     if not has_wayland_session():
@@ -747,6 +786,78 @@ def clipboard_paste(*, primary: bool = False, host_root: Path | None = None) -> 
     if proc is not None and proc.returncode == 0:
         return True, (proc.stdout or b"").decode("utf-8", errors="replace")
     return False, ""
+
+
+def app_search(query: str = "", *, limit: int = 15, host_root: Path | None = None) -> list[dict]:
+    """Query `alis-native accel app-search` for installed .desktop apps cleanly."""
+    max_n = max(1, min(50, int(limit or 15)))
+    args = ["accel", "app-search", "--limit", str(max_n)]
+    q = str(query or "").strip()
+    if q:
+        args.append(q)
+    proc = _run_native("accel", args[1:], direct_binary="alis-native", direct_args=args, timeout=2.5, host_root=host_root)
+    if proc is None or proc.returncode != 0:
+        return []
+    raw = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if raw.startswith("[") else None
+        if isinstance(parsed, list):
+            return [x for x in parsed if isinstance(x, dict)][:max_n]
+    except Exception:
+        pass
+    rows: list[dict] = []
+    for ln in raw.splitlines():
+        clean = ln.strip()
+        if not clean:
+            continue
+        parts = clean.split("\t")
+        rows.append({"name": parts[0].strip(), "exec": parts[1].strip() if len(parts) > 1 else parts[0].strip()})
+        if len(rows) >= max_n:
+            break
+    return rows
+
+
+def clipboard_history(*, limit: int = 12, host_root: Path | None = None) -> list[dict]:
+    """List recent clipboard history entries from `alis-native clipboard list`."""
+    if not has_wayland_session():
+        return []
+    max_n = max(1, min(50, int(limit or 12)))
+    args = ["list", "--limit", str(max_n)]
+    proc = _run_native("clipboard", args, direct_binary="alis-native", direct_args=["clipboard", *args], timeout=2.5, host_root=host_root)
+    if proc is None or proc.returncode != 0:
+        return []
+    out: list[dict] = []
+    for ln in (proc.stdout or b"").decode("utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        if "\t" in ln:
+            cid, preview = ln.split("\t", 1)
+        else:
+            cid, preview = ln.strip(), ""
+        out.append({"id": cid.strip(), "preview": preview.strip()[:160]})
+        if len(out) >= max_n:
+            break
+    return out
+
+
+def clipboard_decode(entry_id: str, *, host_root: Path | None = None) -> str:
+    """Decode one `alis-native clipboard decode <id>` entry safely."""
+    cid = str(entry_id or "").strip()
+    if not cid or not has_wayland_session():
+        return ""
+    proc = _run_native(
+        "clipboard",
+        ["decode", cid],
+        direct_binary="alis-native",
+        direct_args=["clipboard", "decode", cid],
+        timeout=2.5,
+        host_root=host_root,
+    )
+    if proc is None or proc.returncode != 0:
+        return ""
+    return (proc.stdout or b"").decode("utf-8", errors="replace")[:4000]
 
 
 def clipboard_paste_image(out_path: Path, *, host_root: Path | None = None) -> tuple[bool, str]:

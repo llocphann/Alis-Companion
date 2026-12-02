@@ -15,12 +15,18 @@ Item {
     property string activeActivity:"none"
     property string activeProp:""
     property string lastGesture:""
+    property string liveliness:"balanced"
     property bool pendingObserve:false
     property var clock:()=>Date.now()
     property var policyState:Policy.newState()
     property string reason:"disabled"
     signal reactionRequested(string expression)
     signal performanceRequested(string expression, string gesture, string prop, int ttlMs)
+    function cooldownMs(): int {
+        if (liveliness === "quiet") return 240000
+        if (liveliness === "lively") return 45000
+        return Policy.COOLDOWN_MS
+    }
     function clearPerformance(): void {
         activeActivity="none"
         activeProp=""
@@ -44,7 +50,7 @@ Item {
             media:playback,
             idle:idleState,
             result:resultCategory
-        },eligible,clock())
+        },eligible,clock(),root.cooldownMs())
         reason=proposal.reason
         if(proposal.eligible) {
             const perf=Policy.performance(proposal.reason,focusPhase)

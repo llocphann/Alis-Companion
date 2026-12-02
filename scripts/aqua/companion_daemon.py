@@ -9,10 +9,13 @@ and cancellation tokens. Automatically exits after idle timeout.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 import fcntl
+import gc
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import struct
@@ -66,6 +69,30 @@ def _ensure_host_ai_on_syspath(explicit: str = "") -> Path | None:
 
 DEFAULT_IDLE_SEC = 300
 MAX_REQUEST_BYTES = 98304
+_IDLE_TRIM_DELAY_SEC = 45.0
+
+_TIER_A_MODULES = (
+    "local_mind",
+    "context_policy",
+    "thinking_router",
+    "prompt_assembler",
+    "permission_store",
+    "run_store",
+    "agent_runtime",
+)
+
+_TIER_B_MODULES = (
+    "knowledge_index",
+    "nexus_rag",
+    "mcp_transport",
+    "mcp_client",
+    "a2ui_validator",
+    "a2ui_builder",
+    "a2ui_actions",
+    "agent_tool_schemas",
+    "scheduler_store",
+    "cdp_client",
+)
 
 _CORE_MTIME_FILES = (
     "companion_daemon.py",
@@ -81,6 +108,21 @@ _CORE_MTIME_FILES = (
     "cdp_client.py",
     "mcp_client.py",
     "native_host_bridge.py",
+    "alis_files_bridge.py",
+    "shell_session.py",
+    "zen_browser_bridge.py",
+    "routine_store.py",
+    "gamification_store.py",
+    "swarm_store.py",
+    "nexus_rag.py",
+    "rag_store.py",
+    "ambient_commentary.py",
+    "tts_stream_player.py",
+    "web_tools.py",
+    "code_tools.py",
+    "wardrobe_catalog.py",
+    "process_scope.py",
+    "viet_text.py",
 )
 _DAEMON_SCRIPT_PATH = str(Path(__file__).resolve())
 
@@ -117,9 +159,20 @@ _MUX_LOCK = threading.Lock()
 _ACTIVE_REQUESTS_LOCK = threading.Lock()
 _ACTIVE_REQUESTS: dict[str, threading.Event] = {}
 _ACTIVE_STREAM_SINKS: dict[str, tuple[Callable[[str], None] | None, Callable[[str], None] | None]] = {}
+_IN_FLIGHT_CLIENTS = 0
 _TOTAL_REQUESTS = 0
 _DAEMON_START_TIME = 0.0
 _SHUTDOWN_EVENT = threading.Event()
+_WAKEUP_WFD: int | None = None
+
+
+def _signal_wakeup() -> None:
+    wfd = _WAKEUP_WFD
+    if wfd is not None:
+        try:
+            os.write(wfd, b"\x01")
+        except OSError:
+            pass
 
 
 def _resolve_active_sink(stream_kind: str) -> Callable[[str], None] | None:
@@ -243,33 +296,70 @@ def _install_stream_muxes() -> None:
             sys.stdout = _ThreadAwareStreamMux(sys.stdout, "stdout")  # type: ignore[assignment]
 
 
-def _prewarm_modules() -> list[str]:
+def _prewarm_modules(include_optional: bool = True) -> list[str]:
     loaded: list[str] = []
-    for mod_name in (
-        "local_mind",
-        "context_policy",
-        "thinking_router",
-        "prompt_assembler",
-        "knowledge_index",
-        "nexus_rag",
-        "permission_store",
-        "run_store",
-        "mcp_transport",
-        "mcp_client",
-        "a2ui_validator",
-        "a2ui_builder",
-        "a2ui_actions",
-        "agent_tool_schemas",
-        "scheduler_store",
-        "cdp_client",
-        "agent_runtime",
-    ):
+    targets = _TIER_A_MODULES + (_TIER_B_MODULES if include_optional else ())
+    for mod_name in targets:
         try:
             __import__(mod_name)
             loaded.append(mod_name)
         except Exception:
             pass
     return loaded
+
+
+def _evict_loaded_module_caches() -> None:
+    """Clear read-through disk-backed and TTL caches on already-loaded modules."""
+    nexus_mod = sys.modules.get("nexus_rag")
+    if nexus_mod is not None:
+        try:
+            clear_fn = getattr(nexus_mod, "clear_caches", None)
+            if callable(clear_fn):
+                clear_fn()
+            elif hasattr(nexus_mod, "_NEXUS_CACHE_MEMO"):
+                nexus_mod._NEXUS_CACHE_MEMO = None
+        except Exception:
+            pass
+    for mod_name, attr_name, lock_attr in (
+        ("code_tools", "_DOC_CHUNK_CACHE", None),
+        ("agent_runtime", "_ATTACHMENT_CACHE", None),
+        ("knowledge_index", "_WARM_EMBED_CACHE", None),
+        ("lmstudio_watchdog", "_LOG_CACHE", "_LOG_CACHE_LOCK"),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        try:
+            cache = getattr(mod, attr_name, None)
+            if cache is None:
+                continue
+            lock = getattr(mod, lock_attr, None) if lock_attr else None
+            if lock is not None:
+                with lock:
+                    cache.clear()
+            else:
+                cache.clear()
+        except Exception:
+            pass
+
+
+def _reclaim_idle_memory() -> None:
+    _evict_loaded_module_caches()
+    cdp_mod = sys.modules.get("cdp_client")
+    if cdp_mod is not None and callable(getattr(cdp_mod, "close_cdp_pool", None)):
+        try:
+            cdp_mod.close_cdp_pool()
+        except Exception:
+            pass
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
 
 
 def _verify_peer_uid(conn: socket.socket) -> bool:
@@ -311,7 +401,10 @@ def _handle_daemon_op(op: str, payload: dict, sock_path: Path, prewarmed: list[s
                 "totalRequests": _TOTAL_REQUESTS,
                 "activeRequests": len(active_ids),
                 "activeRequestIds": active_ids,
-                "loadedModules": list(prewarmed),
+                "loadedModules": [
+                    m for m in (*_TIER_A_MODULES, *_TIER_B_MODULES)
+                    if m in sys.modules or m in prewarmed
+                ],
                 "scriptPath": _DAEMON_SCRIPT_PATH,
                 "sourceMtime": _DAEMON_SOURCE_MTIME,
             },
@@ -352,12 +445,25 @@ def _handle_daemon_op(op: str, payload: dict, sock_path: Path, prewarmed: list[s
         }
     if op == "shutdown":
         _SHUTDOWN_EVENT.set()
+        _signal_wakeup()
         return {"ok": True, "result": {"shuttingDown": True, "pid": os.getpid()}}
     return {"ok": False, "error": {"code": "invalid_daemon_op", "message": f"Unknown daemonOp: {op}"}}
 
 
+def _is_non_keepalive_request(parsed: dict) -> bool:
+    action = str(parsed.get("action") or "").strip()
+    if action == "ambient_commentary":
+        return True
+    op = str(parsed.get("op") or "").strip().lower()
+    if action == "scheduler_action" and op == "poll_due":
+        return True
+    if action == "agent_rules" and op in ("startup_grace", "evaluate"):
+        return True
+    return False
+
+
 def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], touch_fn: Callable[[], None]) -> None:
-    global _TOTAL_REQUESTS
+    global _TOTAL_REQUESTS, _IN_FLIGHT_CLIENTS
     conn_lock = threading.Lock()
 
     def _send_obj(obj: dict) -> None:
@@ -386,7 +492,6 @@ def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], to
             return
         if not buf.strip():
             return
-        touch_fn()
         try:
             parsed = json.loads(buf.decode("utf-8", errors="strict"))
         except Exception:
@@ -396,10 +501,15 @@ def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], to
             _send_obj({"ok": False, "error": {"code": "invalid_request", "message": "Request must be a JSON object"}})
             return
 
+        keepalive = not _is_non_keepalive_request(parsed)
         daemon_op = str(parsed.get("daemonOp") or "").strip().lower()
         if daemon_op:
+            if daemon_op not in ("shutdown",):
+                touch_fn()
             _send_obj(_handle_daemon_op(daemon_op, parsed, sock_path, prewarmed))
             return
+        if keepalive:
+            touch_fn()
 
         exp_mtime = parsed.get("_expectedSourceMtime")
         if exp_mtime is not None:
@@ -477,7 +587,8 @@ def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], to
                     },
                 }
 
-        touch_fn()
+        if keepalive:
+            touch_fn()
         _send_obj({"type": "result", "payload": envelope})
     except OSError:
         pass
@@ -486,6 +597,9 @@ def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], to
             conn.close()
         except OSError:
             pass
+        with _ACTIVE_REQUESTS_LOCK:
+            _IN_FLIGHT_CLIENTS = max(0, _IN_FLIGHT_CLIENTS - 1)
+        _signal_wakeup()
 
 
 def _parent_alive(parent_pid: int | None) -> bool:
@@ -512,12 +626,23 @@ def _parent_alive(parent_pid: int | None) -> bool:
 def _install_signal_handlers() -> None:
     def _handle_term(_signum: int, _frame: Any) -> None:
         _SHUTDOWN_EVENT.set()
+        _signal_wakeup()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             signal.signal(sig, _handle_term)
         except Exception:
             pass
+
+
+def _open_wakeup_pipe() -> tuple[int, int]:
+    try:
+        return os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    except AttributeError:
+        rfd, wfd = os.pipe()
+        os.set_blocking(rfd, False)
+        os.set_blocking(wfd, False)
+        return rfd, wfd
 
 
 def run_daemon(
@@ -527,47 +652,66 @@ def run_daemon(
     host_root: str | None = None,
 ) -> int:
     """Start the Unix-domain companion daemon and block until idle or shutdown."""
-    global _DAEMON_START_TIME
+    global _DAEMON_START_TIME, _WAKEUP_WFD, _IN_FLIGHT_CLIENTS
     _SHUTDOWN_EVENT.clear()
-    _install_signal_handlers()
-    _ensure_host_ai_on_syspath(str(host_root or ""))
-    _DAEMON_START_TIME = time.monotonic()
-    eff_parent_pid = parent_pid
-    if eff_parent_pid is None:
-        raw_parent = str(os.environ.get("ALIS_PARENT_PID") or "").strip()
-        if raw_parent.isdigit():
-            eff_parent_pid = int(raw_parent)
-    if eff_parent_pid is not None and eff_parent_pid == os.getpid():
-        eff_parent_pid = None
-    if eff_parent_pid is not None and eff_parent_pid > 1:
-        os.environ["ALIS_PARENT_PID"] = str(eff_parent_pid)
-    target_sock = Path(sock_path) if sock_path else resolve_socket_path()
-    target_sock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    eff_idle = max(
-        1,
-        int(idle_sec if idle_sec is not None else (os.environ.get("ALIS_COMPANION_DAEMON_IDLE_SEC") or DEFAULT_IDLE_SEC)),
-    )
-
-    _install_stream_muxes()
-    prewarmed = _prewarm_modules()
-
-    try:
-        target_sock.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    _IN_FLIGHT_CLIENTS = 0
+    wakeup_rfd: int | None = None
+    wakeup_wfd: int | None = None
+    srv: socket.socket | None = None
     bound_ino: int | None = None
-    last_active = time.monotonic()
-    active_lock = threading.Lock()
     workers: list[threading.Thread] = []
-
-    def _touch() -> None:
-        nonlocal last_active
-        with active_lock:
-            last_active = time.monotonic()
+    pidfd: int | None = None
+    target_sock = Path(sock_path) if sock_path else resolve_socket_path()
 
     try:
+        wakeup_rfd, wakeup_wfd = _open_wakeup_pipe()
+        _WAKEUP_WFD = wakeup_wfd
+        _install_signal_handlers()
+        _ensure_host_ai_on_syspath(str(host_root or ""))
+        _DAEMON_START_TIME = time.monotonic()
+        eff_parent_pid = parent_pid
+        if eff_parent_pid is None:
+            raw_parent = str(os.environ.get("ALIS_PARENT_PID") or "").strip()
+            if raw_parent.isdigit():
+                eff_parent_pid = int(raw_parent)
+        if eff_parent_pid is not None and eff_parent_pid == os.getpid():
+            eff_parent_pid = None
+        if eff_parent_pid is not None and eff_parent_pid > 1:
+            os.environ["ALIS_PARENT_PID"] = str(eff_parent_pid)
+        target_sock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        eff_idle = max(
+            1,
+            int(idle_sec if idle_sec is not None else (os.environ.get("ALIS_COMPANION_DAEMON_IDLE_SEC") or DEFAULT_IDLE_SEC)),
+        )
+
+        _install_stream_muxes()
+        prewarmed = _prewarm_modules(include_optional=False)
+
+        try:
+            target_sock.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        last_active = time.monotonic()
+        trimmed_since_active = False
+        active_lock = threading.Lock()
+        parent_already_gone = False
+
+        if eff_parent_pid is not None and eff_parent_pid > 1:
+            try:
+                pidfd = os.pidfd_open(eff_parent_pid, 0)
+            except ProcessLookupError:
+                parent_already_gone = True
+            except (AttributeError, OSError):
+                pidfd = None
+
+        def _touch() -> None:
+            nonlocal last_active, trimmed_since_active
+            with active_lock:
+                last_active = time.monotonic()
+                trimmed_since_active = False
+
         srv.bind(str(target_sock))
         os.chmod(target_sock, 0o600)
         try:
@@ -575,52 +719,119 @@ def run_daemon(
         except OSError:
             bound_ino = None
         srv.listen(32)
-        srv.settimeout(min(1.0, max(0.1, eff_idle / 3.0)))
+        srv.setblocking(False)
 
-        while not _SHUTDOWN_EVENT.is_set() and _parent_alive(eff_parent_pid):
+        while not parent_already_gone and not _SHUTDOWN_EVENT.is_set() and _parent_alive(eff_parent_pid):
+            workers = [w for w in workers if w.is_alive()]
+            mcp_next: float | None = None
+            mcp_mod = sys.modules.get("mcp_transport")
+            if mcp_mod is not None:
+                try:
+                    mcp_mod.evict_idle_sessions()
+                    mcp_next = mcp_mod.next_eviction_delay_sec()
+                except Exception:
+                    mcp_next = None
+
+            with _ACTIVE_REQUESTS_LOCK:
+                busy = len(_ACTIVE_REQUESTS) > 0 or _IN_FLIGHT_CLIENTS > 0
+            with active_lock:
+                idle_elapsed = time.monotonic() - last_active
+                need_idle_trim = not busy and not trimmed_since_active
+            if need_idle_trim and idle_elapsed >= _IDLE_TRIM_DELAY_SEC:
+                _reclaim_idle_memory()
+                with active_lock:
+                    trimmed_since_active = True
+                    need_idle_trim = False
+            remaining_idle = max(0.0, eff_idle - idle_elapsed)
+            if not busy and remaining_idle <= 0.0:
+                break
+
+            if busy:
+                timeout: float | None = mcp_next
+            else:
+                timeout = remaining_idle if mcp_next is None else min(remaining_idle, mcp_next)
+                if need_idle_trim:
+                    trim_wait = max(0.0, _IDLE_TRIM_DELAY_SEC - idle_elapsed)
+                    timeout = min(timeout, trim_wait)
+            if pidfd is None and eff_parent_pid is not None and eff_parent_pid > 1:
+                timeout = 1.0 if timeout is None else min(timeout, 1.0)
+
+            rlist: list[Any] = [srv, wakeup_rfd]
+            if pidfd is not None:
+                rlist.append(pidfd)
             try:
-                conn, _ = srv.accept()
-                _touch()
+                readable, _, _ = select.select(rlist, [], [], timeout)
+            except OSError:
+                break
+
+            if wakeup_rfd in readable:
+                try:
+                    while os.read(wakeup_rfd, 256):
+                        pass
+                except (BlockingIOError, OSError):
+                    pass
+            if pidfd is not None and pidfd in readable:
+                break
+            if _SHUTDOWN_EVENT.is_set():
+                break
+            if srv in readable:
+                try:
+                    conn, _ = srv.accept()
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    break
                 t = threading.Thread(
                     target=_serve_client,
                     args=(conn, target_sock, prewarmed, _touch),
                     daemon=True,
                 )
-                t.start()
-                workers = [w for w in workers if w.is_alive()]
-                workers.append(t)
-            except TimeoutError:
-                workers = [w for w in workers if w.is_alive()]
-                try:
-                    import mcp_transport
-
-                    mcp_transport.evict_idle_sessions()
-                except Exception:
-                    pass
-                if not _parent_alive(eff_parent_pid):
-                    break
                 with _ACTIVE_REQUESTS_LOCK:
-                    busy = len(_ACTIVE_REQUESTS) > 0
-                with active_lock:
-                    idle_elapsed = time.monotonic() - last_active
-                if not busy and idle_elapsed >= eff_idle:
-                    break
-            except OSError:
-                break
+                    _IN_FLIGHT_CLIENTS += 1
+                try:
+                    t.start()
+                except Exception:
+                    with _ACTIVE_REQUESTS_LOCK:
+                        _IN_FLIGHT_CLIENTS = max(0, _IN_FLIGHT_CLIENTS - 1)
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    raise
+                workers.append(t)
     finally:
         for w in workers:
             if w.is_alive():
                 w.join(timeout=1.5)
-        try:
-            import mcp_transport
-
-            mcp_transport.close_all_sessions()
-        except Exception:
-            pass
-        try:
-            srv.close()
-        except OSError:
-            pass
+        mcp_mod = sys.modules.get("mcp_transport")
+        if mcp_mod is not None:
+            try:
+                mcp_mod.close_all_sessions()
+            except Exception:
+                pass
+        cdp_mod = sys.modules.get("cdp_client")
+        if cdp_mod is not None and callable(getattr(cdp_mod, "close_cdp_pool", None)):
+            try:
+                cdp_mod.close_cdp_pool()
+            except Exception:
+                pass
+        _WAKEUP_WFD = None
+        if pidfd is not None:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+        for fd in (wakeup_rfd, wakeup_wfd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
         if bound_ino is not None:
             try:
                 if target_sock.stat().st_ino == bound_ino:
@@ -773,33 +984,33 @@ def _exchange_daemon_request(
         s.settimeout(timeout)
         s.connect(str(target))
         s.sendall(raw)
-        reader = s.makefile("r", encoding="utf-8", errors="replace")
-        for line in reader:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            msg = json.loads(stripped)
-            if not isinstance(msg, dict):
-                continue
-            mtype = msg.get("type")
-            if mtype == "stderr":
-                err_line = str(msg.get("line") or "")
-                if on_stderr is not None:
-                    on_stderr(err_line)
-                else:
-                    sys.stderr.write(err_line)
-                    sys.stderr.flush()
-            elif mtype == "stdout":
-                out_line = str(msg.get("line") or "")
-                if on_stdout is not None:
-                    on_stdout(out_line)
-                else:
-                    sys.stdout.write(out_line)
-                    sys.stdout.flush()
-            elif mtype == "result" and isinstance(msg.get("payload"), dict):
-                return msg["payload"]
-            elif "ok" in msg:
-                return msg
+        with s.makefile("r", encoding="utf-8", errors="replace") as reader:
+            for line in reader:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                msg = json.loads(stripped)
+                if not isinstance(msg, dict):
+                    continue
+                mtype = msg.get("type")
+                if mtype == "stderr":
+                    err_line = str(msg.get("line") or "")
+                    if on_stderr is not None:
+                        on_stderr(err_line)
+                    else:
+                        sys.stderr.write(err_line)
+                        sys.stderr.flush()
+                elif mtype == "stdout":
+                    out_line = str(msg.get("line") or "")
+                    if on_stdout is not None:
+                        on_stdout(out_line)
+                    else:
+                        sys.stdout.write(out_line)
+                        sys.stdout.flush()
+                elif mtype == "result" and isinstance(msg.get("payload"), dict):
+                    return msg["payload"]
+                elif "ok" in msg:
+                    return msg
     raise RuntimeError("daemon_eof")
 
 

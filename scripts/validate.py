@@ -127,6 +127,9 @@ def main():
         "test-aqua-thinking-immersion.py", "test-aqua-audit-hardening.py",
         "test-aqua-desktop-agent-upgrades.py", "test-aqua-embedded-sidebar-swarm-and-daemon.py",
         "test-aqua-daemon-parent-and-watchdog.py", "test-aqua-wave2-hardening.py",
+        "test-aqua-gamification-ambient.py", "test-aqua-wardrobe-catalog.py",
+        "test-aqua-boost-wave1-wave2.py", "test-aqua-batch2c-dock-and-shy-hide.py",
+        "test-wave-l-companion.py",
     ]
     qml_parser = (
         shutil.which("qmlformat6")

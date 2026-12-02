@@ -1,4 +1,5 @@
 singleton AquaMind 1.0 AquaMind.qml
 singleton AquaPocket 1.0 AquaPocket.qml
+singleton AquaGamification 1.0 AquaGamification.qml
 AquaAmbientController 1.0 AquaAmbientController.qml
 AquaCoworkController 1.0 AquaCoworkController.qml

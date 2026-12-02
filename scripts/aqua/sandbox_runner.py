@@ -1,13 +1,173 @@
 """Bubblewrap-isolated subprocess runner with process-group reaping and distinct exit states."""
 import os
 from pathlib import Path
+import re
 import selectors
 import shutil
 import signal
 import subprocess
+import threading
 import time
 
 MAX_CAPTURE_BYTES = 256 * 1024
+_GLOBAL_CANCEL_EVENT = threading.Event()
+
+# High-risk destructive shell patterns blocked from autonomous PTY execution.
+_CMD_PREFIX = (
+    r"(?:^|[;&|(`]\s*)"
+    r"(?:(?:command|builtin|exec|nohup|nice(?:\s+-n\s+-?\d+)?|timeout\s+\S+|"
+    r"env(?:\s+(?:-[a-zA-Z]+|[A-Za-z_][A-Za-z0-9_]*=\S+))*)\s+)*"
+    r"(?:/[\w./-]+/)?"
+)
+_RM_FLAG_TOKEN = r"(?:-[a-zA-Z]+|--[a-zA-Z0-9_-]+)\s+"
+_RM_REC_TOKEN = r"(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+"
+_RM_DANGER_TARGET = (
+    r"(?:/(?:\s|$|\*|[;&|)])"
+    r"|~(?:/\*?)?(?:\s|$|[;&|)])"
+    r"|\$\{?HOME\}?(?:/\*?)?(?:\s|$|[;&|)])"
+    r"|/(?:home|etc|usr|var|boot|sys|proc|dev)(?:/\*?)?(?:\s|$|[;&|)]))"
+)
+_SUBSHELL_C_RE = re.compile(
+    r"(?:^|[;&|(`]\s*)(?:/[\w./-]+/)?(?:ba|z|da|a)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+(['\"])(.*?)\1",
+    re.IGNORECASE | re.DOTALL,
+)
+
+DANGEROUS_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "destructive_rm_root_or_home",
+        re.compile(
+            rf"{_CMD_PREFIX}rm\s+(?:{_RM_FLAG_TOKEN})*{_RM_REC_TOKEN}(?:{_RM_FLAG_TOKEN})*(?:--\s+)?{_RM_DANGER_TARGET}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "raw_disk_or_filesystem_wipe",
+        re.compile(
+            rf"{_CMD_PREFIX}(?:mkfs(?:\.[a-z0-9]+)?|wipefs|blkdiscard|fdisk|sfdisk|parted|gdisk|shred)\b"
+            r"|\bdd\b[^\n;&|]*\bof=/dev/(?:sd|nvme|hd|vd|mmcblk|loop|mapper)"
+            r"|>\s*/dev/(?:sd|nvme|hd|vd|mmcblk)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "fork_bomb",
+        re.compile(r":\s*\(\s*\)\s*\{[^}]*:\s*\|\s*:[^}]*&\s*\}\s*;\s*:"),
+    ),
+    (
+        "system_power_or_init_halt",
+        re.compile(
+            rf"{_CMD_PREFIX}(?:shutdown|reboot|poweroff|halt|telinit|init\s+[06]|systemctl\s+(?:poweroff|reboot|halt|kexec|isolate))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "recursive_root_perm_change",
+        re.compile(
+            rf"{_CMD_PREFIX}(?:chmod|chown)\s+[^\n;&|]*(?:-R|--recursive)[^\n;&|]*\s+/(?:\s|$|\*|[;&|)])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "privilege_escalation",
+        re.compile(rf"{_CMD_PREFIX}(?:sudo|pkexec|doas|su\s+-)\b", re.IGNORECASE),
+    ),
+    (
+        "remote_pipe_to_shell",
+        re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:/[\w./-]+/)?(?:ba|z|da|a)?sh\b", re.IGNORECASE),
+    ),
+)
+
+
+def _check_dangerous_single(cmd: str) -> str | None:
+    # Normalize leading backslash escapes on command words (e.g. `\rm`, `r\m`) without touching quoted text semantics.
+    de_escaped = re.sub(r"\\([a-zA-Z])", r"\1", cmd)
+    for variant in (cmd, de_escaped):
+        for reason, pat in DANGEROUS_COMMAND_PATTERNS:
+            if pat.search(variant):
+                return reason
+    return None
+
+
+def check_dangerous_command(command: str) -> str | None:
+    """Return a non-empty block reason if `command` matches the destructive command blocklist."""
+    cmd = str(command or "")
+    if "\x00" in cmd:
+        return "null_byte_in_command"
+    hit = _check_dangerous_single(cmd)
+    if hit:
+        return hit
+    # Inspect inline subshell payloads (`sh -c '...'` / `bash -c "..."`) recursively (bounded depth).
+    pending = [cmd]
+    for _ in range(3):
+        next_pending: list[str] = []
+        for candidate in pending:
+            for m in _SUBSHELL_C_RE.finditer(candidate):
+                inner = m.group(2)
+                inner_hit = _check_dangerous_single(inner)
+                if inner_hit:
+                    return inner_hit
+                next_pending.append(inner)
+        if not next_pending:
+            break
+        pending = next_pending
+    return None
+
+
+def is_panic_cancelled(cancel_check=None) -> bool:
+    """Public alias for checking whether global or thread panic cancellation is active."""
+    return _is_cancelled(cancel_check)
+
+
+def _panic_flag_path() -> Path | None:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if runtime_dir:
+        return Path(runtime_dir) / "alis-aqua-panic.flag"
+    return None
+
+
+def request_global_cancel() -> None:
+    """Signal all in-flight sandboxed/user commands to terminate immediately."""
+    _GLOBAL_CANCEL_EVENT.set()
+    pflag = _panic_flag_path()
+    if pflag is not None:
+        try:
+            pflag.write_text(f"{time.time():.6f}", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def clear_global_cancel() -> None:
+    """Clear the global command cancellation signal."""
+    _GLOBAL_CANCEL_EVENT.clear()
+    pflag = _panic_flag_path()
+    if pflag is not None:
+        try:
+            pflag.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _is_cancelled(cancel_check=None) -> bool:
+    if _GLOBAL_CANCEL_EVENT.is_set():
+        return True
+    thread_cancel = getattr(threading.current_thread(), "_aqua_cancel_event", None)
+    if thread_cancel is not None and thread_cancel.is_set():
+        return True
+    pflag = _panic_flag_path()
+    if pflag is not None and pflag.exists():
+        try:
+            ts = float(pflag.read_text(encoding="utf-8").strip() or "0")
+            if 0.0 <= (time.time() - ts) <= 2.5:
+                return True
+            pflag.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+    if cancel_check is not None:
+        try:
+            return bool(cancel_check())
+        except Exception:
+            return False
+    return False
 
 
 def _pg_alive(pgid: int) -> bool:
@@ -57,16 +217,33 @@ def _communicate_capped(
     proc: subprocess.Popen,
     timeout: float,
     max_bytes: int = MAX_CAPTURE_BYTES,
+    cancel_check=None,
 ) -> tuple[bytes, bytes, bool, bool]:
-    """Read stdout/stderr up to `max_bytes` total with a strict wall-clock `timeout`.
+    out_b, err_b, timed_out, output_capped, _cancelled = _communicate_capped_ex(
+        proc,
+        timeout,
+        max_bytes=max_bytes,
+        cancel_check=cancel_check,
+    )
+    return out_b, err_b, timed_out, output_capped
 
-    Kills the child's process group if either the deadline expires or captured output
-    exceeds `max_bytes`, and guarantees pipes are closed and the child is reaped.
+
+def _communicate_capped_ex(
+    proc: subprocess.Popen,
+    timeout: float,
+    max_bytes: int = MAX_CAPTURE_BYTES,
+    cancel_check=None,
+) -> tuple[bytes, bytes, bool, bool, bool]:
+    """Read stdout/stderr up to `max_bytes` total with wall-clock `timeout` and cancel polling.
+
+    Kills the child's process group if cancelled, the deadline expires, or captured
+    output exceeds `max_bytes`, and guarantees pipes are closed and the child is reaped.
     """
     out_buf = bytearray()
     err_buf = bytearray()
     timed_out = False
     output_capped = False
+    cancelled = False
     deadline = time.monotonic() + max(0.1, float(timeout))
     sel = selectors.DefaultSelector()
     try:
@@ -79,11 +256,17 @@ def _communicate_capped(
                 sel.register(stream, selectors.EVENT_READ, tag)
 
         while sel.get_map():
+            if _is_cancelled(cancel_check):
+                cancelled = True
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
-            events = sel.select(timeout=min(0.2, remaining))
+            events = sel.select(timeout=min(0.15, remaining))
+            if _is_cancelled(cancel_check):
+                cancelled = True
+                break
             if not events:
                 continue
             for key, _mask in events:
@@ -109,15 +292,23 @@ def _communicate_capped(
             if output_capped:
                 break
 
-        if timed_out or output_capped:
+        if cancelled or timed_out or output_capped:
             _kill_and_reap(proc, sigterm_first=True)
         else:
-            rem = max(0.1, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=rem)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _kill_and_reap(proc, sigterm_first=True)
+            while proc.poll() is None:
+                if _is_cancelled(cancel_check):
+                    cancelled = True
+                    _kill_and_reap(proc, sigterm_first=True)
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    _kill_and_reap(proc, sigterm_first=True)
+                    break
+                try:
+                    proc.wait(timeout=min(0.15, rem))
+                except subprocess.TimeoutExpired:
+                    continue
     finally:
         for key in list(sel.get_map().values()):
             try:
@@ -134,7 +325,7 @@ def _communicate_capped(
         if proc.poll() is None:
             _kill_and_reap(proc, sigterm_first=False)
 
-    return bytes(out_buf), bytes(err_buf), timed_out, output_capped
+    return bytes(out_buf), bytes(err_buf), timed_out, output_capped, cancelled
 
 
 class SandboxError(Exception):
@@ -266,7 +457,7 @@ def run_sandboxed(
         env=safe_env,
         start_new_session=True,
     )
-    out_bytes, err_bytes, timed_out, output_capped = _communicate_capped(proc, timeout, MAX_CAPTURE_BYTES)
+    out_bytes, err_bytes, timed_out, output_capped, cancelled = _communicate_capped_ex(proc, timeout, MAX_CAPTURE_BYTES)
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     stdout_text = (out_bytes or b"").decode("utf-8", errors="replace")
@@ -278,6 +469,18 @@ def run_sandboxed(
     combined = (stdout_text + ("\n" + stderr_text if stderr_text.strip() else "")).strip()
     lines = [ln.strip()[:220] for ln in combined.splitlines() if ln.strip()][:200]
 
+    if cancelled:
+        return {
+            "status": "cancelled",
+            "cancelled": True,
+            "timedOut": False,
+            "exitCode": -1,
+            "elapsedMs": elapsed_ms,
+            "lines": lines or ["(command cancelled by panic stop; child processes reaped)"],
+            "stdout": stdout_text[:8000],
+            "stderr": stderr_text[:8000],
+            "sandboxed": True,
+        }
     if timed_out:
         return {
             "status": "timed_out",
@@ -348,7 +551,7 @@ def run_user_command(
         env=env,
         start_new_session=True,
     )
-    out_bytes, err_bytes, timed_out, output_capped = _communicate_capped(proc, timeout, MAX_CAPTURE_BYTES)
+    out_bytes, err_bytes, timed_out, output_capped, cancelled = _communicate_capped_ex(proc, timeout, MAX_CAPTURE_BYTES)
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     stdout_text = (out_bytes or b"").decode("utf-8", errors="replace")
@@ -360,6 +563,18 @@ def run_user_command(
     combined = (stdout_text + ("\n" + stderr_text if stderr_text.strip() else "")).strip()
     lines = [ln.strip()[:220] for ln in combined.splitlines() if ln.strip()][:200]
 
+    if cancelled:
+        return {
+            "status": "cancelled",
+            "cancelled": True,
+            "timedOut": False,
+            "exitCode": -1,
+            "elapsedMs": elapsed_ms,
+            "lines": lines or ["(command cancelled by panic stop; child processes reaped)"],
+            "stdout": stdout_text[:8000],
+            "stderr": stderr_text[:8000],
+            "sandboxed": True,
+        }
     if timed_out:
         return {
             "status": "timed_out",

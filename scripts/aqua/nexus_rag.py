@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -43,6 +44,14 @@ DEFAULT_RAG_FOLDER = "90_System/99_RAG"
 MAX_NOTE_BYTES = 256 * 1024
 SYNC_COOLDOWN_MS = 120_000
 _NEXUS_CACHE_MEMO: tuple[str, int, int, dict] | None = None
+_NEXUS_CACHE_LOCK = threading.Lock()
+
+
+def clear_caches() -> None:
+    """Clear memoized Nexus vault cache entries so idle daemons release RAM."""
+    global _NEXUS_CACHE_MEMO
+    with _NEXUS_CACHE_LOCK:
+        _NEXUS_CACHE_MEMO = None
 
 
 class NexusRagError(Exception):
@@ -178,14 +187,21 @@ def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     payload = str(text or "").encode("utf-8", errors="replace")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=str(path.parent))
     tmp = Path(tmp_name)
+    fd_handed_off = False
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
+            fd_handed_off = True
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
-    except OSError:
+    except BaseException:
+        if not fd_handed_off:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
         raise
 
@@ -398,12 +414,13 @@ def load_nexus_cache(explicit_vault: str = "") -> dict:
     try:
         st = cache_path.stat()
     except OSError:
-        _NEXUS_CACHE_MEMO = None
+        clear_caches()
         return {}
     if not cache_path.is_file():
         return {}
     cache_key = (str(cache_path), int(st.st_mtime_ns), int(st.st_size))
-    memo = _NEXUS_CACHE_MEMO
+    with _NEXUS_CACHE_LOCK:
+        memo = _NEXUS_CACHE_MEMO
     if memo is not None and memo[:3] == cache_key:
         data = memo[3]
     else:
@@ -413,7 +430,8 @@ def load_nexus_cache(explicit_vault: str = "") -> dict:
             return {}
         if not isinstance(data, dict):
             return {}
-        _NEXUS_CACHE_MEMO = (cache_key[0], cache_key[1], cache_key[2], data)
+        with _NEXUS_CACHE_LOCK:
+            _NEXUS_CACHE_MEMO = (cache_key[0], cache_key[1], cache_key[2], data)
     if vault is not None:
         vp = str(data.get("vaultPath") or "").strip()
         if vp and Path(_expand_home(vp)).resolve(strict=False) != vault:
@@ -643,43 +661,55 @@ def sync_nexus_vault_index(
         updated = 0
         file_count = 0
 
-        for dirpath, dirnames, filenames in os.walk(vault, followlinks=False):
-            dirnames[:] = sorted(
-                d for d in dirnames if d not in IGNORED_VAULT_DIRS and not d.startswith(".")
-            )
-            for fname in sorted(filenames):
-                if fname.startswith("."):
-                    continue
-                full = Path(dirpath) / fname
-                if full.is_symlink() or full.suffix.lower() not in INDEXABLE_SUFFIXES:
-                    continue
-                try:
-                    st = full.stat()
-                except OSError:
-                    continue
-                if not full.is_file() or st.st_size > MAX_NOTE_BYTES:
-                    continue
-                try:
-                    rel_str = full.relative_to(vault).as_posix()
-                except ValueError:
-                    continue
-                seen_files.add(rel_str)
-                file_count += 1
-                prev_stat = existing.get(rel_str)
-                if force or prev_stat != (int(st.st_mtime_ns), int(st.st_size)):
-                    if _index_single_file(
-                        conn,
-                        rel_str,
-                        full,
-                        int(st.st_mtime_ns),
-                        int(st.st_size),
-                        is_existing=(prev_stat is not None),
-                    ):
-                        updated += 1
+        def _walk_root(walk_base: Path) -> None:
+            nonlocal updated, file_count
+            if not walk_base.is_dir():
+                return
+            for dirpath, dirnames, filenames in os.walk(walk_base, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in IGNORED_VAULT_DIRS and not d.startswith(".")
+                )
+                for fname in sorted(filenames):
+                    if fname.startswith("."):
+                        continue
+                    full = Path(dirpath) / fname
+                    if full.is_symlink() or full.suffix.lower() not in INDEXABLE_SUFFIXES:
+                        continue
+                    try:
+                        st = full.stat()
+                    except OSError:
+                        continue
+                    if not full.is_file() or st.st_size > MAX_NOTE_BYTES:
+                        continue
+                    try:
+                        rel_str = full.relative_to(vault).as_posix()
+                    except ValueError:
+                        continue
+                    if rel_str in seen_files:
+                        continue
+                    seen_files.add(rel_str)
+                    file_count += 1
+                    prev_stat = existing.get(rel_str)
+                    if force or prev_stat != (int(st.st_mtime_ns), int(st.st_size)):
+                        if _index_single_file(
+                            conn,
+                            rel_str,
+                            full,
+                            int(st.st_mtime_ns),
+                            int(st.st_size),
+                            is_existing=(prev_stat is not None),
+                        ):
+                            updated += 1
+                    if file_count >= max_files:
+                        return
                 if file_count >= max_files:
-                    break
-            if file_count >= max_files:
-                break
+                    return
+
+        rag_folder_rel = resolve_rag_folder_rel()
+        if rag_folder_rel:
+            _walk_root(vault / rag_folder_rel)
+        if file_count < max_files:
+            _walk_root(vault)
 
         removed_paths = [rp for rp in existing if rp not in seen_files]
         for rp in removed_paths:
@@ -911,13 +941,16 @@ def search_nexus_knowledge(
             _init_nexus_db(conn_vec)
             cand_where: list[str] = []
             cand_params: list[object] = []
+            def _esc_like(val: str) -> str:
+                return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
             if folder:
-                f_low = f"%{folder.strip().lower()}%"
-                cand_where.append("(lower(folder) LIKE ? OR lower(rel_path) LIKE ?)")
+                f_low = f"%{_esc_like(folder.strip().lower())}%"
+                cand_where.append("(lower(folder) LIKE ? ESCAPE '\\' OR lower(rel_path) LIKE ? ESCAPE '\\')")
                 cand_params.extend([f_low, f_low])
             if tag:
-                cand_where.append("lower(tags) LIKE ?")
-                cand_params.append(f"%{tag.strip().lstrip('#').lower()}%")
+                cand_where.append("lower(tags) LIKE ? ESCAPE '\\'")
+                cand_params.append(f"%{_esc_like(tag.strip().lstrip('#').lower())}%")
             cand_sql = "SELECT rel_path, title, folder, tags, heading, body FROM nexus_fts"
             if cand_where:
                 cand_sql += " WHERE " + " AND ".join(cand_where)
@@ -933,16 +966,24 @@ def search_nexus_knowledge(
             }
 
             cand_meta: dict[tuple[str, str], tuple[str, str, str, str]] = {}
+            cand_chunk_keys: list[tuple[tuple[str, str], str]] = []
+            occ_counts: dict[tuple[str, str], int] = {}
             to_embed_keys: list[str] = []
             to_embed_texts: list[str] = []
             to_embed_shas: list[str] = []
             for rp, ttl, fld, tgs, hd, bd in cand_rows:
                 rp_s, ttl_s, fld_s, tgs_s, hd_s, bd_s = str(rp), str(ttl), str(fld), str(tgs), str(hd), str(bd)
-                cand_meta[(rp_s, hd_s)] = (ttl_s, fld_s, tgs_s, bd_s)
-                ck = f"{rp_s}\x1f{hd_s}"
+                pair_key = (rp_s, hd_s)
+                occ = occ_counts.get(pair_key, 0)
+                occ_counts[pair_key] = occ + 1
+                cand_meta.setdefault(pair_key, (ttl_s, fld_s, tgs_s, bd_s))
+                ck = f"{rp_s}\x1f{hd_s}\x1f{occ}"
+                cand_chunk_keys.append((pair_key, ck))
                 raw_txt = f"{ttl_s}\n{hd_s}\n{bd_s[:1500]}"
                 csha = hashlib.sha256(raw_txt.encode("utf-8", errors="replace")).hexdigest()
-                cached_entry = cached_map.get(ck)
+                cached_entry = cached_map.get(ck) or (cached_map.get(f"{rp_s}\x1f{hd_s}") if occ == 0 else None)
+                if cached_entry is not None and ck not in cached_map:
+                    cached_map[ck] = cached_entry
                 if (cached_entry is None or cached_entry[0] != csha) and len(to_embed_keys) < 8:
                     to_embed_keys.append(ck)
                     to_embed_texts.append(raw_txt)
@@ -971,15 +1012,14 @@ def search_nexus_knowledge(
             q_vecs = knowledge_index.embed_texts([str(query).strip()], embed_ep, embed_model, timeout=3.0)
             if q_vecs and q_vecs[0]:
                 q_vec = q_vecs[0]
-                for (rp_s, hd_s), (ttl_s, fld_s, tgs_s, bd_s) in cand_meta.items():
-                    ck = f"{rp_s}\x1f{hd_s}"
+                for pair_key, ck in cand_chunk_keys:
                     c_entry = cached_map.get(ck)
                     if not c_entry:
                         continue
                     c_vec = knowledge_index.unpack_float16(c_entry[1])
                     sim = knowledge_index.cosine_similarity(q_vec, c_vec)
-                    if sim > 0.22:
-                        vec_scores[(rp_s, hd_s)] = sim
+                    if sim > 0.22 and sim > vec_scores.get(pair_key, -1.0):
+                        vec_scores[pair_key] = sim
 
                 if vec_scores:
                     vec_ranked = [k for k, _ in sorted(vec_scores.items(), key=lambda it: -it[1])]
@@ -1157,12 +1197,18 @@ def get_nexus_overview(*, vault_path: str = "", topic: str = "all") -> dict:
 
     indexed_notes = 0
     if db_path.is_file():
+        conn_cnt = None
         try:
-            conn = sqlite3.connect(str(db_path), timeout=2.0)
-            indexed_notes = int(conn.execute("SELECT COUNT(*) FROM nexus_files").fetchone()[0] or 0)
-            conn.close()
+            conn_cnt = sqlite3.connect(str(db_path), timeout=2.0)
+            indexed_notes = int(conn_cnt.execute("SELECT COUNT(*) FROM nexus_files").fetchone()[0] or 0)
         except Exception:
             indexed_notes = 0
+        finally:
+            if conn_cnt is not None:
+                try:
+                    conn_cnt.close()
+                except Exception:
+                    pass
 
     return {
         "ok": vault is not None,
@@ -1318,11 +1364,16 @@ def backfill_semantic_embeddings(limit: int = 128, vault_path: str = "", endpoin
         to_embed_texts: list[str] = []
         to_embed_shas: list[str] = []
         missing_total = 0
+        occ_counts: dict[tuple[str, str], int] = {}
         for rp, ttl, hd, bd in rows:
-            ck = f"{rp}\x1f{hd}"
+            pair_key = (str(rp), str(hd))
+            occ = occ_counts.get(pair_key, 0)
+            occ_counts[pair_key] = occ + 1
+            ck = f"{rp}\x1f{hd}\x1f{occ}"
             raw_txt = f"{ttl}\n{hd}\n{str(bd or '')[:1500]}"
             csha = hashlib.sha256(raw_txt.encode("utf-8", errors="replace")).hexdigest()
-            if cached_map.get(ck) == csha:
+            cached_sha = cached_map.get(ck) or (cached_map.get(f"{rp}\x1f{hd}") if occ == 0 else None)
+            if cached_sha == csha:
                 cached_count += 1
             else:
                 missing_total += 1

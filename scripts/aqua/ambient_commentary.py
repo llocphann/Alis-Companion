@@ -41,17 +41,29 @@ ALLOWED_EXPRESSIONS = ("calm", "happy", "curious", "sleepy", "excited", "working
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _SYS_RNG = random.SystemRandom()
 
-# 8 rotating persona angles to prevent tiny LLMs from collapsing into one repetitive template.
+# Rotating persona angles to prevent tiny LLMs from collapsing into repetitive templates.
 CREATIVE_ANGLES: tuple[tuple[str, str, str], ...] = (
     ("visual_detail", "curious", "Focus on ONE concrete detail of what the user is working on or viewing right now."),
     ("playful_aside", "happy", "Make a light, playful, slightly witty remark tied to the current app or activity."),
     ("curious_question", "curious", "Ask ONE brief, warm, low-pressure question about what caught their attention."),
+    ("micro_chat", "happy", "Say a relaxed, coworker-style 1-liner or playful aside that invites a casual reply if they want to chat."),
+    ("gamification_cheer", "excited", "Briefly cheer their live habit, study, workout, or focus momentum if present without listing stats."),
     ("ambience_vibe", "calm", "Blend the workspace mood with time of day, weather, or playing music naturally."),
     ("gentle_care", "calm", "Weave in a subtle, non-preachy micro-care nudge (eyes, water, posture, breather)."),
     ("momentum_cheer", "excited", "Offer a short, genuine burst of encouragement for their current focus or streak."),
     ("quiet_company", "calm", "Express warm, unobtrusive presence from the screen edge while they stay in flow."),
-    ("liquid_metaphor", "happy", "Use a subtle, fresh water/ripple/tide image connected naturally to their task."),
+    ("liquid_metaphor", "happy", "Use a subtle, fresh water/ocean/tide image fitting your species connected naturally to their task."),
+    ("action_prompt", "curious", "Only if there is a clear actionable moment (long focus break, error, or file tidy), make one brief helpful offer."),
 )
+
+_CHARACTER_VOICES: dict[str, tuple[str, str]] = {
+    "aqua": ("Aqua", "a cheerful sky-blue water droplet sprite who loves smooth flow and warm banter"),
+    "octo": ("Octo", "a witty, observant chibi octopus who brings dry charm and cozy eight-arm humor"),
+    "dolphin": ("Finn", "an upbeat, agile sonar dolphin who celebrates clean momentum, study wins, and bright waves"),
+    "whale": ("Moby", "a gentle, warm-hearted cozy whale who encourages steady deep focus and unhurried breaths"),
+    "manta": ("Raya", "a serene starry-winged manta ray gliding peacefully alongside notes, plans, and late hours"),
+    "shark": ("Chomp", "a plushie soft-hearted mini shark who enthusiastically cheers tough refactors and workouts"),
+}
 
 
 def _urlopen_local(req_or_url, timeout: float = 5.0):
@@ -146,13 +158,16 @@ _OPAQUE_GENERIC_TITLES = frozenset({
     "wezterm",
 })
 
+from viet_text import VIET_LOWER_CHARS, VIET_UPPER_CHARS, fold_ascii as _shared_fold_ascii
+
 _MODEL_SIZE_RE = re.compile(r"(?:^|[^0-9a-z])(\d+(?:\.\d+)?)\s*b(?:[^a-z0-9]|$)", re.IGNORECASE)
 
-
-_VIETNAMESE_TEXT_RE = re.compile(
-    r"[ăâđêôơưằắẳẵặầấẩẫậềếểễệờớởỡợừứửữựảãạẻẽẹỉĩịỏõọủũụỳỷỹỵ]",
-    re.IGNORECASE,
+# Exclude ambiguous French plain grave/acute chars (àáèéìíòóùúỳý) so English loanwords like café/naïve don't trip it.
+_VI_SPECIFIC_CHARS = "".join(
+    ch for ch in (VIET_LOWER_CHARS + VIET_UPPER_CHARS)
+    if ch not in "àáèéìíòóùúỳýÀÁÈÉÌÍÒÓÙÚỲÝ"
 )
+_VIETNAMESE_TEXT_RE = re.compile(f"[{_VI_SPECIFIC_CHARS}]")
 
 
 def _contains_vietnamese_text(text: str) -> bool:
@@ -162,9 +177,7 @@ def _contains_vietnamese_text(text: str) -> bool:
 
 
 def _fold_ascii(text: str) -> str:
-    norm = unicodedata.normalize("NFD", str(text or ""))
-    stripped = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d").replace("Đ", "D").lower().strip()
+    return _shared_fold_ascii(text)
 
 
 def _estimate_model_billions(model_id: str) -> float:
@@ -284,6 +297,7 @@ def sanitize_desktop_context(ctx: dict | None) -> dict:
         "timeOfDay": _clean(raw.get("timeOfDay") or raw.get("timeText"), 24),
         "mood": _clean(raw.get("mood"), 20),
         "energy": _clean(raw.get("energy"), 20),
+        "gamification": _clean(raw.get("gamification") or raw.get("gamificationSummary"), 110),
     }
     return {k: v for k, v in out.items() if v or (k == "dwellMinutes" and v > 0)}
 
@@ -564,12 +578,21 @@ def _choose_creative_angle(
     dwell = int(clean_ctx.get("dwellMinutes") or 0)
     has_ambience = bool(clean_ctx.get("music") or clean_ctx.get("weather") or clean_ctx.get("timeOfDay"))
     has_focus = bool(clean_ctx.get("pomodoro") or dwell >= 10)
+    has_gam = bool(clean_ctx.get("gamification"))
+    title_l = str(clean_ctx.get("focusedTitle") or "").lower()
+    has_action_cue = dwell >= 45 or any(tok in title_l for tok in ("merge conflict", "rebase", "traceback", "failed", "error:"))
 
     weights: list[float] = []
     for name, _expr, _desc in eligible:
         w = 1.0
         if name == "visual_detail" and visual_active:
             w += 2.2
+        elif name in ("micro_chat", "curious_question"):
+            w += 0.35
+        elif name == "gamification_cheer":
+            w = 2.1 if has_gam else 0.15
+        elif name == "action_prompt":
+            w = 1.1 if has_action_cue else 0.20
         elif name == "ambience_vibe" and has_ambience:
             w += 1.4
         elif name == "gentle_care" and dwell >= 20:
@@ -578,7 +601,7 @@ def _choose_creative_angle(
             w += 1.2
         if personality == "calm" and name in ("quiet_company", "ambience_vibe", "gentle_care"):
             w += 0.9
-        elif personality == "energetic" and name in ("playful_aside", "momentum_cheer", "curious_question", "liquid_metaphor"):
+        elif personality == "energetic" and name in ("playful_aside", "momentum_cheer", "curious_question", "liquid_metaphor", "micro_chat"):
             w += 0.9
         weights.append(w)
 
@@ -792,8 +815,10 @@ def _build_contextual_fallback_remark(
     personality: str = "balanced",
     recent: list[str] | None = None,
     language: str = "en",
+    character: str = "aqua",
+    gamification_summary: str = "",
 ) -> tuple[str, str]:
-    """Zero-model-load, anti-repetitive, randomized contextual remark (English by default)."""
+    """Zero-model-load, anti-repetitive, character-aware conversational remark."""
     app_raw = str(clean_ctx.get("focusedApp") or "").strip()
     title_raw = str(clean_ctx.get("focusedTitle") or "").strip()
     dwell = int(clean_ctx.get("dwellMinutes") or 0)
@@ -801,6 +826,11 @@ def _build_contextual_fallback_remark(
     pomodoro = str(clean_ctx.get("pomodoro") or "").strip()
     weather = str(clean_ctx.get("weather") or "").strip()
     time_of_day = str(clean_ctx.get("timeOfDay") or "").strip()
+    char_key = str(character or "aqua").strip().lower()
+    if char_key not in _CHARACTER_VOICES:
+        char_key = "aqua"
+    char_label = _CHARACTER_VOICES[char_key][0]
+    gam_txt = str(gamification_summary or clean_ctx.get("gamification") or "").strip()
 
     use_vi = str(language or "en").strip().lower().startswith("vi")
 
@@ -870,6 +900,16 @@ def _build_contextual_fallback_remark(
             candidates.extend([
                 ("Lướt web tìm cảm hứng à? Coi chừng bị cuốn vào quá nhiều tab nhé.", "curious"),
                 ("Mình ngồi đây canh mép màn hình trong lúc bạn tìm tài liệu.", "calm"),
+            ])
+        elif any(tok in app_l for tok in ("alis.files", "alis-files", "org.alis.files", "dolphin", "nautilus", "thunar")):
+            if informative:
+                candidates.extend([
+                    (f"Đang dọn dẹp ở {short_title} à? Cần mình tìm file trùng hay gom thư mục phụ không?", "curious"),
+                    (f"Thấy bạn đang mở {short_title} — bấm mình nếu muốn đổi tên hàng loạt hoặc lọc tệp nặng.", "happy"),
+                ])
+            candidates.extend([
+                ("Gọn gàng lại thư mục giúp tìm mọi thứ nhanh hơn hẳn đấy!", "happy"),
+                ("Đang rà soát tệp tin à? Mình có thể quét trùng lặp trực tiếp cùng Alis Files.", "curious"),
             ])
         elif pretty_app:
             if informative:
@@ -948,6 +988,16 @@ def _build_contextual_fallback_remark(
                 ("Surfing tabs — careful not to drift into a 30-tab rabbit hole!", "curious"),
                 ("Drifting alongside your browsing session whenever you need a hand.", "calm"),
             ])
+        elif any(tok in app_l for tok in ("alis.files", "alis-files", "org.alis.files", "dolphin", "nautilus", "thunar")):
+            if informative:
+                candidates.extend([
+                    (f"Browsing {short_title} — want me to hunt for duplicate files or space hogs?", "curious"),
+                    (f"Tidying up {short_title}? Tap me anytime for batch renames or smart sorting.", "happy"),
+                ])
+            candidates.extend([
+                ("A tidy folder tree always clears up mental space too!", "happy"),
+                ("Sorting through files? I can coordinate duplicates and cleanup directly in Alis Files.", "curious"),
+            ])
         elif pretty_app:
             if informative:
                 candidates.append((f"Focused on {short_title} in {pretty_app} — nice steady rhythm.", "happy"))
@@ -976,8 +1026,41 @@ def _build_contextual_fallback_remark(
                 (f"{dwell} minutes straight here — quick sip of water or blink break soon?", "calm"),
                 (f"You've held focus for {dwell} minutes — nice streak, stretch your wrists a bit.", "happy"),
             ])
+        if gam_txt:
+            m_stk = re.search(r"(\d+)d streak", gam_txt)
+            if m_stk and int(m_stk.group(1)) > 0:
+                candidates.append((f"{m_stk.group(1)}-day habit streak rolling nicely — want to knock out another card or task next?", "excited"))
+        if char_key == "octo":
+            candidates.extend([
+                ("Eight tentacles resting peacefully over here — tell me if a sneaky bug tries anything funny.", "curious"),
+                ("Quiet ink-cloud watching from the corner. Coffee tasting alright today?", "happy"),
+            ])
+        elif char_key == "dolphin":
+            candidates.extend([
+                ("Sonar check! How's the current chapter flowing — breezy or puzzle mode?", "excited"),
+                ("Ready for a victory flip whenever you wrap this piece up!", "happy"),
+            ])
+        elif char_key == "whale":
+            candidates.extend([
+                ("Floating calmly beside you — slow breath, steady tide, no rush at all.", "calm"),
+                ("Sending a tiny celebratory fountain spout from the rim whenever you need a boost.", "happy"),
+            ])
+        elif char_key == "manta":
+            candidates.extend([
+                ("Gliding quietly along the stars at your screen edge — what's next on your radar?", "curious"),
+                ("Starlight wings tuned to a peaceful pace beside your workspace.", "calm"),
+            ])
+        elif char_key == "shark":
+            candidates.extend([
+                ("Chomp reporting in! Bite-sized chunks beat giant tasks every single time.", "excited"),
+                ("Need a cheering section? This mini shark has endless hype ready.", "happy"),
+            ])
+        else:
+            candidates.extend([
+                (f"{char_label} bubbling nearby — anything fun coming together on your screen?", "curious"),
+            ])
         if not candidates:
-            candidates.append(("Floating right here at the screen edge whenever you need a hand.", "happy"))
+            candidates.append((f"{char_label} floating right here at the screen edge — feel free to chat anytime.", "happy"))
 
     # Shuffle with cryptographic RNG so fallback never repeats the same order
     shuffled = list(candidates)
@@ -995,6 +1078,40 @@ def _build_contextual_fallback_remark(
         key=lambda pair: max((remark_similarity(pair[0], r) for r in recent_list), default=0.0),
     )
     return best_pair
+
+
+def _suggest_ambient_action_chip(
+    clean_ctx: dict,
+    *,
+    lang: str = "en",
+    angle_name: str = "",
+    recent_chips: list[str] | None = None,
+) -> dict | None:
+    """Return an optional non-intrusive action chip ONLY for high-signal moments (never generic Git Diff spam)."""
+    recent_set = {str(x or "").strip().lower() for x in (recent_chips or []) if str(x or "").strip()}
+    app_l = str(clean_ctx.get("focusedApp") or "").lower()
+    title_l = str(clean_ctx.get("focusedTitle") or "").lower()
+    dwell = int(clean_ctx.get("dwellMinutes") or 0)
+    chip = None
+    if angle_name in ("action_prompt", "gentle_care"):
+        if dwell >= 45:
+            chip = {
+                "label": "Nghỉ 2 phút" if lang == "vi" else "2m Stretch",
+                "prompt": "Gợi ý bài giãn cơ 2 phút nhanh ngay tại bàn" if lang == "vi" else "Suggest a quick 2-minute desk stretch break",
+            }
+        elif any(kw in title_l for kw in ("merge conflict", "rebase", "traceback", "failed", "fatal:", "error:")):
+            chip = {
+                "label": "Xem lỗi" if lang == "vi" else "Review Error",
+                "prompt": "Kiểm tra lỗi hoặc xung đột hiện tại trên @screen" if lang == "vi" else "Inspect the current error or conflict on @screen",
+            }
+        elif angle_name == "action_prompt" and any(tok in app_l for tok in ("alis.files", "alis-files", "org.alis.files", "dolphin", "nautilus", "thunar")):
+            chip = {
+                "label": "Dọn tệp" if lang == "vi" else "Organize Files",
+                "prompt": "Kiểm tra trùng lặp hoặc dung lượng trong @files" if lang == "vi" else "Check duplicates or disk usage in @files",
+            }
+    if chip and chip["label"].strip().lower() in recent_set:
+        return None
+    return chip
 
 
 def _skipped(reason: str) -> dict:
@@ -1034,6 +1151,9 @@ def generate_mascot_commentary(payload: dict) -> dict:
         return _skipped("sensitive_context")
 
     clean_ctx = sanitize_desktop_context(raw_ctx)
+    gam_summary = str(req.get("gamificationSummary") or clean_ctx.get("gamification") or "").strip()[:110]
+    if gam_summary and not clean_ctx.get("gamification"):
+        clean_ctx["gamification"] = gam_summary
     if not clean_ctx.get("focusedApp") and not clean_ctx.get("focusedTitle") and not clean_ctx.get("music") and not clean_ctx.get("pomodoro"):
         return _skipped("empty_context")
 
@@ -1066,15 +1186,27 @@ def generate_mascot_commentary(payload: dict) -> dict:
     last_scene_cue = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", str(req.get("lastSceneCue") or "")).split())[:80]
     visual_opt_in = bool(req.get("visualPeekEnabled"))
 
+    char_key = str(req.get("character") or "aqua").strip().lower()
+    if char_key not in _CHARACTER_VOICES:
+        char_key = "aqua"
+    char_name, char_trait = _CHARACTER_VOICES[char_key]
+    recent_chips = [str(c).strip() for c in (req.get("recentActionChips") or []) if str(c or "").strip()]
+
     def _fallback_or_skip(reason: str) -> dict:
         if not allow_fallback:
             return _skipped(reason)
         fb_remark, fb_expr = _build_contextual_fallback_remark(
-            clean_ctx, personality=personality, recent=recent, language=lang
+            clean_ctx,
+            personality=personality,
+            recent=recent,
+            language=lang,
+            character=char_key,
+            gamification_summary=gam_summary,
         )
         if not fb_remark:
             return _skipped(reason)
-        return {
+        fb_angle = "gentle_care" if int(clean_ctx.get("dwellMinutes") or 0) >= 45 else "micro_chat"
+        fb_out = {
             "ok": True,
             "skipped": False,
             "skipReason": "",
@@ -1083,9 +1215,13 @@ def generate_mascot_commentary(payload: dict) -> dict:
             "tier": "contextual",
             "ephemeral": True,
             "model": "contextual-local",
-            "angle": "contextual_fallback",
+            "angle": fb_angle,
             "visualHash": last_visual_hash,
         }
+        chip = _suggest_ambient_action_chip(clean_ctx, lang=lang, angle_name=fb_angle, recent_chips=recent_chips)
+        if chip is not None:
+            fb_out["actionChip"] = chip
+        return fb_out
 
     if api_format in ("gemini", "anthropic") and endpoint_raw.startswith(("http://", "https://")):
         endpoint = endpoint_raw
@@ -1118,7 +1254,6 @@ def generate_mascot_commentary(payload: dict) -> dict:
     if not warm_ok or not warm_model:
         return _fallback_or_skip("no_warm_model")
 
-    char_name = "Octo" if str(req.get("character") or "").lower() == "octo" else "Aqua"
     lang_rule = (
         "Write in natural, warm Vietnamese."
         if lang == "vi"
@@ -1148,6 +1283,12 @@ def generate_mascot_commentary(payload: dict) -> dict:
                     tier = "visual_peek"
 
         b64_img = base64.b64encode(peek_img.read_bytes()).decode("ascii") if (use_visual and peek_img and peek_img.is_file()) else ""
+        if peek_img is not None:
+            try:
+                peek_img.unlink(missing_ok=True)
+            except OSError:
+                pass
+            peek_img = None
         # On unchanged static screens with visual peek enabled, reuse the ephemeral in-memory scene cue without spending vision tokens.
         prompt_ctx = dict(clean_ctx)
         if not use_visual and visual_opt_in and last_scene_cue:
@@ -1183,9 +1324,9 @@ def generate_mascot_commentary(payload: dict) -> dict:
                 max_tok = 60
 
             sys_msg = (
-                f"You are {char_name}, a tiny translucent desktop companion mascot sitting quietly at the screen edge. "
+                f"You are {char_name}, a tiny translucent desktop companion mascot sitting quietly at the screen edge ({char_trait}). "
                 f"Creative angle for THIS remark ({angle_name}): {angle_instruction}{novelty_nudge} "
-                f"Say ONE short, spontaneous, {tone_hint} remark (9-22 words max). {lang_rule} "
+                f"Say ONE short, spontaneous, {tone_hint} remark (9-22 words max) in a natural human conversational tone. {lang_rule} "
                 "Be genuinely varied and specific; avoid generic clichés like 'Deep in...', 'Focused on...', 'Keep up the good work'. "
                 "Do NOT answer like a formal chatbot or list commands. Do NOT include URLs, Markdown, or file paths. "
                 f"Reply ONLY as compact JSON: {schema_hint}.{reason_tag}"
@@ -1304,6 +1445,9 @@ def generate_mascot_commentary(payload: dict) -> dict:
             "angle": chosen_angle[0],
             "visualHash": out_visual_hash,
         }
+        chip = _suggest_ambient_action_chip(clean_ctx, lang=lang, angle_name=chosen_angle[0], recent_chips=recent_chips)
+        if chip is not None:
+            out_res["actionChip"] = chip
         final_scene_cue = scene_cue or (last_scene_cue if (visual_opt_in and not use_visual) else "")
         if final_scene_cue:
             out_res["sceneCue"] = final_scene_cue

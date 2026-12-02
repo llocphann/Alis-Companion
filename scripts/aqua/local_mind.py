@@ -132,18 +132,25 @@ def _auto_load_lmstudio_model_safe(
             proc = subprocess.Popen(
                 load_cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
+                stderr=subprocess.DEVNULL,
             )
             t0 = time.time()
             last_ka = t0
             while proc.poll() is None:
                 if _LAST_LMSTUDIO_ERROR:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
                     return False
                 now_ts = time.time()
                 if now_ts - t0 > 110.0:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
                     _LAST_LMSTUDIO_ERROR = 'load_timeout'
                     return False
                 if sys.argv[1:2] == ['--wrap-provider'] and now_ts - last_ka >= 10.0:
@@ -192,10 +199,12 @@ def _ensure_lmstudio_model_ready(model_name: str = '', v0_url: str = 'http://127
             lms_bin = shutil.which('lms') or str(Path.home() / '.lmstudio' / 'bin' / 'lms')
             if Path(lms_bin).is_file():
                 try:
+                    from process_scope import clean_child_env, scope_cmd
                     subprocess.run(
-                        [lms_bin, 'server', 'start'],
+                        scope_cmd([lms_bin, 'server', 'start'], 'LM Studio Server'),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        env=clean_child_env(),
                         timeout=14,
                         check=False,
                     )
@@ -343,10 +352,12 @@ def _ensure_local_provider_service(provider: str = '', endpoint_url: str = '') -
         if not Path(lms_bin).is_file():
             return False
         try:
+            from process_scope import clean_child_env, scope_cmd
             subprocess.run(
-                [lms_bin, 'server', 'start'],
+                scope_cmd([lms_bin, 'server', 'start'], 'LM Studio Server'),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=clean_child_env(),
                 timeout=16,
                 check=False,
             )
@@ -366,14 +377,19 @@ def _ensure_local_provider_service(provider: str = '', endpoint_url: str = '') -
             pass
         if not _port_open() and shutil.which('ollama'):
             try:
-                subprocess.Popen(
-                    [shutil.which('ollama'), 'serve'],
+                from process_scope import clean_child_env, scope_cmd
+                ollama_proc = subprocess.Popen(
+                    scope_cmd([shutil.which('ollama'), 'serve'], 'Ollama Server'),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=clean_child_env(),
                     start_new_session=True,
                 )
+                import desktop_control as _dc_reap
+                _dc_reap._reap_detached_proc(ollama_proc)
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         probe_url = f'http://{host}:{port}/api/tags'
     else:
         return False
@@ -387,7 +403,8 @@ def _ensure_local_provider_service(provider: str = '', endpoint_url: str = '') -
                     if resp.status == 200:
                         return True
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         time.sleep(0.3)
     return _port_open()
 
@@ -420,7 +437,7 @@ def _encode_image_data_uri(img_path_str: str, max_raw_bytes: int = 48000) -> str
                         tmp_path = Path(tmp.name)
                     try:
                         subprocess.run(
-                            [ffmpeg_bin, '-y', '-i', str(p), '-vf', vf_arg, '-q:v', q_arg, str(tmp_path)],
+                            [ffmpeg_bin, '-y', '-threads', '1', '-i', str(p), '-threads', '1', '-vf', vf_arg, '-q:v', q_arg, str(tmp_path)],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             timeout=5,
@@ -453,7 +470,8 @@ def _encode_image_data_uri(img_path_str: str, max_raw_bytes: int = 48000) -> str
                     finally:
                         tmp_np.unlink(missing_ok=True)
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         if not compressed:
             try:
                 import io
@@ -471,7 +489,8 @@ def _encode_image_data_uri(img_path_str: str, max_raw_bytes: int = 48000) -> str
                             compressed = True
                             break
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         if not compressed:
             return ''
     b64 = base64.b64encode(raw_bytes).decode('ascii')
@@ -701,7 +720,8 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                     payload_obj['messages'] = compacted_msgs
                     changed_payload = True
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         if isinstance(payload_obj, dict) and 'attachedImages' in payload_obj:
             img_list = payload_obj.pop('attachedImages', None) or []
             changed_payload = True
@@ -792,7 +812,8 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                 )
                 changed_payload = True
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         if changed_payload:
             raw_line = (json.dumps(payload_obj) + '\n').encode('utf-8')
     except SystemExit:
@@ -812,7 +833,8 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
             try:
                 proc_ref.terminate()
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
 
     try:
         signal.signal(signal.SIGTERM, _handle_wrap_cancel)
@@ -901,7 +923,8 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                 sys.stdout.write('data: [DONE]\n\n')
                 sys.stdout.flush()
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         cancel_receipt_path = str(os.environ.get('ALIS_COMPANION_CANCEL_RECEIPT') or '').strip()
         if cancel_receipt_path:
             try:
@@ -923,7 +946,8 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                     os.close(fd_r)
                 os.replace(tmp_r, rcpt_file)
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         if os.environ.get('ALIS_COMPANION_PERSIST_CANCEL_PREFIX') == '1' and (partial_c or partial_r):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -936,7 +960,8 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                     thread_id=session_id,
                 )
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
         raise SystemExit(0)
     raise SystemExit(return_code)
 elif sys.argv[1:2] == ['--pick-image']:
@@ -970,12 +995,19 @@ def _default_host_root():
     return cand
 
 HOST=Path(sys.argv[sys.argv.index('--host-root')+1]) if '--host-root' in sys.argv else Path(os.environ.get('ALIS_ROOT', _default_host_root()))
-if (HOST / 'scripts/ai').is_dir():
-    os.environ.setdefault('ALIS_ROOT', str(HOST))
-sys.path.insert(0,str(HOST/'scripts/ai'))
-sys.path.insert(0,str(Path(__file__).resolve().parent))
+_AI_HOST = HOST if (HOST / 'scripts/ai').is_dir() else _default_host_root()
+if (_AI_HOST / 'scripts/ai').is_dir():
+    os.environ.setdefault('ALIS_ROOT', str(_AI_HOST))
+    sys.path.insert(0, str(_AI_HOST / 'scripts/ai'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 daily=core=None
-from gguf_runtime import complete as gguf_complete,RuntimeErrorLocal
+try:
+    from gguf_runtime import complete as gguf_complete,RuntimeErrorLocal
+except ImportError:
+    class RuntimeErrorLocal(RuntimeError):
+        pass
+    def gguf_complete(*_args, **_kwargs):
+        raise RuntimeErrorLocal('gguf_runtime is unavailable in this host environment')
 import history_store
 from reply_guard import public_text, public_reply, chat_reply, privacy_reply, UnsafeReply
 from persona import instruction as persona_instruction
@@ -1685,7 +1717,8 @@ def unload_llm_action(payload):
                 if 'ollama' not in providers:
                     providers.append('ollama')
             except Exception:
-                pass
+                tmp_r_p = Path(tmp_r)
+                tmp_r_p.unlink(missing_ok=True)
     except Exception:
         pass
     # 3. Lingering llama-server (`--alias aqua-local`)
@@ -1710,12 +1743,20 @@ def voice_action(payload):
     local_only=bool(payload.get('localOnly',False))
     try:
         if op=='stt':
+            raw_keys=payload.get('apiKeys')
+            api_keys_map={}
+            if isinstance(raw_keys,dict):
+                for k,v in raw_keys.items():
+                    if str(v or '').strip():
+                        kk=str(k).strip().lower().replace('_api_key','')
+                        api_keys_map[kk]=str(v).strip()
             return desktop_control.voice_stt(
                 audio_path=str(payload.get('audioPath') or ''),
                 duration_sec=int(payload.get('durationSec') or 4),
                 language=str(payload.get('language') or 'auto'),
                 local_stt_endpoint=local_stt_ep,
                 local_only=local_only,
+                api_keys=api_keys_map or None,
             )
         if op=='tts':
             return desktop_control.voice_tts(
@@ -1730,7 +1771,9 @@ def voice_action(payload):
             )
         if op in ('stop','tts_stop','voice_tts_stop'):
             return desktop_control.voice_tts_stop()
-        return desktop_control.voice_status(local_stt_endpoint=local_stt_ep)
+        if op in ('tts_active','tts_poll'):
+            return desktop_control.voice_tts_active()
+        return desktop_control.voice_status(local_stt_endpoint=local_stt_ep,local_only=local_only)
     except desktop_control.DesktopControlError as exc:
         raise MindError(exc.code,str(exc)) from exc
 
@@ -1757,6 +1800,9 @@ def dispatch(payload):
     if action=='ambient_commentary':
         import ambient_commentary
         return ambient_commentary.generate_mascot_commentary(payload)
+    if action=='gamification_action':
+        import gamification_store
+        return gamification_store.handle_action(payload)
     if action=='scheduler_action':
         import scheduler_store
         op=str(payload.get('op') or 'list').strip().lower()
@@ -2162,7 +2208,10 @@ def agent_action(action, payload):
                 'ragSources':rag_store.list_sources(),
                 'mcpServers':mcp_client.list_servers(),
                 'swarmState':swarm_store.load_state(payload.get('nowMs')),
-                'voiceStatus':desktop_control.voice_status(local_stt_endpoint=str(payload.get('localSttEndpoint') or '')),
+                'voiceStatus':desktop_control.voice_status(
+                    local_stt_endpoint=str(payload.get('localSttEndpoint') or ''),
+                    local_only=bool(payload.get('voiceLocalOnly',payload.get('localOnly',False))),
+                ),
                 'schedules':sched_sum,
                 'capabilities':cap_status,
                 'storagePaths':{
@@ -2253,6 +2302,23 @@ if __name__=='__main__':
         import desktop_control
         print(json.dumps(desktop_control.voice_tts_stop(),ensure_ascii=False))
         raise SystemExit(0)
+    if '--panic' in argv_list:
+        import sandbox_runner
+        import run_store
+        import desktop_control
+        sandbox_runner.request_global_cancel()
+        cancelled_ids=run_store.cancel_active_runs('panic_stop')
+        try:
+            desktop_control.voice_tts_stop()
+        except Exception:
+            pass
+        try:
+            import companion_daemon
+            companion_daemon.cancel_daemon_request('',reason='panic_stop')
+        except Exception:
+            pass
+        print(json.dumps({'ok':True,'panic':True,'cancelledRunIds':cancelled_ids},ensure_ascii=False))
+        raise SystemExit(0)
     if '--export-finetune' in argv_list:
         import learning_store
         idx=argv_list.index('--export-finetune')
@@ -2334,7 +2400,8 @@ if __name__=='__main__':
                 _prev_sigterm=None
                 _prev_sigint=None
             try:
-                daemon_resp=companion_daemon.call_via_daemon(parsed_req,auto_start=True)
+                auto_start=not companion_daemon._is_non_keepalive_request(parsed_req)
+                daemon_resp=companion_daemon.call_via_daemon(parsed_req,auto_start=auto_start)
                 if isinstance(daemon_resp,dict) and 'ok' in daemon_resp:
                     print(json.dumps(daemon_resp,ensure_ascii=False,separators=(',',':')))
                     raise SystemExit(0)

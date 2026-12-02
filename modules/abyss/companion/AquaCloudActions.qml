@@ -138,7 +138,12 @@ Item {
                         id:obsidianGlyph
                         // Reuse AI's animated ink, so both glyphs follow the
                         // same transition without a second color animator.
-                        AquaObsidianIcon {objectName:"aquaObsidianGlyph";color:ai?.paintInk ?? AbyssStyle.accent}
+                        MaterialSymbol {
+                            objectName: "aquaObsidianGlyph"
+                            iconSize: cloud.width * 0.44
+                            color: ai?.paintInk ?? AbyssStyle.accent
+                            text: "auto_stories"
+                        }
                     }
                     Component {
                         id:aiGlyph

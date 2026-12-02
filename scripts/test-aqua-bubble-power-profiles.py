@@ -24,6 +24,7 @@ ShellRoot {
     property int bootTicks: 0
     property int waitTicks: 0
     property real savedOrbitPhase: -1
+    property real savedAuraPhase: -1
     property string savedPositions: ""
 
     function fail(msg) {
@@ -87,100 +88,141 @@ ShellRoot {
             root.require(body !== null && droplets !== null, "missing body/droplets")
 
             if (root.phaseStep === 0) {
-                // 1. Power Saving: static 2D bubbles, visible even with effectsEnabled=false, never rotating.
-                root.require(droplets.count === 6, "power-saver count expected 6, got " + droplets.count)
-                root.require(body.bubble2DMode === true, "expected bubble2DMode in power-saver")
+                // 1. Power Saver + interaction: the same 3D bubbles (no flat 2D
+                // mode), fewer of them, gliding with a continuous orbit angle.
+                root.require(droplets.count === 4, "power-saver count expected 4, got " + droplets.count)
+                root.require(body.bubble2DMode === undefined, "bubble2DMode must be gone")
                 for (let i = 0; i < droplets.count; ++i) {
                     const item = droplets.itemAt(i)
-                    const d2d = root.find(item, "aquaDroplet2D")
                     const d3d = root.find(item, "aquaDroplet3D")
-                    root.require(item.z === 1, "2D bubble z must be 1")
-                    root.require(d2d !== null && d2d.visible === true, "aquaDroplet2D must be visible")
-                    root.require(d3d === null || d3d.visible === false, "aquaDroplet3D must be hidden in 2D")
+                    const fb = root.find(item, "aquaDropletFallback")
+                    root.require(root.find(item, "aquaDroplet2D") === null, "no 2D droplet delegate may exist")
+                    root.require((d3d !== null && d3d.visible) || (fb !== null && fb.active), "3D or software fallback must be active")
                 }
                 root.savedOrbitPhase = body.orbitPhase
-                root.savedPositions = root.snapshotPositions(droplets)
                 root.waitTicks = 0
                 root.phaseStep = 1
             } else if (root.phaseStep === 1) {
-                if (++root.waitTicks < 4) return
-                root.require(body.orbitPhase === root.savedOrbitPhase, "power-saver must not advance orbitPhase")
-                root.require(root.snapshotPositions(droplets) === root.savedPositions, "power-saver must stay stationary")
-
-                // 2. Switch to Balanced (Normal) & idle: 3D mode, paused when no nearby interaction.
+                if (++root.waitTicks < 5) return
+                root.require(body.orbitPhase !== root.savedOrbitPhase, "power-saver interaction must advance orbit")
+                const expected = (((body.orbitPhase % 1) + 1) % 1) * Math.PI * 2
+                root.require(Math.abs(body.orbitAngle - expected) < 1e-9, "orbitAngle must be continuous (unquantised)")
+                // 2. Power Saver idle: orbit eases to rest (no step timer, no hard stop).
                 actor.nearbyInteraction = false
                 actor.pointerFresh = false
-                actor.quietSettled = true
-                actor.powerProfile = "balanced"
+                root.waitTicks = 0
                 root.phaseStep = 2
             } else if (root.phaseStep === 2) {
-                root.require(body.bubble2DMode === false, "balanced must exit bubble2DMode")
-                for (let i = 0; i < droplets.count; ++i) {
-                    const item = droplets.itemAt(i)
-                    const d2d = root.find(item, "aquaDroplet2D")
-                    const d3d = root.find(item, "aquaDroplet3D")
-                    const fb = root.find(item, "aquaDropletFallback")
-                    root.require(d2d === null || d2d.visible === false, "aquaDroplet2D must hide in 3D mode")
-                    root.require((d3d !== null && d3d.visible) || (fb !== null && fb.active), "3D or fallback must be active")
-                }
-                // Wait for viewYaw Behavior (600ms) from clearing pointerFresh to settle before snapshotting positions.
-                root.waitTicks = 0
-                root.phaseStep = 25
-            } else if (root.phaseStep === 25) {
-                if (++root.waitTicks < 12) return
+                if (root.waitTicks === 1)
+                    root.require(body.orbitSpeed > 0.02, "orbit must decelerate smoothly, not stop instantly")
+                if (++root.waitTicks < 30) return
                 root.savedOrbitPhase = body.orbitPhase
-                root.savedPositions = root.snapshotPositions(droplets)
                 root.waitTicks = 0
                 root.phaseStep = 3
             } else if (root.phaseStep === 3) {
                 if (++root.waitTicks < 4) return
-                root.require(body.orbitPhase === root.savedOrbitPhase, "balanced idle must pause orbit")
-                root.require(root.snapshotPositions(droplets) === root.savedPositions, "balanced idle positions must not move")
-
-                // 3a. Balanced + nearby interaction -> rotates!
-                actor.nearbyInteraction = true
-                root.savedOrbitPhase = body.orbitPhase
-                root.savedPositions = root.snapshotPositions(droplets)
+                root.require(body.orbitPhase === root.savedOrbitPhase, "power-saver idle must come to rest")
+                // 3. Balanced idle (not settled): bubbles keep gliding smoothly.
+                actor.powerProfile = "balanced"
                 root.waitTicks = 0
                 root.phaseStep = 4
             } else if (root.phaseStep === 4) {
+                if (++root.waitTicks < 20) return
+                root.require(droplets.count === 6, "balanced count expected 6, got " + droplets.count)
+                root.savedOrbitPhase = body.orbitPhase
+                root.savedPositions = root.snapshotPositions(droplets)
+                root.waitTicks = 0
+                root.phaseStep = 5
+            } else if (root.phaseStep === 5) {
                 if (++root.waitTicks < 5) return
-                root.require(body.orbitPhase !== root.savedOrbitPhase, "balanced nearbyInteraction must advance orbit")
-                root.require(root.snapshotPositions(droplets) !== root.savedPositions, "balanced nearbyInteraction must move droplets")
+                root.require(body.orbitPhase !== root.savedOrbitPhase, "balanced idle must keep orbiting")
+                root.require(root.snapshotPositions(droplets) !== root.savedPositions, "balanced idle droplets must move")
                 let front = 0, back = 0
                 for (let i = 0; i < droplets.count; ++i) {
                     if (droplets.itemAt(i).z > 0) front++; else back++
                 }
                 root.require(front > 0 && back > 0, "3D orbit must have front and back depth ordering")
-
-                // 3b. Balanced interaction ends -> pauses in place cleanly.
-                actor.nearbyInteraction = false
-                root.phaseStep = 5
-            } else if (root.phaseStep === 5) {
-                root.savedOrbitPhase = body.orbitPhase
-                root.require(root.savedOrbitPhase > 0, "orbitPhase should retain non-zero paused phase")
+                // 4. Settled companion: orbit eases to rest.
+                actor.quietSettled = true
                 root.waitTicks = 0
                 root.phaseStep = 6
             } else if (root.phaseStep === 6) {
-                if (++root.waitTicks < 4) return
-                root.require(body.orbitPhase === root.savedOrbitPhase, "balanced must stay paused after interaction ends")
-
-                // 4. Performance: always rotates even when idle and quietSettled=true.
-                actor.powerProfile = "performance"
+                if (++root.waitTicks < 30) return
                 root.savedOrbitPhase = body.orbitPhase
-                root.savedPositions = root.snapshotPositions(droplets)
                 root.waitTicks = 0
                 root.phaseStep = 7
             } else if (root.phaseStep === 7) {
-                if (++root.waitTicks < 5) return
-                root.require(body.orbitPhase !== root.savedOrbitPhase, "performance must rotate while idle")
-                root.require(root.snapshotPositions(droplets) !== root.savedPositions, "performance idle must move droplets")
-
-                // 5. bubblesEnabled=false clears bubbles cleanly.
-                actor.bubblesEnabled = false
+                if (++root.waitTicks < 4) return
+                root.require(body.orbitPhase === root.savedOrbitPhase, "settled companion must rest its orbit")
+                root.require(root.savedOrbitPhase > 0, "orbitPhase should retain its resting phase")
+                // 5. Performance + awake: glides again.
+                actor.quietSettled = false
+                actor.powerProfile = "performance"
+                root.waitTicks = 0
                 root.phaseStep = 8
             } else if (root.phaseStep === 8) {
+                if (++root.waitTicks < 20) return
+                root.savedOrbitPhase = body.orbitPhase
+                root.waitTicks = 0
+                root.phaseStep = 9
+            } else if (root.phaseStep === 9) {
+                if (++root.waitTicks < 4) return
+                root.require(body.orbitPhase !== root.savedOrbitPhase, "performance must orbit while awake")
+                // 6. bubblesEnabled=false clears bubbles cleanly.
+                actor.bubblesEnabled = false
+                root.phaseStep = 10
+            } else if (root.phaseStep === 10) {
                 root.require(droplets.count === 0, "bubblesEnabled=false must yield 0 droplets")
+                // 7. Aura animation honors idleLoopPaused unconditionally across Balanced/Performance profiles,
+                //    WardrobeAura pulse ring uses fixed 68x68 geometry with GPU scale, and non-vector particles
+                //    instantiate 0 vector ShapePaths.
+                actor.effectsEnabled = true
+                actor.powerProfile = "balanced"
+                actor.quietSettled = false
+                actor.nearbyInteraction = false
+                actor.pointerFresh = false
+                actor.equippedAura = "aur_gingerbread_firefly_mist"
+                root.waitTicks = 0
+                root.phaseStep = 11
+            } else if (root.phaseStep === 11) {
+                if (++root.waitTicks < 6) return
+                root.require(body.auraActive, "pulse firefly aura must be active")
+                root.require(body._auraTargetSpeed === 1.0, "balanced awake aura target speed must be 1.0, got " + body._auraTargetSpeed)
+                const ring = root.find(body, "wardrobeAuraRingShape")
+                root.require(ring !== null, "pulse aura ring must exist")
+                root.require(ring.width === 68 && ring.height === 68, "pulse ring must use fixed 68x68 geometry, got " + ring.width + "x" + ring.height)
+                root.require(ring.scale >= 0.90 && ring.scale <= 1.10, "pulse ring scale must animate within expected bounds, got " + ring.scale)
+                const vLoader = root.find(body, "wardrobeAuraVectorLoader")
+                root.require(vLoader !== null && !vLoader.active && vLoader.item === null, "firefly non-vector aura must load 0 vector ShapePaths")
+                root.savedAuraPhase = body.auraPhase
+                root.waitTicks = 0
+                root.phaseStep = 12
+            } else if (root.phaseStep === 12) {
+                if (++root.waitTicks < 4) return
+                root.require(body.auraPhase !== root.savedAuraPhase, "balanced awake aura must advance auraPhase")
+                // Switch to settled in Balanced -> _auraTargetSpeed must drop to 0 and auraPhase must rest
+                actor.quietSettled = true
+                root.waitTicks = 0
+                root.phaseStep = 13
+            } else if (root.phaseStep === 13) {
+                root.require(body._auraTargetSpeed === 0, "balanced quietSettled must set _auraTargetSpeed=0, got " + body._auraTargetSpeed)
+                if (++root.waitTicks < 24) return
+                root.savedAuraPhase = body.auraPhase
+                root.waitTicks = 0
+                root.phaseStep = 14
+            } else if (root.phaseStep === 14) {
+                if (++root.waitTicks < 4) return
+                root.require(body.auraPhase === root.savedAuraPhase, "balanced quietSettled aura must come to rest")
+                // Vector particle aura loads vector Loader cleanly and resumes when awake
+                actor.quietSettled = false
+                actor.equippedAura = "starlight"
+                root.waitTicks = 0
+                root.phaseStep = 15
+            } else if (root.phaseStep === 15) {
+                if (++root.waitTicks < 6) return
+                const vLoader = root.find(body, "wardrobeAuraVectorLoader")
+                root.require(vLoader !== null && vLoader.active && vLoader.item !== null, "starlight vector aura must load its vector Shape")
+                root.require(body._auraTargetSpeed === 1.0, "awake starlight aura must resume speed 1.0")
                 console.log("ALIS_COMPANION_BUBBLE_POWER_PROFILES_PASS")
                 Qt.quit()
             }
@@ -234,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix="alis-companion-bubble-profiles-") as te
             start_new_session=True,
         )
         try:
-            code = process.wait(timeout=25)
+            code = process.wait(timeout=40)
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)

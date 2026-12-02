@@ -17,7 +17,7 @@ const invalid = api.normalize({
     animationsEnabled: 0, effectsEnabled: null, hideInFullscreen: "true", renderQuality: "ultra"
 });
 assert.deepEqual(plain(invalid), defaults);
-for (const [field, min, max] of [["size", 0.65, 1.5], ["translucency", 0, 0.35]]) {
+for (const [field, min, max] of [["size", 0.5, 1.25], ["translucency", 0, 0.35]]) {
     assert.equal(api.normalize({[field]: -10})[field], min);
     assert.equal(api.normalize({[field]: 20})[field], max);
     for (const value of [NaN, Infinity, -Infinity, null, "NaN", "1"])
@@ -40,6 +40,7 @@ for (const [index, quality] of Array.from(api.qualities).entries()) {
     assert.equal(api.renderTier(quality, "performance"), index);
 }
 assert.equal(api.renderTier("unknown", "balanced"), 1);
+assert.equal(api.normalize({bodyStyle: "2d"}).bodyStyle, undefined);
 for (const old of ["balanced", "quality", "unknown"]) {
     assert.equal(api.normalize({renderQuality: old}).renderQuality, "quality");
     assert.equal(api.renderTier(old, "quality"), 1);

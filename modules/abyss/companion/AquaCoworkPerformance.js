@@ -15,15 +15,21 @@ function neutral(channel) {
     return channel.indexOf("scale") === 0 || channel.endsWith("Curl") || channel === "eyeOpen" ? 1 : 0
 }
 
-function newState(character, clips=CURVES[character]) {
-    if (["aqua", "octo"].indexOf(character) < 0 || !clips
-        || CLIPS.some(name => !clips[name] || !Number.isFinite(clips[name].duration)
-            || clips[name].duration < 1000 || clips[name].duration > 3200))
+function baseCharacter(character) {
+    return String(character || "").trim().toLowerCase() === "octo" ? "octo" : "aqua"
+}
+
+function newState(character, clips) {
+    const base = baseCharacter(character)
+    const resolvedClips = clips || CURVES[base]
+    if (!resolvedClips
+        || CLIPS.some(name => !resolvedClips[name] || !Number.isFinite(resolvedClips[name].duration)
+            || resolvedClips[name].duration < 1000 || resolvedClips[name].duration > 3200))
         throw new Error("Verified staged laptop curves are required")
     const channels = ["scaleX", "scaleY", "lift", "normal", "height", "journey"]
-    for (const name of CLIPS) for (const channel of Object.keys(clips[name].tracks))
+    for (const name of CLIPS) for (const channel of Object.keys(resolvedClips[name].tracks))
         if (channels.indexOf(channel) < 0) channels.push(channel)
-    return {character:character, clips:clips, channels:channels, phase:"none", clip:"",
+    return {character:String(character || "aqua"), baseCharacter:base, clips:resolvedClips, channels:channels, phase:"none", clip:"",
         started:0, duration:0, reverseFrom:0, epoch:-1, lastTick:-1,
         lostSince:-1, lastCue:-CUE_COOLDOWN_MS, blendFrom:null, finished:"", reason:"initial"}
 }

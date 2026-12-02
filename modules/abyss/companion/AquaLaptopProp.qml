@@ -21,7 +21,8 @@ Item {
     readonly property color deckGradStartColor: Qt.darker(root.accentColor, 1.45)
     readonly property color deckGradEndColor: Qt.darker(root.accentColor, 1.95)
     readonly property color trackpadStrokeColor: Qt.lighter(root.accentColor, 1.35)
-    readonly property color trackpadFillColor: Qt.alpha(root.accentColor, 0.34 + root.effectiveTypingPulse * 0.28)
+    readonly property color trackpadBaseFillColor: Qt.alpha(root.accentColor, 0.34)
+    readonly property real trackpadPulseOpacity: Math.max(0, Math.min(1, root.effectiveTypingPulse * (0.28 / 0.66)))
     readonly property color keyWellFillColor: Qt.darker(root.accentColor, 3.1)
     readonly property color keyCapPrimaryColor: Qt.lighter(root.accentColor, 1.22)
     readonly property color keyCapSecondaryColor: root.accentColor
@@ -119,11 +120,11 @@ Item {
                     PathLine { x: 20.0; y: 20.8 }
                     PathLine { x: 0.8; y: 15.0 }
                 }
-                // Trackpad on the upper-right palmrest (closest to Companion's belly!)
+                // Trackpad base on the upper-right palmrest (static geometry & color)
                 ShapePath {
                     strokeWidth: 0.6
                     strokeColor: root.trackpadStrokeColor
-                    fillColor: root.trackpadFillColor
+                    fillColor: root.trackpadBaseFillColor
                     startX: 21.8; startY: 6.2
                     PathLine { x: 28.2; y: 8.2 }
                     PathLine { x: 24.4; y: 10.7 }
@@ -140,6 +141,26 @@ Item {
                     PathLine { x: 31.8; y: 12.5 }
                     PathLine { x: 21.0; y: 19.3 }
                     PathLine { x: 5.5; y: 14.5 }
+                }
+            }
+
+            // Lightweight GPU-opacity pulse overlay split out of the static 4-path deck Shape
+            Shape {
+                id: trackpadPulseOverlay
+                objectName: "aquaLaptopTrackpadPulse"
+                anchors.fill: parent
+                antialiasing: true
+                preferredRendererType: Shape.CurveRenderer
+                visible: root.trackpadPulseOpacity > 0.001
+                opacity: root.trackpadPulseOpacity
+                ShapePath {
+                    strokeWidth: 0
+                    fillColor: root.accentColor
+                    startX: 21.8; startY: 6.2
+                    PathLine { x: 28.2; y: 8.2 }
+                    PathLine { x: 24.4; y: 10.7 }
+                    PathLine { x: 18.0; y: 8.7 }
+                    PathLine { x: 21.8; y: 6.2 }
                 }
             }
 
