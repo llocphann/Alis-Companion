@@ -196,12 +196,14 @@ def _test_ambient_mascot_commentary(tmp_dir: Path, server_port: int) -> None:
 
     ep = f"http://127.0.0.1:{server_port}/v1/chat/completions"
 
-    # Privacy & environment guards
+    # Privacy & environment guards (including added KeePassXC, secrets.yaml & VM banking terms; never blocks `git checkout`)
     for app, title in (
         ("Bitwarden", "Bitwarden Vault"),
+        ("org.keepassxc.KeePassXC", "Passwords.kdbx"),
         ("zen", "GitHub - Private Browsing"),
         ("chromium", "Vietcombank Internet Banking - Login"),
         ("foot", "nvim .env"),
+        ("code", "secrets.yaml - Alis"),
     ):
         assert ambient_commentary.is_sensitive_context(app, title) is True, (app, title)
         blocked = ambient_commentary.generate_mascot_commentary(
@@ -213,6 +215,26 @@ def _test_ambient_mascot_commentary(tmp_dir: Path, server_port: int) -> None:
             }
         )
         assert blocked["skipped"] is True and blocked["skipReason"] == "sensitive_context", blocked
+    assert ambient_commentary.is_sensitive_context("foot", "git checkout -b fix/swarm") is False
+
+    # Private-DM protection: messaging apps stay Tier 1 text-only even with visualPeekEnabled=True
+    big_shot_dm = tmp_dir / "dm_private.png"
+    Image.new("RGB", (640, 480), (30, 30, 40)).save(big_shot_dm)
+    os.environ["ALIS_AQUA_SCREEN_FIXTURE"] = json.dumps({"screenshotPath": str(big_shot_dm)})
+    _MockHybridAndLmServer.chat_calls = []
+    dm_res = ambient_commentary.generate_mascot_commentary(
+        {
+            "endpoint": ep,
+            "model": "qwen3.6-vl-ui",
+            "providerHint": "lmstudio",
+            "visualPeekEnabled": True,
+            "language": "en",
+            "desktopContext": {"focusedApp": "discord", "focusedTitle": "#general - Discord"},
+        }
+    )
+    os.environ.pop("ALIS_AQUA_SCREEN_FIXTURE", None)
+    assert dm_res["skipped"] is False and dm_res["tier"] == "text", dm_res
+    assert isinstance(_MockHybridAndLmServer.chat_calls[0]["messages"][1]["content"], str), "Messaging windows must never send visual peek images"
 
     ps_skip = ambient_commentary.generate_mascot_commentary(
         {"endpoint": ep, "powerProfile": "power-saver", "desktopContext": {"focusedApp": "foot", "focusedTitle": "nvim"}}
@@ -370,12 +392,22 @@ ShellRoot {
     id: root
     property int ticks: 0
     function fail(msg) { console.error("HYBRID_MASCOT_QML_FAIL:" + msg); Qt.exit(1); }
+    function findObj(item, name) {
+        if (!item) return null;
+        if (item.objectName === name) return item;
+        const kids = item.data ?? item.children ?? [];
+        for (let i = 0; i < kids.length; ++i) {
+            const m = findObj(kids[i], name);
+            if (m) return m;
+        }
+        return null;
+    }
     Window {
         visible: false
         width: 460
         height: 520
-        CompMod.AbyssCompanion { id: actor; reveal: 1 }
-        CompMod.AquaTalkCloud { id: cloud; actor: actor; allowed: true; outputWidth: 460; outputHeight: 520 }
+        CompMod.AbyssCompanion { id: actor; reveal: 1; x: 200; y: 420; edge: "bottom" }
+        CompMod.AquaTalkCloud { id: cloud; actor: actor; allowed: true; outputWidth: 1280; outputHeight: 720 }
         CompCfg.CompanionConfig { id: cfg; width: 460; height: 420 }
     }
     Timer {
@@ -386,10 +418,23 @@ ShellRoot {
                 return;
             }
             if (CompSvc.AquaMind.ambientVisualPeek !== false) root.fail("ambientVisualPeek must default false");
+            if (CompSvc.AquaMind.ambientBubbleClickThrough !== false) root.fail("ambientBubbleClickThrough must default false");
+            if (CompSvc.AquaMind.ambientBubblePlacement !== "smart") root.fail("ambientBubblePlacement must default smart");
+            if (!cloud.isBottomInputWindow("discord", "#general - Discord")) root.fail("discord not detected as bottom-input");
+            if (!cloud.isBottomInputWindow("zen", "Messenger — Zen Browser")) root.fail("browser Messenger not detected as bottom-input");
+            if (cloud.isBottomInputWindow("zen", "Wikipedia - Arch Linux")) root.fail("plain article falsely tagged as bottom-input");
+            if (!root.findObj(cloud, "aquaMascotDodgeBtn") || !root.findObj(cloud, "aquaMascotMuteAppBtn"))
+                root.fail("Missing ambient QOL dodge or mute-app hover buttons");
             const prevLen = CompSvc.AquaMind.history.length;
             const shown = CompSvc.AquaMind.showMascotRemark("Compiling cleanly!", "curious");
             if (!shown || CompSvc.AquaMind.source !== "mascot" || CompSvc.AquaMind.text !== "Compiling cleanly!")
                 root.fail("showMascotRemark failed");
+            if (!cloud.isMascotBubble || cloud.mascotBubbleWidth > 336 || cloud.mascotBubbleWidth < 200)
+                root.fail("Invalid mascot bubble width: " + cloud.mascotBubbleWidth);
+            cloud.mascotDodgeOverride = "top";
+            if (!cloud.mascotDodgedToTop) root.fail("mascotDodgeOverride='top' failed");
+            cloud.mascotDodgeOverride = "side";
+            if (cloud.mascotDodgedToTop || cloud.mascotHorizontalSideX < 0) root.fail("mascotDodgeOverride='side' failed");
             if (CompSvc.AquaMind.history.length !== prevLen)
                 root.fail("showMascotRemark polluted history");
             CompSvc.AquaMind.dismissMascotRemark();

@@ -104,21 +104,41 @@ ShellRoot {{
     property int ticks: 0
     property int wideMidSamples: 0
     property int narrowMidSamples: 0
+    property int leftOpenMidSamples: 0
+    property int leftCloseMidSamples: 0
 
     Timer {{
         id: closeSampler
         interval: 25
         repeat: true
-        running: root.step === 82 || root.step === 92
+        running: root.step === 2 || root.step === 82 || root.step === 86 || root.step === 92
         onTriggered: {{
             try {{
                 const cloud = chatView.cloud;
                 if (!cloud) return;
                 const p = Number(cloud.swarmExpandProgress);
+                const sp = Number(cloud.sidebarExpandProgress);
                 const swarm = findObj(cloud, "aquaSwarmRightSidebar");
+                const leftVp = findObj(cloud, "aquaChatSidebarViewport");
+                const leftHandle = findObj(cloud, "aquaSidebarResizeHandle");
                 const checkIn = findObj(cloud, "aquaChatCheckInCard");
                 const handle = findObj(cloud, "aquaSwarmSidebarResizeHandle");
-                if (root.step === 82 && p > 0.05 && p < 0.95) {{
+                if ((root.step === 2 || root.step === 86) && sp > 0.05 && sp < 0.95) {{
+                    if (root.step === 2)
+                        root.leftOpenMidSamples++;
+                    else
+                        root.leftCloseMidSamples++;
+                    assert(leftVp && leftVp.visible && leftVp.clip === true, "Left sidebar viewport must stay visible & clipped mid-slide");
+                    assert(leftVp.width < cloud.sidebarTargetWidth, "Left sidebar viewport must animate width (" + leftVp.width + " < " + cloud.sidebarTargetWidth + ")");
+                    if (root.step === 86) {{
+                        assert(!leftHandle || !leftHandle.visible, "Left resize handle must hide during close");
+                        assert(!leftVp.enabled, "Left sidebar viewport must disable input while closing");
+                    }}
+                    if (checkIn && checkIn.visible) {{
+                        const bodyLeft = checkIn.mapToItem(cloud, 0, 0).x;
+                        assert(leftVp.x + leftVp.width <= bodyLeft + 1, "Left sidebar overlapped center body mid-slide: " + (leftVp.x + leftVp.width) + " > " + bodyLeft);
+                    }}
+                }} else if (root.step === 82 && p > 0.05 && p < 0.95) {{
                     root.wideMidSamples++;
                     assert(cloud.swarmRightOffset > 0, "Wide both-sidebars close snapped swarmRightOffset to 0 prematurely");
                     assert(swarm && swarm.visible, "Swarm container must stay visible while retracting");
@@ -197,8 +217,10 @@ ShellRoot {{
                 }}
 
                 if (root.step === 2) {{
+                    if (cloud.sidebarExpandProgress < 0.99) return;
                     const sidebar = findObj(cloud, "aquaChatSidebar");
                     assert(cloud.sidebarOpen === true && sidebar && sidebar.visible, "Chat Left Sidebar failed to open at 430px");
+                    assert(root.leftOpenMidSamples > 0, "Expected >=1 mid-open slide sample for Left Chat Sidebar");
                     const newChatBtn = findObj(cloud, "aquaSidebarNewChat");
                     const newProjBtn = findObj(cloud, "aquaSidebarNewProject");
                     assert(newChatBtn && newProjBtn, "Sidebar buttons missing");
@@ -279,15 +301,16 @@ ShellRoot {{
                 }}
 
                 if (root.step === 8) {{
-                    if (cloud.swarmExpandProgress < 0.99) return;
+                    if (cloud.swarmExpandProgress < 0.99 || cloud.sidebarExpandProgress < 0.99) return;
                     const sidebar = findObj(cloud, "aquaChatSidebar");
+                    const leftVp = findObj(cloud, "aquaChatSidebarViewport");
                     const swarm = findObj(cloud, "aquaSwarmRightSidebar");
                     const checkIn = findObj(cloud, "aquaChatCheckInCard");
                     assert(cloud.canShowBothSidebarsSideBySide === true, "Expected side-by-side mode at 760px");
-                    assert(cloud.sidebarOpen && sidebar && sidebar.visible, "Left sidebar should remain open at 760px");
+                    assert(cloud.sidebarOpen && sidebar && sidebar.visible && leftVp && leftVp.visible, "Left sidebar should remain open at 760px");
                     assert(cloud.swarmOpen && swarm && swarm.visible, "Swarm sidebar should remain open at 760px");
                     assert(checkIn && checkIn.visible, "Center chat column should be visible at 760px");
-                    const sbRight = sidebar.x + sidebar.width;
+                    const sbRight = sidebar.mapToItem(cloud, 0, 0).x + sidebar.width;
                     const bodyLeft = checkIn.mapToItem(cloud, 0, 0).x;
                     const bodyRight = bodyLeft + checkIn.width;
                     const swarmLeft = swarm.x;
@@ -307,8 +330,19 @@ ShellRoot {{
                     const swarm = findObj(cloud, "aquaSwarmRightSidebar");
                     assert(!swarm || !swarm.visible, "Swarm must hide cleanly after 760px close");
 
-                    // Narrow 430px smooth close test (with Left Sidebar closed)
+                    // Now close Left Sidebar at 760px and verify smooth sliding close animation!
                     cloud.sidebarOpen = false;
+                    root.step = 86;
+                    return;
+                }}
+
+                if (root.step === 86) {{
+                    if (cloud.sidebarExpandProgress > 0.001) return;
+                    assert(root.leftCloseMidSamples > 0, "Expected >=1 mid-close slide sample for Left Chat Sidebar at 760px");
+                    const leftVp = findObj(cloud, "aquaChatSidebarViewport");
+                    assert(!leftVp || !leftVp.visible, "Left sidebar viewport must hide cleanly after close");
+
+                    // Narrow 430px smooth close test (with Left Sidebar closed)
                     win.width = 430;
                     root.step = 90;
                     return;

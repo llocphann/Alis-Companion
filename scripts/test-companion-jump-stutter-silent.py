@@ -109,6 +109,10 @@ FloatingWindow {
     property string swarmSubTabCheck: ""
     property int midCloseSamples: 0
     property int midBothCloseSamples: 0
+    property int midLeftCloseSamples: 0
+    property real mascotCompactW: 0
+    property real mascotSideY: 0
+    property real mascotTopDodgeY: 0
     property var closeErrors: []
 
     function findNamed(item, name) {
@@ -124,10 +128,32 @@ FloatingWindow {
 
     Timer {
         interval: 25
-        running: win.step === 4 || win.step === 6
+        running: win.step === 4 || win.step === 6 || win.step === 7
         repeat: true
         onTriggered: {
             const p = Number(cloud.swarmExpandProgress)
+            const lp = Number(cloud.sidebarExpandProgress)
+            if (win.step === 7) {
+                if (lp <= 0.05 || lp >= 0.95) return
+                win.midLeftCloseSamples++
+                const leftVp = win.findNamed(cloud, "aquaChatSidebarViewport")
+                const leftHandle = win.findNamed(cloud, "aquaSidebarResizeHandle")
+                const checkIn = win.findNamed(cloud, "aquaChatCheckInCard")
+                if (!leftVp || !leftVp.visible || !leftVp.clip)
+                    win.closeErrors.push("Left sidebar viewport missing clip/visible during floating close")
+                if (leftVp && leftVp.width >= cloud.sidebarTargetWidth)
+                    win.closeErrors.push("Left sidebar viewport width stayed full during close: " + leftVp.width)
+                if (leftHandle && leftHandle.visible)
+                    win.closeErrors.push("Left sidebar resize handle stayed visible mid-close")
+                if (checkIn && checkIn.visible && win.compactContentW > 0 && Math.abs(checkIn.width - win.compactContentW) > 2.5)
+                    win.closeErrors.push("Floating chat width snapped during Left Sidebar close: " + checkIn.width + " vs " + win.compactContentW)
+                if (leftVp && checkIn && checkIn.visible) {
+                    const bodyLeft = checkIn.mapToItem(cloud, 0, 0).x
+                    if (leftVp.x + leftVp.width > bodyLeft + 1)
+                        win.closeErrors.push("Left sidebar overlapped floating chat mid-close")
+                }
+                return
+            }
             if (p <= 0.05 || p >= 0.95) return
             const swarm = win.findNamed(cloud, "aquaSwarmRightSidebar")
             const checkIn = win.findNamed(cloud, "aquaChatCheckInCard")
@@ -237,7 +263,24 @@ FloatingWindow {
             } else if (win.step === 5 && cloud.swarmExpandProgress >= 0.99 && win.ticks >= 32) {
                 cloud.swarmOpen = false
                 win.step = 6
-            } else if (win.step === 6 && cloud.swarmExpandProgress < 0.001 && win.ticks >= 39) {
+            } else if (win.step === 6 && cloud.swarmExpandProgress < 0.001 && cloud.sidebarExpandProgress >= 0.99 && win.ticks >= 39) {
+                cloud.sidebarOpen = false
+                win.step = 7
+            } else if (win.step === 7 && cloud.sidebarExpandProgress < 0.001) {
+                AquaMind.conversationOpen = false
+                AquaMind.showMascotRemark("Short ambient note!", "happy")
+                win.step = 8
+            } else if (win.step === 8) {
+                win.mascotCompactW = Math.round(cloud.width)
+                cloud.mascotDodgeOverride = "side"
+                win.step = 85
+            } else if (win.step === 85) {
+                win.mascotSideY = Math.round(cloud.y)
+                cloud.mascotDodgeOverride = "top"
+                win.step = 9
+            } else if (win.step === 9) {
+                win.mascotTopDodgeY = Math.round(cloud.y)
+                AquaMind.dismissMascotRemark()
                 console.log("COMP_SILENT_BENCH=" + JSON.stringify({
                     compactW: win.compactW,
                     compactH: win.compactH,
@@ -248,12 +291,16 @@ FloatingWindow {
                     swarmSubTabCheck: win.swarmSubTabCheck,
                     midCloseSamples: win.midCloseSamples,
                     midBothCloseSamples: win.midBothCloseSamples,
+                    midLeftCloseSamples: win.midLeftCloseSamples,
+                    mascotCompactW: win.mascotCompactW,
+                    mascotSideY: win.mascotSideY,
+                    mascotTopDodgeY: win.mascotTopDodgeY,
                     closeErrors: win.closeErrors,
                     jumpFrames: win.jumpDeltas.length,
                     jumpDeltas: win.jumpDeltas
                 }))
                 Qt.quit()
-            } else if (win.ticks > 85) {
+            } else if (win.ticks > 110) {
                 console.error("COMP_SILENT_BENCH_TIMEOUT")
                 Qt.quit()
             }
@@ -300,13 +347,19 @@ FloatingWindow {
         assert res["swarmW"] >= 620 and res["swarmH"] >= 500, f"Popup did not auto-expand on Swarm tab: {res}"
         assert 360 <= res["restoredW"] <= 400, f"Popup did not shrink back on Chat tab: {res}"
         assert res["swarmSubTabCheck"] == "graph", f"AquaSwarmPane tabs did not switch cleanly: {res}"
-        assert not res["closeErrors"], f"Swarm close phase-steal / overlap detected: {res['closeErrors']}"
+        assert not res["closeErrors"], f"Sidebar/Swarm close phase-steal / overlap detected: {res['closeErrors']}"
         assert res["midCloseSamples"] >= 1, f"Expected mid-close frames sampled, got {res}"
         assert res["midBothCloseSamples"] >= 1, f"Expected both-sidebars mid-close frames sampled, got {res}"
+        assert res["midLeftCloseSamples"] >= 1, f"Expected floating Left Sidebar mid-close frames sampled, got {res}"
+        assert 200 <= res["mascotCompactW"] <= 336, f"Ambient mascot pill did not shrink-wrap cleanly: {res}"
+        assert res["mascotTopDodgeY"] <= 40 and res["mascotSideY"] > res["mascotTopDodgeY"] + 200, (
+            f"Ambient placement side ({res['mascotSideY']}) vs top-dodge ({res['mascotTopDodgeY']}) invalid: {res}"
+        )
         print(
             f"COMPANION_JUMP_STUTTER_SILENT_PASS compact={res['compactW']}x{res['compactH']} "
             f"swarmExpanded={res['swarmW']}x{res['swarmH']} restored={res['restoredW']} "
             f"midClose={res['midCloseSamples']} midBothClose={res['midBothCloseSamples']} "
+            f"midLeftClose={res['midLeftCloseSamples']} mascotW={res['mascotCompactW']} "
             f"jumpFrames={res['jumpFrames']}"
         )
     return 0

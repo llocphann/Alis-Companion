@@ -914,6 +914,11 @@ Singleton {
     readonly property bool proactiveIdleEnabled: options.proactiveEnabled === true && proactiveProfiles[proactive] !== undefined && Persistent.ready && Persistent.states.aquaProactive !== undefined
     readonly property bool ambientMascotEnabled: (options.ambientMascotEnabled !== undefined) ? (options.ambientMascotEnabled === true) : ((Config.options?.abyss?.companion?.ambientEnabled !== false) && talkEnabled)
     readonly property bool ambientVisualPeek: options.ambientVisualPeek === true
+    readonly property string ambientBubblePlacement: {
+        const raw = String(options.ambientBubblePlacement ?? "smart").trim().toLowerCase();
+        return (raw === "smart" || raw === "side" || raw === "top" || raw === "above") ? raw : "smart";
+    }
+    readonly property bool ambientBubbleClickThrough: options.ambientBubbleClickThrough === true
     property var recentMascotComments: []
     property var recentMascotAngles: []
     property var _recentActionChips: ({})
@@ -922,7 +927,9 @@ Singleton {
     property string lastMascotSceneCue: ""
     property double lastMascotRemarkMs: 0
     property string _lastObservedAppKey: ""
+    property string _lastAppFamilyKey: ""
     property double _appDwellSinceMs: 0
+    property double _appFamilyDwellSinceMs: 0
     readonly property bool todoRemindersEnabled: options.todoRemindersEnabled === true
     readonly property bool plannerRemindersEnabled: options.plannerRemindersEnabled === true || options.calendarRemindersEnabled === true
     readonly property bool calendarRemindersEnabled: plannerRemindersEnabled
@@ -4701,6 +4708,109 @@ Singleton {
         const until = Number(_mutedMascotAppsUntilMs[key] ?? 0);
         return until > nowMs;
     }
+    function buildAmbientDesktopContext(now, hasBatt, battPct, battChg): var {
+        const refDate = now || new Date();
+        const nowMs = refDate.getTime();
+        let focusApp = "";
+        let focusTitle = "";
+        try {
+            const niriWin = (typeof NiriService !== "undefined" && NiriService) ? NiriService.activeWindow : null;
+            const wlTop = (typeof ToplevelManager !== "undefined" && ToplevelManager) ? ToplevelManager.activeToplevel : null;
+            focusApp = String(niriWin?.app_id ?? wlTop?.appId ?? "").trim();
+            focusTitle = String(niriWin?.title ?? wlTop?.title ?? "").slice(0, 84).trim();
+            if (typeof AppSearch !== "undefined" && typeof AppSearch.resolveWindowIdentity === "function" && (focusApp.length > 0 || focusTitle.length > 0)) {
+                const resolvedApp = String(AppSearch.resolveWindowIdentity({ appId: focusApp, title: focusTitle }) ?? "").trim();
+                if (resolvedApp.length > 0)
+                    focusApp = resolvedApp;
+            }
+        } catch (e) {}
+
+        const dwellSince = (_appFamilyDwellSinceMs > 0) ? _appFamilyDwellSinceMs : _appDwellSinceMs;
+        const dwellMin = (dwellSince > 0) ? Math.max(0, Math.round((nowMs - dwellSince) / 60000)) : 0;
+
+        let musicStr = "";
+        try {
+            const lm = (typeof LocalMusic !== "undefined" && LocalMusic) ? LocalMusic : null;
+            const ai = (typeof AlisIntergration !== "undefined" && AlisIntergration) ? AlisIntergration : null;
+            const mp = (typeof MprisController !== "undefined" && MprisController) ? MprisController : null;
+            const lmPlaying = Boolean(ai?.localMusicEnabled && lm?.playing);
+            const actP = mp?.activePlayer ?? null;
+            const mprisPlaying = Boolean(actP?.isPlaying);
+            if (lmPlaying && String(lm?.currentTitle ?? "").trim().length > 0) {
+                const t = String(lm.currentTitle ?? "").trim();
+                const a = String(lm.currentArtist ?? "").trim();
+                musicStr = (a.length > 0 ? (t + " — " + a) : t).slice(0, 60);
+            } else if (mprisPlaying && String(actP?.trackTitle ?? "").trim().length > 0) {
+                const t = String(actP.trackTitle ?? "").trim();
+                const a = String(actP.trackArtist ?? "").trim();
+                musicStr = (a.length > 0 ? (t + " — " + a) : t).slice(0, 60);
+            }
+        } catch (e) {}
+
+        let pomodoroStr = "";
+        try {
+            if (typeof TimerService !== "undefined" && TimerService && TimerService.pomodoroRunning && !TimerService.pomodoroPaused) {
+                const minsLeft = Math.max(1, Math.round((Number(TimerService.pomodoroSecondsLeft ?? 0)) / 60));
+                pomodoroStr = (TimerService.pomodoroBreak ? "Break " : "Focus ") + minsLeft + "m left";
+            }
+        } catch (e) {}
+
+        let weatherStr = "";
+        try {
+            if (typeof Weather !== "undefined" && Weather && Weather.data) {
+                const t = String(Weather.data.temp ?? "").trim();
+                const d = String(Weather.data.description ?? "").trim();
+                if (t.length > 0 && t !== "--°C")
+                    weatherStr = (t + (d.length > 0 ? (" " + d) : "")).trim().slice(0, 60);
+            }
+        } catch (e) {}
+
+        let timeStr = "";
+        try {
+            if (typeof DateTime !== "undefined" && DateTime && DateTime.time)
+                timeStr = String(DateTime.time ?? "").trim().slice(0, 24);
+        } catch (e) {}
+
+        let upcomingEventStr = "";
+        try {
+            if (typeof Events !== "undefined" && Events && typeof Events.getEventsForDate === "function") {
+                const todayRaw = Events.getEventsForDate(refDate) ?? [];
+                let bestDiff = 9999;
+                for (let i = 0; i < todayRaw.length; ++i) {
+                    const ev = todayRaw[i];
+                    if (!ev || ev.allDay || !ev.dateTime)
+                        continue;
+                    const dt = new Date(ev.dateTime);
+                    if (isNaN(dt.getTime()))
+                        continue;
+                    const diffMin = Math.round((dt.getTime() - nowMs) / 60000);
+                    if (diffMin >= 5 && diffMin <= 45 && diffMin < bestDiff) {
+                        const title = String(ev.title ?? "").trim().slice(0, 44);
+                        if (title.length > 0) {
+                            bestDiff = diffMin;
+                            upcomingEventStr = title + " in " + diffMin + "m";
+                        }
+                    }
+                }
+            }
+        } catch (e) {}
+
+        return {
+            focusedApp: focusApp,
+            focusedTitle: focusTitle,
+            dwellMinutes: dwellMin,
+            music: musicStr,
+            pomodoro: pomodoroStr,
+            weather: weatherStr,
+            battery: hasBatt ? (battPct + "%" + (battChg ? " charging" : "")) : "",
+            timeOfDay: timeStr,
+            localHour: refDate.getHours(),
+            upcomingEvent: upcomingEventStr,
+            mood: root.userMood,
+            energy: root.userEnergy
+        };
+    }
+
     function requestAmbientMascotCommentary(force = false): bool {
         if (!ambientMascotEnabled || !talkEnabled || !hostVisible || hostBlocked)
             return false;
@@ -4738,18 +4848,11 @@ Singleton {
         if (battPct < 20 && !battChg)
             return false;
 
-        const snap = buildLocalMachineSnapshot();
-        let focusApp = String(snap.desktop?.focusedApp ?? "").trim();
-        const focusTitle = String(snap.desktop?.focusedTitle ?? "").trim();
-        if (typeof AppSearch !== "undefined" && typeof AppSearch.resolveWindowIdentity === "function" && (focusApp.length > 0 || focusTitle.length > 0)) {
-            const resolvedApp = String(AppSearch.resolveWindowIdentity({ appId: focusApp, title: focusTitle }) ?? "").trim();
-            if (resolvedApp.length > 0)
-                focusApp = resolvedApp;
-        }
+        const desktopCtx = buildAmbientDesktopContext(now, hasBatt, battPct, battChg);
+        const focusApp = String(desktopCtx.focusedApp ?? "").trim();
         _lastMascotFocusApp = focusApp;
         if (!force && focusApp.length > 0 && isMascotAppMuted(focusApp, nowMs))
             return false;
-        const dwellMin = (_appDwellSinceMs > 0) ? Math.max(0, Math.round((nowMs - _appDwellSinceMs) / 60000)) : 0;
         const routeModelId = actionModel || model;
         const modelObj = (available && routeModelId) ? (Ai.models[routeModelId] ?? Ai.models[model]) : null;
         const reqEp = String(modelObj?.endpoint ?? options.endpoint ?? "");
@@ -4782,18 +4885,7 @@ Singleton {
             batteryPercent: battPct,
             batteryCharging: battChg,
             fullscreen: false,
-            desktopContext: {
-                focusedApp: focusApp,
-                focusedTitle: focusTitle,
-                dwellMinutes: dwellMin,
-                music: snap.music?.currentTitle ? String(snap.music.currentTitle) : (snap.music?.mprisTitle ? String(snap.music.mprisTitle) : ""),
-                pomodoro: snap.timers?.pomodoroRunning ? ("Focus " + Math.max(1, Math.round((Number(snap.timers.pomodoroSecondsLeft ?? 0)) / 60)) + "m left") : "",
-                weather: (snap.weather?.temp && snap.weather.temp !== "--°C") ? String(snap.weather.temp + " " + (snap.weather.description ?? "")).trim() : "",
-                battery: hasBatt ? (battPct + "%" + (battChg ? " charging" : "")) : "",
-                timeOfDay: snap.dateTime?.timeText ? String(snap.dateTime.timeText) : "",
-                mood: root.userMood,
-                energy: root.userEnergy
-            },
+            desktopContext: desktopCtx,
             recentComments: root.recentMascotComments.slice(-14),
             recentAngles: root.recentMascotAngles.slice(-4),
             recentActionChips: root._activeRecentChipLabels(nowMs),
@@ -9157,10 +9249,22 @@ Singleton {
     function _noteActiveDesktopWindow(rawApp, rawTitle): void {
         if (!root.ambientMascotEnabled)
             return;
-        const appKey = String(rawApp ?? "").trim() + "|" + String(rawTitle ?? "").slice(0, 48).trim();
+        const appNorm = String(rawApp ?? "").trim().toLowerCase();
+        const cleanTitle = String(rawTitle ?? "").replace(/^\(\d+\)\s*/, "").slice(0, 48).trim();
+        const appKey = String(rawApp ?? "").trim() + "|" + cleanTitle;
+        const nowMs = Date.now();
         if (appKey !== root._lastObservedAppKey) {
+            const prevFamily = root._lastAppFamilyKey;
             root._lastObservedAppKey = appKey;
-            root._appDwellSinceMs = Date.now();
+            root._appDwellSinceMs = nowMs;
+            if (appNorm !== prevFamily || root._appFamilyDwellSinceMs <= 0) {
+                root._lastAppFamilyKey = appNorm;
+                root._appFamilyDwellSinceMs = nowMs;
+                if (appNorm.length > 0 && prevFamily.length > 0 && root.source === "mascot" && root.text.length > 0 && expiry.running) {
+                    expiry.interval = 1800;
+                    expiry.restart();
+                }
+            }
             root.lastMascotSceneCue = "";
             if (root.ambientMascotEnabled && root.hostVisible && !root.conversationOpen && !root.isWorking && appKey.length > 1)
                 mascotDwellTimer.restart();

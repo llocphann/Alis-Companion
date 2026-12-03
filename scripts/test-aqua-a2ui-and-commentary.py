@@ -1461,6 +1461,37 @@ def _test_upgraded_commentary_engine(tmp_dir: Path) -> None:
         )
         assert r_en_fb["skipped"] is False and r_en_fb["tier"] == "contextual", r_en_fb
         assert not ambient_commentary._contains_vietnamese_text(r_en_fb["remark"]), r_en_fb
+
+        # 10. Activity classification, prompt leak rejection, shell prefix cleaning & upcomingEvent/late_night accuracy
+        cls_code = ambient_commentary.classify_workspace_activity("antigravity", "(2) worker.py - Visual Studio Code")
+        assert cls_code["activity"] == "coding" and cls_code["subject"] == "worker.py", cls_code
+        cls_term = ambient_commentary.classify_workspace_activity("foot", "user@thinkpad:~/Projects git status")
+        assert cls_term["activity"] == "terminal" and "user@thinkpad" not in cls_term["subject"], cls_term
+        cls_vid = ambient_commentary.classify_workspace_activity("zen", "Rust Async Deep Dive - YouTube — Zen Browser")
+        assert cls_vid["activity"] == "video_media" and "YouTube" in cls_vid["subject"], cls_vid
+        cls_docs = ambient_commentary.classify_workspace_activity("firefox", "Pull Request #42 · GitHub")
+        assert cls_docs["activity"] == "docs_research", cls_docs
+        cls_late = ambient_commentary.classify_workspace_activity("obsidian", "Study Plan", {"localHour": 23, "upcomingEvent": "Standup in 12m"})
+        assert cls_late["activity"] == "notes" and cls_late["isLateNight"] is True and cls_late["timeBucket"] == "late_night", cls_late
+        assert ambient_commentary._is_low_quality_remark("Ambient desktop context {json}") is True
+        assert ambient_commentary._is_low_quality_remark("ok.") is True
+        assert ambient_commentary._is_low_quality_remark("Looks super crisp right now!") is False
+
+        _MockCommentaryServer.chat_calls = []
+        _MockCommentaryServer.reply_queue = [
+            json.dumps({"remark": "Ambient context output json", "expression": "happy"}),
+            json.dumps({"remark": "Late-night study streak is looking rock solid!", "expression": "calm"}),
+        ]
+        r_qual_retry = ambient_commentary.generate_mascot_commentary(
+            {
+                "endpoint": ep,
+                "model": "qwen3.5-0.8b-vl",
+                "providerHint": "lmstudio",
+                "language": "en",
+                "desktopContext": {"focusedApp": "obsidian", "focusedTitle": "Notes", "localHour": 23, "upcomingEvent": "Quiz in 15m"},
+            }
+        )
+        assert r_qual_retry["skipped"] is False and "Late-night" in r_qual_retry["remark"] and len(_MockCommentaryServer.chat_calls) == 2, r_qual_retry
     finally:
         os.environ.pop("ALIS_AQUA_SCREEN_FIXTURE", None)
         srv.shutdown()

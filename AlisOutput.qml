@@ -836,6 +836,8 @@ Item {
         parent:adapter.overlayParent
         id:talkCloud;actor:companion
         outputWidth:host.width;outputHeight:host.height
+        topSafeInset: Math.max(14, Number(host?.paintInsets?.top ?? 0) + 10)
+        bottomSafeInset: Math.max(14, Number(host?.paintInsets?.bottom ?? 0) + 10)
         allowed:root.companionHostActive && session.companionInteractive
         onControlsVisibleChanged: if (controlsVisible) {
             companionCuriosity.interrupt()
@@ -1161,15 +1163,16 @@ Item {
     readonly property Item pocketPaneItem: talkCloud.visible ? talkCloud.pocketPaneItem : null
     readonly property bool talkCloudHovered: Boolean(talkCloud.visible && talkCloud.cloudHovered)
     readonly property bool pocketPaneHovered: Boolean(pocketPaneItem && pocketPaneItem.visible && talkCloud.pocketPaneHovered)
+    readonly property bool talkInputPassThrough: Boolean(talkCloud.isMascotBubble && AquaMind.ambientBubbleClickThrough)
     readonly property int talkMaskStep: companionMotionQuantize ? 16 : 1
     readonly property int talkMaskPad: companionMotionQuantize ? 12 : 0
-    readonly property int talkMaskX: talkCloud.visible
+    readonly property int talkMaskX: (talkCloud.visible && !root.talkInputPassThrough)
         ? Math.max(0, Math.floor((talkCloud.x - talkMaskPad) / talkMaskStep) * talkMaskStep) : 0
-    readonly property int talkMaskY: talkCloud.visible
+    readonly property int talkMaskY: (talkCloud.visible && !root.talkInputPassThrough)
         ? Math.max(0, Math.floor((talkCloud.y - talkMaskPad) / talkMaskStep) * talkMaskStep) : 0
-    readonly property int talkMaskRight: talkCloud.visible
+    readonly property int talkMaskRight: (talkCloud.visible && !root.talkInputPassThrough)
         ? Math.min(host.width, Math.ceil((talkCloud.x + talkCloud.width + talkMaskPad) / talkMaskStep) * talkMaskStep) : 0
-    readonly property int talkMaskBottom: talkCloud.visible
+    readonly property int talkMaskBottom: (talkCloud.visible && !root.talkInputPassThrough)
         ? Math.min(host.height, Math.ceil((talkCloud.y + talkCloud.height + talkMaskPad) / talkMaskStep) * talkMaskStep) : 0
     readonly property var inputRegions: [companionInputMask,companionRimInputMask,talkRegion,aiRegion]
     Region {

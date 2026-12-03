@@ -936,6 +936,15 @@ ContentPage {
                             checked: AquaMind.ambientVisualPeek
                             onToggledByUser: checked => Config.setNestedValue("abyss.companionMind.ambientVisualPeek", checked)
                         }
+
+                        CompactToggle {
+                            objectName: "companionAmbientClickThrough"
+                            buttonIcon: "touch_app"
+                            text: "Click-through ambient bubble"
+                            tooltipText: "Let clicks and typing pass straight through floating ambient mascot remarks with soft translucency."
+                            checked: AquaMind.ambientBubbleClickThrough
+                            onToggledByUser: checked => Config.setNestedValue("abyss.companionMind.ambientBubbleClickThrough", checked)
+                        }
                     }
                 }
             }
@@ -1307,6 +1316,22 @@ ContentPage {
                             ]
                             currentValue: String(Config.options?.abyss?.companionMind?.ambientLanguage ?? "auto")
                             onSelected: value => Config.setNestedValue("abyss.companionMind.ambientLanguage", String(value))
+                        }
+
+                        InlineChoice {
+                            objectName: "aquaAmbientBubblePlacementChoice"
+                            Layout.preferredWidth: 1
+                            label: "Ambient placement"
+                            description: "Keep floating remarks clear of active app inputs"
+                            comboMinWidth: 132
+                            options: [
+                                { displayName: "Smart dodge", value: "smart" },
+                                { displayName: "Beside mascot", value: "side" },
+                                { displayName: "Top edge", value: "top" },
+                                { displayName: "Above mascot", value: "above" }
+                            ]
+                            currentValue: AquaMind.ambientBubblePlacement
+                            onSelected: value => Config.setNestedValue("abyss.companionMind.ambientBubblePlacement", String(value))
                         }
                     }
                 }

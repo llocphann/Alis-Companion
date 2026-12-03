@@ -111,9 +111,21 @@ _SENSITIVE_KEYWORDS = (
     "hyprlock",
     "swaylock",
     "gtklock",
+    "keepassxc",
+    "proton pass",
+    "ssh-askpass",
+    "mat khau",
+    "ma xac thuc",
+    "chuyen khoan",
+    "payment checkout",
+    "credit card",
     "id_rsa",
     "id_ed25519",
     ".env",
+    ".env.local",
+    ".env.production",
+    "secrets.yaml",
+    "credentials.json",
     "credentials",
     "secret",
 )
@@ -286,7 +298,17 @@ def sanitize_desktop_context(ctx: dict | None) -> dict:
     except (TypeError, ValueError):
         dwell_min = 0
 
-    out = {
+    local_hour: int | None = None
+    raw_hour = raw.get("localHour")
+    if raw_hour is not None and not isinstance(raw_hour, bool):
+        try:
+            parsed_hour = int(raw_hour)
+            if 0 <= parsed_hour <= 23:
+                local_hour = parsed_hour
+        except (TypeError, ValueError):
+            local_hour = None
+
+    out: dict = {
         "focusedApp": _clean(raw.get("focusedApp"), 48),
         "focusedTitle": _clean(raw.get("focusedTitle"), 84),
         "dwellMinutes": dwell_min,
@@ -295,11 +317,133 @@ def sanitize_desktop_context(ctx: dict | None) -> dict:
         "weather": _clean(raw.get("weather"), 60),
         "battery": _clean(raw.get("battery"), 32),
         "timeOfDay": _clean(raw.get("timeOfDay") or raw.get("timeText"), 24),
+        "upcomingEvent": _clean(raw.get("upcomingEvent"), 64),
         "mood": _clean(raw.get("mood"), 20),
         "energy": _clean(raw.get("energy"), 20),
         "gamification": _clean(raw.get("gamification") or raw.get("gamificationSummary"), 110),
     }
-    return {k: v for k, v in out.items() if v or (k == "dwellMinutes" and v > 0)}
+    if local_hour is not None:
+        out["localHour"] = local_hour
+    return {k: v for k, v in out.items() if v or (k == "dwellMinutes" and v > 0) or (k == "localHour" and isinstance(v, int))}
+
+
+_TITLE_APP_SUFFIX_RE = re.compile(
+    r"\s*[-—–|·]\s*(?:Visual Studio Code|Code|Obsidian|Firefox|Mozilla Firefox|Zen Browser|Chromium|Google Chrome|Brave|Antigravity|Cursor|Windsurf|Alis Nexus|Discord|Slack)\s*$",
+    flags=re.I,
+)
+_SHELL_PREFIX_RE = re.compile(r"^[A-Za-z0-9_.\-]+@[A-Za-z0-9_.\-]+:(?:~\S*|/\S*)\s*")
+
+
+def _derive_time_bucket(clean_ctx: dict) -> str:
+    hr = clean_ctx.get("localHour")
+    if not isinstance(hr, int):
+        tod = str(clean_ctx.get("timeOfDay") or "")
+        m_hr = re.search(r"\b(\d{1,2}):(\d{2})\b", tod)
+        if m_hr:
+            h_val = int(m_hr.group(1))
+            low_tod = tod.lower()
+            if "pm" in low_tod and h_val < 12:
+                h_val += 12
+            elif "am" in low_tod and h_val == 12:
+                h_val = 0
+            if 0 <= h_val <= 23:
+                hr = h_val
+    if not isinstance(hr, int):
+        return ""
+    if 5 <= hr <= 7:
+        return "early_morning"
+    if 8 <= hr <= 11:
+        return "morning"
+    if 12 <= hr <= 17:
+        return "afternoon"
+    if 18 <= hr <= 22:
+        return "evening"
+    return "late_night"
+
+
+def classify_workspace_activity(app_id: str, title: str, clean_ctx: dict | None = None) -> dict:
+    """Normalize window metadata into an accurate activity domain, clean subject, and time bucket."""
+    ctx = clean_ctx if isinstance(clean_ctx, dict) else {}
+    app_raw = str(ctx.get("focusedApp") or app_id or "").strip()
+    title_raw = str(ctx.get("focusedTitle") or title or "").strip()
+    app_l = app_raw.lower()
+    if app_l in ("org.quickshell", "quickshell", "qs"):
+        if re.search(r"\balis\s+nexus\b", title_raw, re.I):
+            app_raw, app_l = "Alis Nexus", "alis-nexus"
+        elif re.search(r"\balis\s+settings\b", title_raw, re.I):
+            app_raw, app_l = "Alis Settings", "alis-settings"
+
+    cleaned_title = re.sub(r"^\(\d+\)\s*|[●•]\s*", "", title_raw).strip()
+    cleaned_title = _SHELL_PREFIX_RE.sub("", cleaned_title).strip()
+    cleaned_title = _TITLE_APP_SUFFIX_RE.sub("", cleaned_title).strip()
+    if cleaned_title.lower() in ("alis nexus", "alis settings"):
+        cleaned_title = ""
+    title_l = cleaned_title.lower()
+    informative = bool(cleaned_title and not is_opaque_title(app_raw, title_raw))
+    subject = cleaned_title[:44].rstrip(" -—–|·") if informative else ""
+
+    pretty_app = (
+        re.sub(r"^(?:org|com|io|dev|net)\.(?:[^.]+\.)?", "", app_raw, flags=re.I)
+        .replace("-", " ")
+        .replace("_", " ")
+        .strip()
+        .title()
+    )
+
+    msg_apps = (
+        "discord", "vesktop", "webcord", "telegram", "ayugram", "slack",
+        "element", "signal", "ferdium", "beeper", "caprine", "whatsapp",
+        "zalo", "messenger", "teams", "zulip", "mattermost", "cinny",
+    )
+    ai_chat_toks = ("chatgpt", "claude", "gemini", "perplexity", "deepseek", "grok", "copilot", "lm studio", "lmstudio")
+    media_toks = ("youtube", "twitch", "netflix", "bilibili", "vimeo", "spotify", "soundcloud", "plex", "jellyfin", "kodi", "local_music")
+    code_apps = ("code", "zed", "nvim", "vim", "antigravity", "cursor", "windsurf", "kate", "emacs", "neovide", "jetbrains", "pycharm", "rustrover", "clion")
+    term_apps = ("foot", "kitty", "alacritty", "wezterm", "ghostty", "konsole", "gnome-terminal", "rio", "terminal", "xterm")
+    notes_apps = ("obsidian", "alis-nexus", "nexus", "logseq", "notion", "joplin")
+    files_apps = ("alis.files", "alis-files", "alis_files", "org.alis.files", "dolphin", "nautilus", "thunar", "nemo", "pcmanfm")
+    design_apps = ("figma", "blender", "gimp", "inkscape", "krita", "kdenlive", "obs")
+    read_apps = ("zathura", "okular", "evince", "calibre", "koreader")
+    browser_apps = ("firefox", "zen", "chromium", "chrome", "brave", "vivaldi", "librewolf")
+    docs_toks = ("github", "gitlab", "pull request", "stackoverflow", "mdn", "archwiki", "documentation", "docs.", "arxiv", "wikipedia")
+
+    if any(t in app_l for t in msg_apps) or (
+        any(t in app_l for t in browser_apps) and re.search(r"\b(?:messenger|discord|whatsapp|zalo|telegram|slack)\b", title_l)
+    ):
+        activity = "messaging"
+    elif any(t in app_l or t in title_l for t in ai_chat_toks):
+        activity = "ai_chat"
+    elif any(t in app_l or t in title_l for t in media_toks):
+        activity = "video_media"
+    elif any(t in app_l for t in files_apps):
+        activity = "files"
+    elif any(t in app_l for t in notes_apps):
+        activity = "notes"
+    elif any(t in app_l for t in code_apps) or re.search(r"\.(?:py|rs|qml|ts|tsx|js|jsx|go|cpp|hpp|c|h|json|toml)\b", title_l):
+        activity = "coding"
+    elif any(t in app_l for t in term_apps) or app_l == "st":
+        activity = "terminal"
+    elif any(t in app_l for t in design_apps):
+        activity = "design"
+    elif any(t in app_l for t in read_apps) or title_l.endswith(".pdf"):
+        activity = "reading"
+    elif "settings" in app_l:
+        activity = "settings"
+    elif any(t in title_l for t in docs_toks):
+        activity = "docs_research"
+    elif any(t in app_l for t in browser_apps):
+        activity = "browsing"
+    else:
+        activity = "general"
+
+    time_bucket = _derive_time_bucket(ctx)
+    return {
+        "activity": activity,
+        "subject": subject,
+        "prettyApp": pretty_app,
+        "timeBucket": time_bucket,
+        "isLateNight": time_bucket == "late_night",
+        "upcomingEvent": str(ctx.get("upcomingEvent") or "").strip(),
+    }
 
 
 def _normalize_chat_endpoint(endpoint: str) -> str:
@@ -522,6 +666,26 @@ def remark_similarity(a: str, b: str) -> float:
     return max(tok_jaccard, gram_jaccard)
 
 
+_LOW_QUALITY_LEAK_RE = re.compile(
+    r"(?:ambient(?:\s+desktop)?\s+context|creative\s+angle|as\s+an\s+ai|language\s+model|no_endpoint|output\s+english\s+only|compact\s+json)",
+    re.I,
+)
+
+
+def _is_low_quality_remark(remark: str) -> bool:
+    """Reject malformed JSON fragments, prompt leaks, or ultra-short non-remarks."""
+    s = str(remark or "").strip()
+    if not s:
+        return True
+    if "{" in s or "}" in s or s.startswith('"remark'):
+        return True
+    if _LOW_QUALITY_LEAK_RE.search(s):
+        return True
+    if len(_tokenize_norm(s)) < 3:
+        return True
+    return False
+
+
 def is_too_similar(candidate: str, recent: list[str] | None) -> bool:
     """Return True if `candidate` duplicates or closely echoes any recent mascot remark."""
     if not candidate or not recent:
@@ -576,11 +740,20 @@ def _choose_creative_angle(
         eligible = list(CREATIVE_ANGLES)
 
     dwell = int(clean_ctx.get("dwellMinutes") or 0)
+    meta = classify_workspace_activity(
+        str(clean_ctx.get("focusedApp") or ""),
+        str(clean_ctx.get("focusedTitle") or ""),
+        clean_ctx,
+    )
     has_ambience = bool(clean_ctx.get("music") or clean_ctx.get("weather") or clean_ctx.get("timeOfDay"))
     has_focus = bool(clean_ctx.get("pomodoro") or dwell >= 10)
     has_gam = bool(clean_ctx.get("gamification"))
     title_l = str(clean_ctx.get("focusedTitle") or "").lower()
-    has_action_cue = dwell >= 45 or any(tok in title_l for tok in ("merge conflict", "rebase", "traceback", "failed", "error:"))
+    has_action_cue = (
+        dwell >= 45
+        or bool(meta.get("upcomingEvent"))
+        or any(tok in title_l for tok in ("merge conflict", "rebase", "traceback", "failed", "error:"))
+    )
 
     weights: list[float] = []
     for name, _expr, _desc in eligible:
@@ -593,9 +766,9 @@ def _choose_creative_angle(
             w = 2.1 if has_gam else 0.15
         elif name == "action_prompt":
             w = 1.1 if has_action_cue else 0.20
-        elif name == "ambience_vibe" and has_ambience:
+        elif name == "ambience_vibe" and (has_ambience or meta.get("activity") == "video_media"):
             w += 1.4
-        elif name == "gentle_care" and dwell >= 20:
+        elif name == "gentle_care" and (dwell >= 20 or meta.get("isLateNight")):
             w += 1.6
         elif name == "momentum_cheer" and has_focus:
             w += 1.2
@@ -835,25 +1008,13 @@ def _build_contextual_fallback_remark(
     gam_txt = str(gamification_summary or clean_ctx.get("gamification") or "").strip()
 
     use_vi = str(language or "en").strip().lower().startswith("vi")
-
-    app_l = app_raw.lower()
-    if app_l in ("org.quickshell", "quickshell", "qs") and re.search(r"\balis\s+nexus\b", title_raw, re.I):
-        app_raw = "Alis Nexus"
-        app_l = "alis-nexus"
-    elif app_l in ("org.quickshell", "quickshell", "qs") and re.search(r"\balis\s+settings\b", title_raw, re.I):
-        app_raw = "Alis Settings"
-        app_l = "alis-settings"
-    title_clean = re.sub(
-        r"\s*[-—–|·]\s*(?:Visual Studio Code|Code|Obsidian|Firefox|Zen Browser|Chromium|Google Chrome|Brave|Alis Nexus)\s*$",
-        "",
-        title_raw,
-        flags=re.I,
-    ).strip()
-    if title_clean.lower() in ("alis nexus", "alis settings"):
-        title_clean = ""
-    short_title = title_clean[:38].rstrip(" -—–|·") if title_clean else ""
-    informative = bool(short_title and not is_opaque_title(app_raw, title_raw))
-    pretty_app = re.sub(r"^(?:org|com|io|dev|net)\.(?:[^.]+\.)?", "", app_raw, flags=re.I).replace("-", " ").replace("_", " ").strip().title()
+    meta = classify_workspace_activity(app_raw, title_raw, clean_ctx)
+    activity = str(meta["activity"])
+    short_title = str(meta["subject"])[:38].rstrip(" -—–|·")
+    informative = bool(short_title)
+    pretty_app = str(meta["prettyApp"])
+    upcoming_ev = str(meta["upcomingEvent"])
+    is_late_night = bool(meta["isLateNight"])
 
     candidates: list[tuple[str, str]] = []
     wt = str(wardrobe_tier or "").strip().lower()
@@ -885,12 +1046,16 @@ def _build_contextual_fallback_remark(
                 (f"Standing by {label}; one more clean push and this session is golden.", "excited"),
             ])
     if use_vi:
+        if upcoming_ev:
+            candidates.append((f"Sắp tới có lịch \"{upcoming_ev}\" rồi nhé, chuẩn bị nhẹ một chút là vừa đẹp.", "curious"))
+        if is_late_night:
+            candidates.append(("Khuya rồi đấy, giữ ấm người và chừa một nhịp nghỉ mắt cho dễ chịu nha.", "calm"))
         if pomodoro:
             candidates.extend([
                 (f"{pomodoro} — giữ nhịp nhẹ nhàng nhé, mình ngồi ngay mép màn hình cổ vũ bạn.", "working"),
                 (f"Đang trong phiên {pomodoro}, làm từng chút một thôi là tới đích liền.", "happy"),
             ])
-        if any(tok in app_l for tok in ("code", "zed", "nvim", "vim", "antigravity", "cursor", "windsurf", "kate", "emacs", "neovide")):
+        if activity == "coding":
             if informative:
                 candidates.extend([
                     (f"Đang gỡ nút thắt ở {short_title} à? Nhìn tập trung cực kỳ luôn.", "curious"),
@@ -901,7 +1066,7 @@ def _build_contextual_fallback_remark(
                 ("Nhịp gõ phím đều tay ghê — mình trôi nhẹ bên cạnh chờ bạn build xong.", "working"),
                 ("Không gian code yên tĩnh quá, chúc mọi hàm hôm nay chạy mượt ngay lần đầu.", "happy"),
             ])
-        elif any(tok in app_l for tok in ("foot", "kitty", "alacritty", "wezterm", "ghostty", "konsole", "terminal")):
+        elif activity == "terminal":
             if informative:
                 candidates.extend([
                     (f"Terminal đang xoay với {short_title} — hy vọng toàn dòng xanh mát mắt!", "curious"),
@@ -911,7 +1076,7 @@ def _build_contextual_fallback_remark(
                 ("Chế độ dòng lệnh tốc độ cao — gió yên biển lặng nhé!", "working"),
                 ("Nhìn terminal chạy trông chuyên nghiệp thật, cứ bình tĩnh từng lệnh một.", "happy"),
             ])
-        elif any(tok in app_l for tok in ("obsidian", "alis-nexus", "nexus", "logseq", "notion")):
+        elif activity == "notes":
             if informative:
                 candidates.extend([
                     (f"Đang chăm chút ghi chú {short_title} — kho tri thức ngày càng gọn đẹp.", "happy"),
@@ -921,7 +1086,36 @@ def _build_contextual_fallback_remark(
                 ("Giờ viết ghi chú thật yên bình — dòng suy nghĩ trôi êm như mặt nước.", "calm"),
                 ("Sắp xếp lại ý tưởng giúp đầu óc nhẹ hơn hẳn nhỉ?", "happy"),
             ])
-        elif any(tok in app_l for tok in ("firefox", "zen", "chromium", "chrome", "brave", "vivaldi")):
+        elif activity == "messaging":
+            candidates.extend([
+                ("Đang trò chuyện cùng mọi người à? Mình ngồi nép sang một góc gọn gàng nhé.", "calm"),
+                ("Nhắn tin thư thả thôi nha — có việc cần tra nhanh thì bấm gọi mình.", "happy"),
+            ])
+        elif activity == "ai_chat":
+            candidates.extend([
+                ("Đang brainstorm ý tưởng mới à? Nếu cần kiểm chứng ngữ cảnh máy cứ kéo mình vào nhé.", "curious"),
+                ("Trao đổi qua lại giúp bóc tách vấn đề nhanh hơn hẳn đấy!", "happy"),
+            ])
+        elif activity == "video_media":
+            if informative:
+                candidates.append((f"Đang xem {short_title} — thư giãn một chút cũng rất xứng đáng mà.", "happy"))
+            candidates.append(("Đổi gió với video một lúc giúp đầu óc đỡ căng hẳn nhỉ!", "calm"))
+        elif activity == "docs_research":
+            if informative:
+                candidates.extend([
+                    (f"Đang nghiền ngẫm {short_title} — cần mình tóm tắt ý chính thì ới một tiếng nhé.", "curious"),
+                    (f"Đọc sâu tài liệu {short_title} kỹ ghê, cứ từ từ cho chắc từng phần.", "working"),
+                ])
+            candidates.append(("Tìm tài liệu đúng chỗ là đỡ tốn cả nửa buổi thử sai liền.", "happy"))
+        elif activity == "design":
+            if informative:
+                candidates.append((f"Đang trau chuốt {short_title} — nhìn đường nét có vẻ tâm huyết lắm đây.", "excited"))
+            candidates.append(("Chỉnh từng pixel một đòi hỏi độ kiên nhẫn cao ghê luôn.", "happy"))
+        elif activity == "reading":
+            if informative:
+                candidates.append((f"Đang đọc {short_title} chăm chú ghê — cứ giữ nhịp thư thả nhé.", "calm"))
+            candidates.append(("Không khí đọc tài liệu yên ắng ghê, mình giữ im lặng bên cạnh nhé.", "calm"))
+        elif activity == "browsing":
             if informative:
                 candidates.extend([
                     (f"Đang khám phá {short_title} — có chi tiết nào hay ho không kể mình nghe với!", "curious"),
@@ -931,7 +1125,7 @@ def _build_contextual_fallback_remark(
                 ("Lướt web tìm cảm hứng à? Coi chừng bị cuốn vào quá nhiều tab nhé.", "curious"),
                 ("Mình ngồi đây canh mép màn hình trong lúc bạn tìm tài liệu.", "calm"),
             ])
-        elif any(tok in app_l for tok in ("alis.files", "alis-files", "org.alis.files", "dolphin", "nautilus", "thunar")):
+        elif activity == "files":
             if informative:
                 candidates.extend([
                     (f"Đang dọn dẹp ở {short_title} à? Cần mình tìm file trùng hay gom thư mục phụ không?", "curious"),
@@ -972,12 +1166,16 @@ def _build_contextual_fallback_remark(
         if not candidates:
             candidates.append(("Mình đang trôi nhẹ ở mép màn hình, cần gì cứ gọi mình nhé!", "happy"))
     else:
+        if upcoming_ev:
+            candidates.append((f"Heads up — \"{upcoming_ev}\" is coming up on your schedule soon.", "curious"))
+        if is_late_night:
+            candidates.append(("Late night flow — stay hydrated and rest your eyes between stretches.", "calm"))
         if pomodoro:
             candidates.extend([
                 (f"{pomodoro} — keeping quiet company at the edge while you ride the groove.", "working"),
                 (f"Steady focus on {pomodoro}; small ripples add up fast.", "happy"),
             ])
-        if any(tok in app_l for tok in ("code", "zed", "nvim", "vim", "antigravity", "cursor", "windsurf", "kate", "emacs", "neovide")):
+        if activity == "coding":
             if informative:
                 candidates.extend([
                     (f"Tinkering inside {short_title} — hope the logic snaps neatly into place.", "working"),
@@ -988,7 +1186,7 @@ def _build_contextual_fallback_remark(
                 ("Smooth coding cadence — I'll keep watch quietly from the edge.", "working"),
                 ("Clean editor flow today; wishing you zero sneaky bugs.", "happy"),
             ])
-        elif any(tok in app_l for tok in ("foot", "kitty", "alacritty", "wezterm", "ghostty", "konsole", "terminal")):
+        elif activity == "terminal":
             if informative:
                 candidates.extend([
                     (f"Terminal humming along on {short_title} — fingers crossed for green output.", "curious"),
@@ -998,7 +1196,7 @@ def _build_contextual_fallback_remark(
                 ("Command-line cruise control — smooth sailing in the shell.", "working"),
                 ("Love the crisp terminal vibe; steady keystrokes from here.", "happy"),
             ])
-        elif any(tok in app_l for tok in ("obsidian", "alis-nexus", "nexus", "logseq", "notion")):
+        elif activity == "notes":
             if informative:
                 candidates.extend([
                     (f"Shaping ideas in {short_title} — fun watching the vault connect.", "happy"),
@@ -1008,7 +1206,36 @@ def _build_contextual_fallback_remark(
                 ("Calm note-taking tide — organizing thoughts at your own rhythm.", "calm"),
                 ("A tidy knowledge graph always feels refreshing.", "happy"),
             ])
-        elif any(tok in app_l for tok in ("firefox", "zen", "chromium", "chrome", "brave", "vivaldi")):
+        elif activity == "messaging":
+            candidates.extend([
+                ("Catching up on messages? I will stay tucked neatly out of your typing box.", "calm"),
+                ("Keeping quiet company by the edge while you chat.", "happy"),
+            ])
+        elif activity == "ai_chat":
+            candidates.extend([
+                ("Brainstorming an idea? Ping me anytime if you want local desktop context checked.", "curious"),
+                ("Two heads think faster than one — fun watching ideas bounce around!", "happy"),
+            ])
+        elif activity == "video_media":
+            if informative:
+                candidates.append((f"Watching {short_title} — enjoy a smooth breather between tasks.", "happy"))
+            candidates.append(("Taking a relaxing media break works wonders for resetting focus.", "calm"))
+        elif activity == "docs_research":
+            if informative:
+                candidates.extend([
+                    (f"Digging into {short_title} — tap me anytime if you want a quick summary.", "curious"),
+                    (f"Carefully reading {short_title} pays off fast once things click.", "working"),
+                ])
+            candidates.append(("One clear doc reference saves ten rounds of trial and error.", "happy"))
+        elif activity == "design":
+            if informative:
+                candidates.append((f"Crafting details in {short_title} — steady eye for clean visuals.", "excited"))
+            candidates.append(("Fine-tuning visual details takes real patience — looking crisp!", "happy"))
+        elif activity == "reading":
+            if informative:
+                candidates.append((f"Reading {short_title} quietly — enjoy an unhurried page-turn.", "calm"))
+            candidates.append(("Peaceful reading session over here — zero interruptions from me.", "calm"))
+        elif activity == "browsing":
             if informative:
                 candidates.extend([
                     (f"Checking out {short_title} — anything surprising catch your eye?", "curious"),
@@ -1018,7 +1245,7 @@ def _build_contextual_fallback_remark(
                 ("Surfing tabs — careful not to drift into a 30-tab rabbit hole!", "curious"),
                 ("Drifting alongside your browsing session whenever you need a hand.", "calm"),
             ])
-        elif any(tok in app_l for tok in ("alis.files", "alis-files", "org.alis.files", "dolphin", "nautilus", "thunar")):
+        elif activity == "files":
             if informative:
                 candidates.extend([
                     (f"Browsing {short_title} — want me to hunt for duplicate files or space hogs?", "curious"),
@@ -1304,11 +1531,14 @@ def generate_mascot_commentary(payload: dict) -> dict:
     tier = "text"
     use_visual = False
     is_opaque = is_opaque_title(app_id, title)
+    activity_meta = classify_workspace_activity(app_id, title, clean_ctx)
+    visual_allowed = bool(visual_opt_in and is_vlm and activity_meta["activity"] != "messaging")
 
     try:
         # When opt-in visualPeekEnabled is ON and a warm VLM is ready, capture ephemeral <=480px JPEG
         # and run vision if the screen visually changed (dHash distance >= 6), or on an opaque title without a cached scene cue.
-        if visual_opt_in and is_vlm:
+        # Private messaging windows are always kept text-only for privacy.
+        if visual_allowed:
             peek_img, captured_vhash = _capture_ephemeral_peek_jpeg_with_hash()
             if peek_img is not None and peek_img.is_file():
                 vis_changed = (not last_visual_hash) or (_dhash_distance(captured_vhash, last_visual_hash) >= 6)
@@ -1325,7 +1555,12 @@ def generate_mascot_commentary(payload: dict) -> dict:
             peek_img = None
         # On unchanged static screens with visual peek enabled, reuse the ephemeral in-memory scene cue without spending vision tokens.
         prompt_ctx = dict(clean_ctx)
-        if not use_visual and visual_opt_in and last_scene_cue:
+        prompt_ctx["activity"] = activity_meta["activity"]
+        if activity_meta["subject"] and activity_meta["subject"] != clean_ctx.get("focusedTitle"):
+            prompt_ctx["subject"] = activity_meta["subject"]
+        if activity_meta["timeBucket"]:
+            prompt_ctx["timeBucket"] = activity_meta["timeBucket"]
+        if not use_visual and visual_allowed and last_scene_cue:
             prompt_ctx["visualScene"] = last_scene_cue
         banned_openings = _extract_banned_openings(recent)
         recent_block = f"\nAvoid echoing any of these recent remarks: {json.dumps(recent[-8:], ensure_ascii=False)}" if recent else ""
@@ -1447,7 +1682,8 @@ def generate_mascot_commentary(payload: dict) -> dict:
         # Reuse the already-extracted scene_cue in text-only mode to avoid spending a second VLM vision pass.
         lang_violation = bool(remark and lang == "en" and _contains_vietnamese_text(remark))
         dup_violation = bool(remark and is_too_similar(remark, recent))
-        if dup_violation or lang_violation:
+        quality_violation = bool(remark and _is_low_quality_remark(remark))
+        if dup_violation or lang_violation or quality_violation:
             alt_angle = _choose_creative_angle(
                 clean_ctx,
                 personality=personality,
@@ -1464,12 +1700,12 @@ def generate_mascot_commentary(payload: dict) -> dict:
                 force_english=lang_violation,
             )
             retry_lang_ok = bool(retry_remark) and not (lang == "en" and _contains_vietnamese_text(retry_remark))
-            if retry_lang_ok and not is_too_similar(retry_remark, recent):
+            if retry_lang_ok and not _is_low_quality_remark(retry_remark) and not is_too_similar(retry_remark, recent):
                 chosen_angle = alt_angle
                 remark, expr = retry_remark, retry_expr
                 scene_cue = retry_scene or scene_cue
             else:
-                reason = "non_english_llm_output" if lang_violation else "duplicate_llm_output"
+                reason = "non_english_llm_output" if lang_violation else ("low_quality_llm_output" if quality_violation else "duplicate_llm_output")
                 return _fallback_or_skip(reason) if allow_fallback else _skipped(reason)
 
         if not remark:
