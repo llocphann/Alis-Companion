@@ -102,10 +102,61 @@ FloatingWindow {
     property bool samplingJump: false
     property real compactW: 0
     property real compactH: 0
+    property real compactContentW: 0
     property real swarmW: 0
     property real swarmH: 0
     property real restoredW: 0
     property string swarmSubTabCheck: ""
+    property int midCloseSamples: 0
+    property int midBothCloseSamples: 0
+    property var closeErrors: []
+
+    function findNamed(item, name) {
+        if (!item) return null
+        if (item.objectName === name) return item
+        const kids = item.data ?? item.children ?? []
+        for (let i = 0; i < kids.length; ++i) {
+            const m = findNamed(kids[i], name)
+            if (m) return m
+        }
+        return null
+    }
+
+    Timer {
+        interval: 25
+        running: win.step === 4 || win.step === 6
+        repeat: true
+        onTriggered: {
+            const p = Number(cloud.swarmExpandProgress)
+            if (p <= 0.05 || p >= 0.95) return
+            const swarm = win.findNamed(cloud, "aquaSwarmRightSidebar")
+            const checkIn = win.findNamed(cloud, "aquaChatCheckInCard")
+            const handle = win.findNamed(cloud, "aquaSwarmSidebarResizeHandle")
+            if (win.step === 4) win.midCloseSamples++
+            else if (win.step === 6) win.midBothCloseSamples++
+            if (!swarm || !swarm.visible) {
+                win.closeErrors.push("Swarm container hidden prematurely mid-close at p=" + p)
+                return
+            }
+            if (!swarm.clip)
+                win.closeErrors.push("Swarm container missing clip=true mid-close")
+            if (swarm.enabled)
+                win.closeErrors.push("Swarm container remained enabled mid-close")
+            if (handle && handle.visible)
+                win.closeErrors.push("Swarm resize handle stayed visible mid-close")
+            if (swarm.x + swarm.width > cloud.width - 11)
+                win.closeErrors.push("Swarm overflowed popup right border: " + (swarm.x + swarm.width) + " > " + (cloud.width - 11))
+            if (checkIn && checkIn.visible) {
+                const bodyRight = checkIn.mapToItem(cloud, 0, 0).x + checkIn.width
+                if (bodyRight > swarm.x + 1)
+                    win.closeErrors.push("Chat body overlapped Swarm mid-close: " + bodyRight + " > " + swarm.x)
+                if (win.step === 4 && win.compactContentW > 0 && Math.abs(checkIn.width - win.compactContentW) > 2.5)
+                    win.closeErrors.push("Floating chat width snapped mid-close: " + checkIn.width + " vs " + win.compactContentW)
+            }
+            if (win.step === 6 && cloud.swarmRightOffset <= 0)
+                win.closeErrors.push("Both-sidebars floating close snapped swarmRightOffset to 0")
+        }
+    }
 
     FrameAnimation {
         running: true
@@ -162,6 +213,8 @@ FloatingWindow {
             } else if (win.step === 2 && win.ticks >= 11) {
                 win.compactW = Math.round(cloud.baseCloudWidth)
                 win.compactH = Math.round(cloud.baseCloudHeight)
+                const ci = win.findNamed(cloud, "aquaChatCheckInCard")
+                win.compactContentW = ci ? Math.round(ci.width) : 0
                 cloud.swarmOpen = true
                 win.step = 3
             } else if (win.step === 3 && win.ticks >= 18) {
@@ -176,20 +229,31 @@ FloatingWindow {
                 }
                 cloud.swarmOpen = false
                 win.step = 4
-            } else if (win.step === 4 && win.ticks >= 25) {
+            } else if (win.step === 4 && cloud.swarmExpandProgress < 0.001 && win.ticks >= 25) {
                 win.restoredW = Math.round(cloud.baseCloudWidth)
+                cloud.sidebarOpen = true
+                cloud.swarmOpen = true
+                win.step = 5
+            } else if (win.step === 5 && cloud.swarmExpandProgress >= 0.99 && win.ticks >= 32) {
+                cloud.swarmOpen = false
+                win.step = 6
+            } else if (win.step === 6 && cloud.swarmExpandProgress < 0.001 && win.ticks >= 39) {
                 console.log("COMP_SILENT_BENCH=" + JSON.stringify({
                     compactW: win.compactW,
                     compactH: win.compactH,
+                    compactContentW: win.compactContentW,
                     swarmW: win.swarmW,
                     swarmH: win.swarmH,
                     restoredW: win.restoredW,
                     swarmSubTabCheck: win.swarmSubTabCheck,
+                    midCloseSamples: win.midCloseSamples,
+                    midBothCloseSamples: win.midBothCloseSamples,
+                    closeErrors: win.closeErrors,
                     jumpFrames: win.jumpDeltas.length,
                     jumpDeltas: win.jumpDeltas
                 }))
                 Qt.quit()
-            } else if (win.ticks > 65) {
+            } else if (win.ticks > 85) {
                 console.error("COMP_SILENT_BENCH_TIMEOUT")
                 Qt.quit()
             }
@@ -236,9 +300,13 @@ FloatingWindow {
         assert res["swarmW"] >= 620 and res["swarmH"] >= 500, f"Popup did not auto-expand on Swarm tab: {res}"
         assert 360 <= res["restoredW"] <= 400, f"Popup did not shrink back on Chat tab: {res}"
         assert res["swarmSubTabCheck"] == "graph", f"AquaSwarmPane tabs did not switch cleanly: {res}"
+        assert not res["closeErrors"], f"Swarm close phase-steal / overlap detected: {res['closeErrors']}"
+        assert res["midCloseSamples"] >= 1, f"Expected mid-close frames sampled, got {res}"
+        assert res["midBothCloseSamples"] >= 1, f"Expected both-sidebars mid-close frames sampled, got {res}"
         print(
             f"COMPANION_JUMP_STUTTER_SILENT_PASS compact={res['compactW']}x{res['compactH']} "
             f"swarmExpanded={res['swarmW']}x{res['swarmH']} restored={res['restoredW']} "
+            f"midClose={res['midCloseSamples']} midBothClose={res['midBothCloseSamples']} "
             f"jumpFrames={res['jumpFrames']}"
         )
     return 0

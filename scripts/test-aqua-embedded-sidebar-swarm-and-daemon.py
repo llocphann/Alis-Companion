@@ -101,6 +101,50 @@ ShellRoot {{
     }}
 
     property int step: 0
+    property int ticks: 0
+    property int wideMidSamples: 0
+    property int narrowMidSamples: 0
+
+    Timer {{
+        id: closeSampler
+        interval: 25
+        repeat: true
+        running: root.step === 82 || root.step === 92
+        onTriggered: {{
+            try {{
+                const cloud = chatView.cloud;
+                if (!cloud) return;
+                const p = Number(cloud.swarmExpandProgress);
+                const swarm = findObj(cloud, "aquaSwarmRightSidebar");
+                const checkIn = findObj(cloud, "aquaChatCheckInCard");
+                const handle = findObj(cloud, "aquaSwarmSidebarResizeHandle");
+                if (root.step === 82 && p > 0.05 && p < 0.95) {{
+                    root.wideMidSamples++;
+                    assert(cloud.swarmRightOffset > 0, "Wide both-sidebars close snapped swarmRightOffset to 0 prematurely");
+                    assert(swarm && swarm.visible, "Swarm container must stay visible while retracting");
+                    assert(swarm.clip === true, "Swarm container must clip during close");
+                    assert(swarm.enabled === false, "Swarm container must disable pointer input while closing");
+                    assert(!handle || !handle.visible, "Swarm resize handle must hide immediately on close");
+                    assert(swarm.width < cloud.swarmSidebarTargetWidth, "Swarm width must shrink smoothly (" + swarm.width + ")");
+                    if (checkIn && checkIn.visible) {{
+                        const bodyRight = checkIn.mapToItem(cloud, 0, 0).x + checkIn.width;
+                        assert(bodyRight <= swarm.x + 1, "Wide mid-close overlap: bodyRight=" + bodyRight + " > swarm.x=" + swarm.x);
+                    }}
+                }} else if (root.step === 92 && p > 0.05 && p < 0.95) {{
+                    root.narrowMidSamples++;
+                    assert(swarm && swarm.visible, "Narrow Swarm must stay visible while sliding shut");
+                    assert(swarm.clip === true && swarm.enabled === false, "Narrow Swarm must clip & disable input on close");
+                    assert(swarm.width < cloud.width - 24, "Narrow Swarm width stayed frozen at full width (" + swarm.width + ")");
+                    assert(swarm.x > 12, "Narrow Swarm x stayed frozen at 12 (" + swarm.x + ")");
+                }}
+            }} catch (err) {{
+                console.error("EMBEDDED_SIDEBAR_SWARM_UI_FAIL: " + err);
+                closeSampler.stop();
+                driver.stop();
+                Qt.quit();
+            }}
+        }}
+    }}
 
     Timer {{
         id: driver
@@ -109,6 +153,9 @@ ShellRoot {{
         running: true
         onTriggered: {{
             try {{
+                root.ticks++;
+                if (root.ticks > 140)
+                    throw new Error("Driver timeout at step " + root.step);
                 const cloud = chatView.cloud;
                 if (!cloud) return;
 
@@ -206,6 +253,18 @@ ShellRoot {{
                 if (root.step === 6) {{
                     assert(cloud.swarmOpen === true && cloud.sidebarOpen === false,
                         "Medium width 560px must keep Swarm and Left Sidebar mutually exclusive");
+                    // Opening Left Sidebar at medium width 560px must immediately close Swarm with ZERO ghost overlap!
+                    findObj(cloud, "aquaChatSidebarToggle").clicked();
+                    root.step = 65;
+                    return;
+                }}
+
+                if (root.step === 65) {{
+                    const swarm = findObj(cloud, "aquaSwarmRightSidebar");
+                    assert(cloud.sidebarOpen === true && cloud.swarmOpen === false,
+                        "Medium 560px toggle failed to switch sidebars");
+                    assert(!cloud.swarmVisualActive, "Medium 560px must suppress swarmVisualActive immediately");
+                    assert(!swarm || !swarm.visible, "Medium 560px Swarm must not ghost behind chat during Left Sidebar open");
 
                     // Wide width 760px: both sidebars may coexist side-by-side without overlapping content!
                     win.width = 760;
@@ -214,12 +273,13 @@ ShellRoot {{
                 }}
 
                 if (root.step === 7) {{
-                    findObj(cloud, "aquaChatSidebarToggle").clicked();
+                    cloud.openSwarm();
                     root.step = 8;
                     return;
                 }}
 
                 if (root.step === 8) {{
+                    if (cloud.swarmExpandProgress < 0.99) return;
                     const sidebar = findObj(cloud, "aquaChatSidebar");
                     const swarm = findObj(cloud, "aquaSwarmRightSidebar");
                     const checkIn = findObj(cloud, "aquaChatCheckInCard");
@@ -235,9 +295,43 @@ ShellRoot {{
                     assert(bodyRight <= swarmLeft + 1, "Center body (" + bodyRight + ") overlaps Swarm sidebar (" + swarmLeft + ")");
                     assert(checkIn.width >= 180, "Center body too narrow: " + checkIn.width);
 
-                    // Min width 320px: check starter chips still don't overflow
+                    // Close Swarm while Left Sidebar stays open at 760px: verify non-overlapping retract!
                     cloud.swarmOpen = false;
+                    root.step = 82;
+                    return;
+                }}
+
+                if (root.step === 82) {{
+                    if (cloud.swarmExpandProgress > 0.001) return;
+                    assert(root.wideMidSamples > 0, "Expected >=1 mid-close sample at 760px side-by-side close");
+                    const swarm = findObj(cloud, "aquaSwarmRightSidebar");
+                    assert(!swarm || !swarm.visible, "Swarm must hide cleanly after 760px close");
+
+                    // Narrow 430px smooth close test (with Left Sidebar closed)
                     cloud.sidebarOpen = false;
+                    win.width = 430;
+                    root.step = 90;
+                    return;
+                }}
+
+                if (root.step === 90) {{
+                    cloud.openSwarm();
+                    root.step = 91;
+                    return;
+                }}
+
+                if (root.step === 91) {{
+                    if (cloud.swarmExpandProgress < 0.99) return;
+                    cloud.swarmOpen = false;
+                    root.step = 92;
+                    return;
+                }}
+
+                if (root.step === 92) {{
+                    if (cloud.swarmExpandProgress > 0.001) return;
+                    assert(root.narrowMidSamples > 0, "Expected >=1 mid-close sample during narrow 430px Swarm close");
+
+                    // Min width 320px: check starter chips still don't overflow
                     win.width = 320;
                     root.step = 9;
                     return;

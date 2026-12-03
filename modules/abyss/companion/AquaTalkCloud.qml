@@ -389,7 +389,7 @@ Item {
     }
     property real swarmExpandProgress: root.swarmOpen ? 1.0 : 0.0
     Behavior on swarmExpandProgress {
-        enabled: root.visible
+        enabled: root.visible && root.editing && !root.pocketOpen && !root.wardrobeOpen && (root.canShowBothSidebarsSideBySide || !root.sidebarOpen)
         NumberAnimation {
             duration: 240
             easing.type: Easing.OutCubic
@@ -426,8 +426,8 @@ Item {
         const baseMax = embeddedMode
             ? Math.max(180, Math.min(360, Math.round(root.effectiveViewportWidth * 0.56)))
             : Math.max(196, Math.min(340, Math.round((outputWidth - 32) * 0.54)));
-        if (root.canShowBothSidebarsSideBySide && (root.swarmOpen || root.swarmExpandProgress > 0.001)) {
-            const swarmReserved = Math.round(root.swarmSidebarTargetWidth * root.swarmExpandProgress) + 10;
+        if (root.canShowBothSidebarsSideBySide && root.swarmVisualActive) {
+            const swarmReserved = root.swarmSlotWidth + root.swarmGap;
             const avail = Math.max(minSidebarWidth, Math.floor(root.effectiveViewportWidth - 24 - root.minChatColumnWidth - 10 - swarmReserved));
             return Math.min(baseMax, avail);
         }
@@ -454,14 +454,24 @@ Item {
         }
         return baseMax;
     }
+    readonly property bool swarmVisualActive: root.editing && !root.pocketOpen && !root.wardrobeOpen
+        && (root.swarmOpen || root.swarmExpandProgress > 0.001)
+        && (root.canShowBothSidebarsSideBySide || !root.sidebarOpen)
+    readonly property real effectiveSwarmProgress: root.swarmVisualActive ? root.swarmExpandProgress : 0.0
     readonly property bool swarmOverlayInNarrowEmbedded: root.embeddedMode && root.effectiveViewportWidth < 540
-    readonly property bool swarmCoversChatBody: root.swarmOverlayInNarrowEmbedded && (root.swarmOpen || (root.swarmExpandProgress > 0.001 && !root.sidebarOpen))
+    readonly property bool swarmCoversChatBody: root.swarmOverlayInNarrowEmbedded && root.swarmVisualActive
     readonly property real swarmSidebarTargetWidth: Math.max(minSwarmSidebarWidth, Math.min(maxSwarmSidebarWidth, customSwarmSidebarWidth))
-    readonly property real swarmSidebarWidth: (root.swarmOpen || root.swarmExpandProgress > 0.001) && root.editing
-        ? (swarmOverlayInNarrowEmbedded ? Math.max(220, root.width - 24) : Math.round(swarmSidebarTargetWidth * Math.max(0.01, root.swarmExpandProgress)))
+    readonly property real swarmSlotWidth: root.swarmVisualActive
+        ? (root.swarmOverlayInNarrowEmbedded
+            ? Math.max(0, Math.round(Math.max(0, root.width - 24) * root.effectiveSwarmProgress))
+            : Math.max(0, Math.round(root.swarmSidebarTargetWidth * root.effectiveSwarmProgress)))
         : 0
-    readonly property real swarmRightOffset: (!swarmOverlayInNarrowEmbedded && root.editing && (root.swarmOpen || (root.swarmExpandProgress > 0.001 && !root.sidebarOpen)))
-        ? (Math.round(swarmSidebarTargetWidth * root.swarmExpandProgress) + 10)
+    readonly property real swarmGap: (!root.swarmOverlayInNarrowEmbedded && root.swarmVisualActive)
+        ? Math.round(10 * root.effectiveSwarmProgress)
+        : 0
+    readonly property real swarmSidebarWidth: root.swarmSlotWidth
+    readonly property real swarmRightOffset: (!root.swarmOverlayInNarrowEmbedded && root.swarmVisualActive)
+        ? (root.swarmSlotWidth + root.swarmGap)
         : 0
     function resizeSwarmSidebarTo(targetWidth): real {
         const clamped = Math.max(minSwarmSidebarWidth, Math.min(maxSwarmSidebarWidth, Math.round(Number(targetWidth) || 320)));
@@ -1501,7 +1511,7 @@ Item {
 
     readonly property real compactPanelWidth: (sidebarOpen && editing) ? Math.min(Math.max(574, outputWidth - 24), Math.max(420, 380 + sidebarOffset)) : (wardrobeOpen ? Math.min(440, Math.max(280, outputWidth - 32)) : Math.min(380, Math.max(240, outputWidth - 32)))
     readonly property real expandedSwarmWidth: Math.min(Math.max(420, outputWidth - 24), Math.round(compactPanelWidth + swarmSidebarTargetWidth + 10))
-    readonly property real baseCloudWidth: embeddedMode ? (parent ? parent.width : outputWidth) : panelMode ? Math.round(compactPanelWidth + (expandedSwarmWidth - compactPanelWidth) * swarmExpandProgress) : Math.min(380, Math.max(220, outputWidth - 32))
+    readonly property real baseCloudWidth: embeddedMode ? (parent ? parent.width : outputWidth) : panelMode ? Math.round(compactPanelWidth + (expandedSwarmWidth - compactPanelWidth) * effectiveSwarmProgress) : Math.min(380, Math.max(220, outputWidth - 32))
     width: embeddedMode ? baseCloudWidth : Math.round(baseCloudWidth * editorScaleFactor)
     focus: visible && (!editing || (!message.activeFocus && !editorTextArea.activeFocus && !root.hasA2uiInputFocus && !root.hasSidebarInputFocus && !root.anySelectableTextFocused))
     function closePopup(): void {
@@ -1653,7 +1663,7 @@ Item {
     readonly property real nonEditingContentHeight: AquaMind.contextOpen ? content.implicitHeight : speechText.implicitHeight + (AquaMind.checkInStage.length > 0 ? content.spacing + 28 : 0) + (mascotActionChipRow.visible ? content.spacing + mascotActionChipRow.height : 0) + mascotHoverActionsHeight
     readonly property real compactPanelHeight: wardrobeOpen ? Math.min(540, Math.max(320, outputHeight - 48)) : Math.min(440, Math.max(280, outputHeight - 48))
     readonly property real expandedSwarmHeight: Math.min(540, Math.max(340, outputHeight - 48))
-    readonly property real baseCloudHeight: embeddedMode ? (parent ? parent.height : outputHeight) : (editing || pocketOpen || wardrobeOpen || swarmOpen || swarmExpandProgress > 0.001) ? Math.round(compactPanelHeight + (expandedSwarmHeight - compactPanelHeight) * swarmExpandProgress) : nonEditingContentHeight + bodyTop + 12
+    readonly property real baseCloudHeight: embeddedMode ? (parent ? parent.height : outputHeight) : (editing || pocketOpen || wardrobeOpen || swarmVisualActive) ? Math.round(compactPanelHeight + (expandedSwarmHeight - compactPanelHeight) * effectiveSwarmProgress) : nonEditingContentHeight + bodyTop + 12
     height: embeddedMode ? baseCloudHeight : Math.round(baseCloudHeight * editorScaleFactor)
     visible: embeddedMode || (allowed && actor && actor.visible && actor.inputReady && (pocketOpen || wardrobeOpen || swarmOpen || AquaMind.text.length > 0 || AquaMind.conversationOpen || AquaMind.contextOpen))
     readonly property real actorVisualScale: (visible && actor) ? Math.max(.1, Number(actor.scale) || 1) : 1
@@ -6830,11 +6840,11 @@ Item {
     Item {
         id: swarmRightResizeHandle
         objectName: "aquaSwarmSidebarResizeHandle"
-        visible: swarmPaneLoader.visible && !root.swarmOverlayInNarrowEmbedded
-        x: swarmPaneLoader.x - 10
-        y: swarmPaneLoader.y
+        visible: swarmPaneContainer.visible && !root.swarmOverlayInNarrowEmbedded && root.swarmOpen && root.effectiveSwarmProgress > 0.95
+        x: swarmPaneContainer.x - 10
+        y: swarmPaneContainer.y
         width: 10
-        height: swarmPaneLoader.height
+        height: swarmPaneContainer.height
         z: 15
         readonly property bool dragging: swarmResizeMouse.pressed
         readonly property bool hovered: swarmResizeMouse.containsMouse
@@ -6871,31 +6881,51 @@ Item {
             onDoubleClicked: root.resizeSwarmSidebarTo(320)
         }
     }
-    Loader {
-        id: swarmPaneLoader
+    Item {
+        id: swarmPaneContainer
         objectName: "aquaSwarmRightSidebar"
-        x: root.swarmOverlayInNarrowEmbedded ? 12 : (parent.width - 12 - root.swarmSidebarTargetWidth)
+        readonly property real fullPaneWidth: root.swarmOverlayInNarrowEmbedded
+            ? Math.max(0, parent.width - 24)
+            : root.swarmSidebarTargetWidth
+        readonly property real maxAvailableSlotWidth: root.swarmOverlayInNarrowEmbedded
+            ? fullPaneWidth
+            : Math.max(0, Math.floor(parent.width - 24 - root.sidebarOffset - 120))
+        readonly property real clippedWidth: root.swarmVisualActive
+            ? Math.max(0, Math.min(maxAvailableSlotWidth, root.swarmSlotWidth))
+            : 0
+        x: Math.round(parent.width - 12 - clippedWidth)
         y: root.bodyTop
         z: 3
-        width: root.swarmOverlayInNarrowEmbedded ? (parent.width - 24) : root.swarmSidebarTargetWidth
+        width: clippedWidth
         height: Math.max(0, parent.height - root.bodyTop - 12 - (root.swarmOverlayInNarrowEmbedded && controlsColumn.visible ? (composer.implicitHeight + content.spacing) : 0))
         clip: true
-        active: root.editing && (root.swarmOpen || (root.swarmExpandProgress > 0.001 && !(root.swarmOverlayInNarrowEmbedded && root.sidebarOpen)))
-        asynchronous: status !== Loader.Ready && (typeof Quickshell === "undefined" || Quickshell.env("QT_QUICK_BACKEND") !== "software")
-        visible: active
-        sourceComponent: Component {
-            AquaSwarmPane {
-                actor: root.actor
-                embeddedMode: root.embeddedMode
-                onCloseRequested: root.swarmOpen = false
-                onPrefillChatRequested: text => {
-                    message.text = text;
-                    Qt.callLater(() => {
-                        if (!root._destroyed && message) {
-                            message.forceActiveFocus();
-                            message.cursorPosition = message.text.length;
-                        }
-                    });
+        visible: swarmPaneLoader.active
+        enabled: root.swarmOpen
+        opacity: Math.max(0.0, Math.min(1.0, root.effectiveSwarmProgress * 1.35))
+
+        Loader {
+            id: swarmPaneLoader
+            x: 0
+            y: 0
+            width: swarmPaneContainer.fullPaneWidth
+            height: swarmPaneContainer.height
+            active: root.swarmVisualActive
+            asynchronous: status !== Loader.Ready && (typeof Quickshell === "undefined" || Quickshell.env("QT_QUICK_BACKEND") !== "software")
+            visible: active
+            sourceComponent: Component {
+                AquaSwarmPane {
+                    actor: root.actor
+                    embeddedMode: root.embeddedMode
+                    onCloseRequested: root.swarmOpen = false
+                    onPrefillChatRequested: text => {
+                        message.text = text;
+                        Qt.callLater(() => {
+                            if (!root._destroyed && message) {
+                                message.forceActiveFocus();
+                                message.cursorPosition = message.text.length;
+                            }
+                        });
+                    }
                 }
             }
         }
