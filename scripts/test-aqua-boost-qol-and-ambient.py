@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """100% silent offscreen regression suite for Companion Boost wave bugs & QOL:
 1. Niri 25.11+ fullscreen detection (_isDesktopFullscreen / _canDisplayAmbientNow / showMascotRemark).
-2. Ambient bubble QOL fixes: click-through hides action chip, dismiss tooltip, top-edge non-overlap,
-   mascotDodgeBtn preserves 'above' preference and hides on top edge, mascotMuteAppBtn binds to
-   the active remark's focusApp and hides when empty.
+2. Ambient 3D occlusion & QOL: screen-door fade over bottom-input windows/pointer, Companion hover
+   reveal & clickability restore, action chip visibility gating, mascotMuteAppBtn focusApp binding,
+   4-edge non-overlap beside Companion, and ambientOcclusionFade toggle disablement.
 3. AquaSwarmPane narrow 264px sub-tab zero-clipping & animationsEnabled guards.
 4. Chatbox keyboard shortcuts: Ctrl+B, Ctrl+F (including async loader pending focus),
    Ctrl+Shift+N (active project), Ctrl+Shift+S.
@@ -38,7 +38,8 @@ def test_source_contracts() -> None:
     cloud = (COMP_ROOT / "modules/abyss/companion/AquaTalkCloud.qml").read_text(encoding="utf-8")
     assert "enabled: Appearance.animationsEnabled && root.visible" in cloud
     assert "enabled: Appearance.animationsEnabled && root.visible && root.editing" in cloud
-    assert "visible: root.isMascotBubble && !AquaMind.ambientBubbleClickThrough && Boolean(AquaMind.lastMascotActionChip && AquaMind.lastMascotActionChip.label)" in cloud
+    assert "visible: root.isMascotBubble && !root.mascotPassThrough && Boolean(AquaMind.lastMascotActionChip && AquaMind.lastMascotActionChip.label)" in cloud
+    assert "AquaOcclusionDither.frag.qsb" in cloud
     assert "property bool _pendingFocusSidebarSearch: false" in cloud
 
     swarm = (COMP_ROOT / "modules/abyss/companion/AquaSwarmPane.qml").read_text(encoding="utf-8")
@@ -148,24 +149,49 @@ ShellRoot {
                     if (CompSvc.AquaMind._isDesktopFullscreen())
                         root.fail("_isDesktopFullscreen() remained true for tiled window");
 
-                    // 2. Ambient bubble QOL fixes
+                    // 2. Ambient bubble 3D occlusion & QOL fixes
                     const shown = CompSvc.AquaMind.showMascotRemark("Compiling!", "happy", { label: "Inspect", prompt: "inspect" }, "kitty");
                     if (!shown) root.fail("showMascotRemark failed after leaving fullscreen");
                     const chipRow = root.findObj(cloud, "aquaMascotActionChipRow");
                     const hoverFooter = root.findObj(cloud, "aquaMascotHoverActions");
                     const muteBtn = root.findObj(cloud, "aquaMascotMuteAppBtn");
-                    const dodgeBtn = root.findObj(cloud, "aquaMascotDodgeBtn");
-                    if (!chipRow || !chipRow.visible) root.fail("Action chip row should be visible when click-through is false");
+                    const dismissBtn = root.findObj(cloud, "aquaMascotDismissBtn");
+                    if (!chipRow || !chipRow.visible) root.fail("Action chip row should be visible on empty/tiled non-input window");
                     if (hoverFooter) hoverFooter.visible = true;
                     if (!muteBtn || !muteBtn.visible || muteBtn.boundApp !== "kitty")
                         root.fail("mascotMuteAppBtn should bind to 'kitty' and be visible");
+                    if (!dismissBtn)
+                        root.fail("mascotDismissBtn missing");
+                    if (root.findObj(cloud, "aquaMascotDodgeBtn"))
+                        root.fail("Retired aquaMascotDodgeBtn should be removed");
+
+                    // Soft 3D occlusion over bottom-input window hides action chip until Companion hover reveals it
+                    NiriService.windows = [{ id: 42, workspace_id: 1, is_focused: true, app_id: "kitty", layout: { window_size: [1200, 700] } }];
+                    NiriService.activeWindow = { app_id: "kitty", title: "zsh" };
+                    if (!cloud.mascotPassThrough || Math.abs(cloud.mascotOcclusionTarget - 0.44) > 0.01)
+                        root.fail("Bottom-input window did not enable soft occlusion & pass-through");
+                    if (chipRow.visible)
+                        root.fail("Action chip row stayed visible during mascotPassThrough");
+                    cloud.actorHoveredOverride = true;
+                    if (cloud.mascotPassThrough || cloud.mascotOcclusionTarget !== 0.0 || !chipRow.visible || !cloud.mascotHoverActionsActive)
+                        root.fail("Companion hover reveal did not restore solidity & chip/actions");
+                    cloud.actorHoveredOverride = false;
+                    NiriService.activeWindow = null;
+
+                    // Disabling ambientOcclusionFade cleanly keeps occlusion at 0 unless always-click-through
+                    Config.setNestedValue("abyss.companionMind.ambientOcclusionFade", false);
+                    NiriService.activeWindow = { app_id: "kitty", title: "zsh" };
+                    if (cloud.mascotOcclusionAvailable || cloud.mascotOcclusionTarget !== 0.0 || cloud.mascotPassThrough)
+                        root.fail("ambientOcclusionFade=false did not disable occlusion");
+                    NiriService.activeWindow = null;
+                    Config.setNestedValue("abyss.companionMind.ambientOcclusionFade", true);
 
                     // AquaMind.dismiss() must also clear _lastMascotFocusApp and lastMascotActionChip
                     CompSvc.AquaMind.dismiss();
                     if (CompSvc.AquaMind._lastMascotFocusApp !== "" || CompSvc.AquaMind.lastMascotActionChip !== null)
                         root.fail("AquaMind.dismiss() leaked stale _lastMascotFocusApp or lastMascotActionChip");
 
-                    // Re-show and test click-through hides action chip row
+                    // Re-show and test always-click-through hides action chip row
                     CompSvc.AquaMind.showMascotRemark("Compiling again!", "happy", { label: "Inspect", prompt: "inspect" }, "kitty");
                     Config.setNestedValue("abyss.companionMind.ambientBubbleClickThrough", true);
                     if (chipRow.visible)
@@ -177,43 +203,28 @@ ShellRoot {
                     if (muteBtn.visible || CompSvc.AquaMind._lastMascotFocusApp !== "")
                         root.fail("mascotMuteAppBtn stayed visible or kept stale focusApp for non-app remark");
 
-                    // Dodge button preserves 'above' preference when toggling back
-                    Config.setNestedValue("abyss.companionMind.ambientBubblePlacement", "above");
-                    cloud.mascotDodgeOverride = "";
-                    dodgeBtn.clicked();
-                    if (cloud.mascotDodgeOverride !== "top")
-                        root.fail("First dodge click did not move to 'top': " + cloud.mascotDodgeOverride);
-                    dodgeBtn.clicked();
-                    if (cloud.mascotDodgeOverride !== "above")
-                        root.fail("Second dodge click lost 'above' preference, got: " + cloud.mascotDodgeOverride);
-                    Config.setNestedValue("abyss.companionMind.ambientBubblePlacement", "smart");
-
-                    // Top edge & top-near left edge non-overlap check (wide & narrow)
+                    // 4-edge natural non-overlap check (wide & narrow)
                     const overlapsActor = () => (
                         cloud.x < cloud.actorVisualLeft + cloud.actorVisualWidth
                         && cloud.x + cloud.width > cloud.actorVisualLeft
                         && cloud.y < cloud.actorVisualBottom
                         && cloud.y + cloud.height > cloud.actorVisualTop
                     );
-                    actor.edge = "top";
-                    actor.x = 420;
-                    actor.y = 14;
-                    cloud.mascotDodgeOverride = "top";
-                    if (dodgeBtn.visible)
-                        root.fail("mascotDodgeBtn should hide when actorEdge === 'top'");
-                    if (overlapsActor())
-                        root.fail("Top-edge ambient bubble overlapped actor in wide mode: cloud=(" + cloud.x + "," + cloud.y + "," + cloud.width + "x" + cloud.height + ")");
-                    cloud.outputWidth = 300;
-                    actor.x = 122;
-                    if (overlapsActor() || cloud.y < cloud.actorVisualBottom)
-                        root.fail("Top-edge ambient bubble overlapped actor in narrow mode: cloudY=" + cloud.y + " actorBottom=" + cloud.actorVisualBottom);
+                    for (const spec of [
+                        { edge: "bottom", x: 420, y: 600, w: 960 },
+                        { edge: "top", x: 420, y: 14, w: 960 },
+                        { edge: "top", x: 122, y: 14, w: 300 },
+                        { edge: "left", x: 12, y: 14, w: 960 },
+                        { edge: "right", x: 890, y: 300, w: 960 }
+                    ]) {
+                        cloud.outputWidth = spec.w;
+                        actor.edge = spec.edge;
+                        actor.x = spec.x;
+                        actor.y = spec.y;
+                        if (overlapsActor())
+                            root.fail("Ambient bubble overlapped actor on " + JSON.stringify(spec) + " cloud=(" + cloud.x + "," + cloud.y + "," + cloud.width + "x" + cloud.height + ")");
+                    }
                     cloud.outputWidth = 960;
-                    actor.edge = "left";
-                    actor.x = 12;
-                    actor.y = 14;
-                    cloud.mascotDodgeOverride = "top";
-                    if (overlapsActor())
-                        root.fail("Left-edge top-dodged ambient bubble overlapped actor near top corner: cloud=(" + cloud.x + "," + cloud.y + ")");
                     actor.edge = "bottom";
                     actor.x = 420;
                     actor.y = 600;

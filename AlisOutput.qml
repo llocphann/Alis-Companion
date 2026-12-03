@@ -581,6 +581,8 @@ Item {
                 root.companionPointerFresh=true
                 companionPointerExpiry.restart()
                 companionCuriosity.pointerMoved(root.companionPointerX,root.companionPointerY)
+                if (!root._pointInsideCompanion(point.scenePosition))
+                    talkCloud.notifyOcclusionPointer(root.companionPointerX,root.companionPointerY)
             }
             onHoveredChanged: if (!hovered) companionPointerExpiry.restart()
         }
@@ -838,6 +840,7 @@ Item {
         outputWidth:host.width;outputHeight:host.height
         topSafeInset: Math.max(14, Number(host?.paintInsets?.top ?? 0) + 10)
         bottomSafeInset: Math.max(14, Number(host?.paintInsets?.bottom ?? 0) + 10)
+        desktopHasWindows: Boolean(host?.desktopHasApps || NiriService.activeWindow)
         allowed:root.companionHostActive && session.companionInteractive
         onControlsVisibleChanged: if (controlsVisible) {
             companionCuriosity.interrupt()
@@ -1121,6 +1124,19 @@ Item {
     readonly property int pocketMidY: root.pocketSensorActive ? Math.max(0, Math.round(root.pocketCenterY - pocketMidRadius)) : 0
     readonly property int pocketMidW: root.pocketSensorActive ? Math.max(0, Math.min(host.width - pocketMidX, Math.round(root.pocketCenterX + pocketMidRadius) - pocketMidX)) : 0
     readonly property int pocketMidH: root.pocketSensorActive ? Math.max(0, Math.min(host.height - pocketMidY, Math.round(root.pocketCenterY + pocketMidRadius) - pocketMidY)) : 0
+    readonly property bool talkOcclusionSensorActive: root.companionHostActive && talkCloud.visible && talkCloud.mascotOcclusionAvailable && !talkCloud.mascotRevealPinned
+    readonly property int talkSensorInnerX: talkOcclusionSensorActive ? Math.max(0, Math.round(talkCloud.x - 4)) : 0
+    readonly property int talkSensorInnerY: talkOcclusionSensorActive ? Math.max(0, Math.round(talkCloud.y - 4)) : 0
+    readonly property int talkSensorInnerRight: talkOcclusionSensorActive ? Math.min(host.width, Math.round(talkCloud.x + talkCloud.width + 4)) : 0
+    readonly property int talkSensorInnerBottom: talkOcclusionSensorActive ? Math.min(host.height, Math.round(talkCloud.y + talkCloud.height + 4)) : 0
+    readonly property int talkSensorInnerW: Math.max(0, talkSensorInnerRight - talkSensorInnerX)
+    readonly property int talkSensorInnerH: Math.max(0, talkSensorInnerBottom - talkSensorInnerY)
+    readonly property int talkSensorOuterX: talkOcclusionSensorActive ? Math.max(0, Math.round(talkCloud.x - 18)) : 0
+    readonly property int talkSensorOuterY: talkOcclusionSensorActive ? Math.max(0, Math.round(talkCloud.y - 18)) : 0
+    readonly property int talkSensorOuterRight: talkOcclusionSensorActive ? Math.min(host.width, Math.round(talkCloud.x + talkCloud.width + 18)) : 0
+    readonly property int talkSensorOuterBottom: talkOcclusionSensorActive ? Math.min(host.height, Math.round(talkCloud.y + talkCloud.height + 18)) : 0
+    readonly property int talkSensorOuterW: Math.max(0, talkSensorOuterRight - talkSensorOuterX)
+    readonly property int talkSensorOuterH: Math.max(0, talkSensorOuterBottom - talkSensorOuterY)
     // Observe Aqua's surrounding water on all four painted rims. The
     // interior desktop retains its existing pass-through/input owners.
     readonly property Region companionRimInputMask: Region {
@@ -1137,6 +1153,14 @@ Item {
         Region { x:root.pocketMidX; y:root.pocketMidY+root.pocketMidH-2; width:root.pocketSensorActive ? root.pocketMidW : 0; height:2 }
         Region { x:root.pocketMidX; y:root.pocketMidY; width:2; height:root.pocketSensorActive ? root.pocketMidH : 0 }
         Region { x:root.pocketMidX+root.pocketMidW-2; y:root.pocketMidY; width:2; height:root.pocketSensorActive ? root.pocketMidH : 0 }
+        Region { x:root.talkSensorInnerX; y:root.talkSensorInnerY; width:(root.talkOcclusionSensorActive && root.talkSensorInnerH >= 2) ? root.talkSensorInnerW : 0; height:2 }
+        Region { x:root.talkSensorInnerX; y:Math.max(root.talkSensorInnerY, root.talkSensorInnerBottom - 2); width:(root.talkOcclusionSensorActive && root.talkSensorInnerH >= 2) ? root.talkSensorInnerW : 0; height:2 }
+        Region { x:root.talkSensorInnerX; y:root.talkSensorInnerY; width:2; height:(root.talkOcclusionSensorActive && root.talkSensorInnerW >= 2) ? root.talkSensorInnerH : 0 }
+        Region { x:Math.max(root.talkSensorInnerX, root.talkSensorInnerRight - 2); y:root.talkSensorInnerY; width:2; height:(root.talkOcclusionSensorActive && root.talkSensorInnerW >= 2) ? root.talkSensorInnerH : 0 }
+        Region { x:root.talkSensorOuterX; y:root.talkSensorOuterY; width:(root.talkOcclusionSensorActive && root.talkSensorOuterH >= 2) ? root.talkSensorOuterW : 0; height:2 }
+        Region { x:root.talkSensorOuterX; y:Math.max(root.talkSensorOuterY, root.talkSensorOuterBottom - 2); width:(root.talkOcclusionSensorActive && root.talkSensorOuterH >= 2) ? root.talkSensorOuterW : 0; height:2 }
+        Region { x:root.talkSensorOuterX; y:root.talkSensorOuterY; width:2; height:(root.talkOcclusionSensorActive && root.talkSensorOuterW >= 2) ? root.talkSensorOuterH : 0 }
+        Region { x:Math.max(root.talkSensorOuterX, root.talkSensorOuterRight - 2); y:root.talkSensorOuterY; width:2; height:(root.talkOcclusionSensorActive && root.talkSensorOuterW >= 2) ? root.talkSensorOuterH : 0 }
         Region { x:0; y:0; width:(root.companionRimInputActive && (AquaMind.contextOpen || (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen))) ? host.width : 0; height:(root.companionRimInputActive && (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen || AquaMind.contextOpen)) ? host.height : 0 }
     }
 
@@ -1163,7 +1187,7 @@ Item {
     readonly property Item pocketPaneItem: talkCloud.visible ? talkCloud.pocketPaneItem : null
     readonly property bool talkCloudHovered: Boolean(talkCloud.visible && talkCloud.cloudHovered)
     readonly property bool pocketPaneHovered: Boolean(pocketPaneItem && pocketPaneItem.visible && talkCloud.pocketPaneHovered)
-    readonly property bool talkInputPassThrough: Boolean(talkCloud.isMascotBubble && AquaMind.ambientBubbleClickThrough)
+    readonly property bool talkInputPassThrough: Boolean(talkCloud.mascotPassThrough)
     readonly property int talkMaskStep: companionMotionQuantize ? 16 : 1
     readonly property int talkMaskPad: companionMotionQuantize ? 12 : 0
     readonly property int talkMaskX: (talkCloud.visible && !root.talkInputPassThrough)

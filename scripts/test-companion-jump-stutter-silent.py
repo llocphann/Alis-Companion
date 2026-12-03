@@ -112,7 +112,11 @@ FloatingWindow {
     property int midLeftCloseSamples: 0
     property real mascotCompactW: 0
     property real mascotSideY: 0
-    property real mascotTopDodgeY: 0
+    property real mascotBottomInputY: 0
+    property real mascotOccStart: -1
+    property real mascotOccSoft: -1
+    property real mascotOccDeep: -1
+    property real mascotOccReveal: -1
     property var closeErrors: []
 
     function findNamed(item, name) {
@@ -272,14 +276,23 @@ FloatingWindow {
                 win.step = 8
             } else if (win.step === 8) {
                 win.mascotCompactW = Math.round(cloud.width)
-                cloud.mascotDodgeOverride = "side"
+                win.mascotSideY = Math.round(cloud.y)
+                win.mascotOccStart = Number(cloud.mascotOcclusionTarget)
+                NiriService.activeWindow = { app_id: "kitty", title: "zsh" }
                 win.step = 85
             } else if (win.step === 85) {
-                win.mascotSideY = Math.round(cloud.y)
-                cloud.mascotDodgeOverride = "top"
+                win.mascotBottomInputY = Math.round(cloud.y)
+                win.mascotOccSoft = Number(cloud.mascotOcclusionTarget)
+                cloud.notifyOcclusionPointer(cloud.x + 2, cloud.y + 2)
+                win.step = 86
+            } else if (win.step === 86) {
+                win.mascotOccDeep = Number(cloud.mascotOcclusionTarget)
+                cloud.actorHoveredOverride = true
                 win.step = 9
             } else if (win.step === 9) {
-                win.mascotTopDodgeY = Math.round(cloud.y)
+                win.mascotOccReveal = Number(cloud.mascotOcclusionTarget)
+                cloud.actorHoveredOverride = false
+                NiriService.activeWindow = null
                 AquaMind.dismissMascotRemark()
                 console.log("COMP_SILENT_BENCH=" + JSON.stringify({
                     compactW: win.compactW,
@@ -294,7 +307,11 @@ FloatingWindow {
                     midLeftCloseSamples: win.midLeftCloseSamples,
                     mascotCompactW: win.mascotCompactW,
                     mascotSideY: win.mascotSideY,
-                    mascotTopDodgeY: win.mascotTopDodgeY,
+                    mascotBottomInputY: win.mascotBottomInputY,
+                    mascotOccStart: win.mascotOccStart,
+                    mascotOccSoft: win.mascotOccSoft,
+                    mascotOccDeep: win.mascotOccDeep,
+                    mascotOccReveal: win.mascotOccReveal,
                     closeErrors: win.closeErrors,
                     jumpFrames: win.jumpDeltas.length,
                     jumpDeltas: win.jumpDeltas
@@ -352,14 +369,18 @@ FloatingWindow {
         assert res["midBothCloseSamples"] >= 1, f"Expected both-sidebars mid-close frames sampled, got {res}"
         assert res["midLeftCloseSamples"] >= 1, f"Expected floating Left Sidebar mid-close frames sampled, got {res}"
         assert 200 <= res["mascotCompactW"] <= 336, f"Ambient mascot pill did not shrink-wrap cleanly: {res}"
-        assert res["mascotTopDodgeY"] <= 40 and res["mascotSideY"] > res["mascotTopDodgeY"] + 200, (
-            f"Ambient placement side ({res['mascotSideY']}) vs top-dodge ({res['mascotTopDodgeY']}) invalid: {res}"
+        assert res["mascotSideY"] > 400 and res["mascotBottomInputY"] == res["mascotSideY"], (
+            f"Ambient bubble did not stay anchored beside Companion without teleporting: {res}"
+        )
+        assert abs(res["mascotOccStart"] - 0.0) < 0.01 and abs(res["mascotOccSoft"] - 0.44) < 0.01 and abs(res["mascotOccDeep"] - 0.86) < 0.01 and abs(res["mascotOccReveal"] - 0.0) < 0.01, (
+            f"Unexpected 3D occlusion transition targets: {res}"
         )
         print(
             f"COMPANION_JUMP_STUTTER_SILENT_PASS compact={res['compactW']}x{res['compactH']} "
             f"swarmExpanded={res['swarmW']}x{res['swarmH']} restored={res['restoredW']} "
             f"midClose={res['midCloseSamples']} midBothClose={res['midBothCloseSamples']} "
             f"midLeftClose={res['midLeftCloseSamples']} mascotW={res['mascotCompactW']} "
+            f"occ={res['mascotOccStart']}->{res['mascotOccSoft']}->{res['mascotOccDeep']}->{res['mascotOccReveal']} "
             f"jumpFrames={res['jumpFrames']}"
         )
     return 0

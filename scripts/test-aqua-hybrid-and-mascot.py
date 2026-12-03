@@ -367,6 +367,16 @@ def _test_offscreen_qml_load(tmp_dir: Path) -> None:
         sys.path.insert(0, str(ALIS_ROOT / "scripts"))
     from native_test_session import private_wayland
 
+    frag_path = ROOT / "modules" / "abyss" / "companion" / "AquaOcclusionDither.frag"
+    qsb_out_path = ROOT / "modules" / "abyss" / "companion" / "AquaOcclusionDither.frag.qsb"
+    assert frag_path.is_file() and qsb_out_path.is_file(), "Missing AquaOcclusionDither shader files"
+    qsb_bin = Path("/usr/lib/qt6/bin/qsb")
+    if qsb_bin.exists():
+        rebuilt = tmp_dir / "AquaOcclusionDither.check.frag.qsb"
+        qres = subprocess.run([str(qsb_bin), "--qt6", "-o", str(rebuilt), str(frag_path)], capture_output=True, text=True)
+        assert qres.returncode == 0, f"qsb compile failed: {qres.stderr}"
+        assert rebuilt.read_bytes() == qsb_out_path.read_bytes(), "AquaOcclusionDither.frag.qsb is stale vs .frag"
+
     shell_dir = tmp_dir / "shell"
     shell_dir.mkdir(exist_ok=True)
     for name in ("modules", "services", "scripts", "defaults", "translations", "assets", "sdata", "qmldir", "optional"):
@@ -383,6 +393,7 @@ def _test_offscreen_qml_load(tmp_dir: Path) -> None:
     qml = '''
 import QtQuick
 import Quickshell
+import qs.services
 import qs.modules.common
 import "comp_root/services" as CompSvc
 import "comp_root/modules/abyss/companion" as CompMod
@@ -403,38 +414,57 @@ ShellRoot {
         return null;
     }
     Window {
-        visible: false
+        visible: true
         width: 460
         height: 520
-        CompMod.AbyssCompanion { id: actor; reveal: 1; x: 200; y: 420; edge: "bottom" }
+        CompMod.AbyssCompanion { id: actor; reveal: 1; motionEnabled: false; x: 200; y: 420; edge: "bottom" }
         CompMod.AquaTalkCloud { id: cloud; actor: actor; allowed: true; outputWidth: 1280; outputHeight: 720 }
         CompCfg.CompanionConfig { id: cfg; width: 460; height: 420 }
     }
     Timer {
         interval: 40; running: true; repeat: true
         onTriggered: {
-            if (!Config.ready) {
-                if (++root.ticks > 120) root.fail("Config ready timeout");
+            if (!Config.ready || !actor.inputReady) {
+                if (++root.ticks > 120) root.fail("Config/actor ready timeout");
                 return;
             }
             if (CompSvc.AquaMind.ambientVisualPeek !== false) root.fail("ambientVisualPeek must default false");
+            if (CompSvc.AquaMind.ambientOcclusionFade !== true) root.fail("ambientOcclusionFade must default true");
             if (CompSvc.AquaMind.ambientBubbleClickThrough !== false) root.fail("ambientBubbleClickThrough must default false");
             if (CompSvc.AquaMind.ambientBubblePlacement !== "smart") root.fail("ambientBubblePlacement must default smart");
+            Config.setNestedValue("abyss.companionMind.ambientBubblePlacement", "top");
+            if (CompSvc.AquaMind.ambientBubblePlacement !== "smart") root.fail("Legacy 'top' placement did not normalize to 'smart'");
+            Config.setNestedValue("abyss.companionMind.ambientBubblePlacement", "smart");
             if (!cloud.isBottomInputWindow("discord", "#general - Discord")) root.fail("discord not detected as bottom-input");
             if (!cloud.isBottomInputWindow("zen", "Messenger — Zen Browser")) root.fail("browser Messenger not detected as bottom-input");
             if (cloud.isBottomInputWindow("zen", "Wikipedia - Arch Linux")) root.fail("plain article falsely tagged as bottom-input");
-            if (!root.findObj(cloud, "aquaMascotDodgeBtn") || !root.findObj(cloud, "aquaMascotMuteAppBtn"))
-                root.fail("Missing ambient QOL dodge or mute-app hover buttons");
+            if (root.findObj(cloud, "aquaMascotDodgeBtn")) root.fail("Retired aquaMascotDodgeBtn still exists");
+            if (!root.findObj(cloud, "aquaMascotMuteAppBtn"))
+                root.fail("Missing ambient QOL mute-app hover button");
             const prevLen = CompSvc.AquaMind.history.length;
-            const shown = CompSvc.AquaMind.showMascotRemark("Compiling cleanly!", "curious");
+            const shown = CompSvc.AquaMind.showMascotRemark("Compiling cleanly!", "curious", null, "kitty");
             if (!shown || CompSvc.AquaMind.source !== "mascot" || CompSvc.AquaMind.text !== "Compiling cleanly!")
                 root.fail("showMascotRemark failed");
             if (!cloud.isMascotBubble || cloud.mascotBubbleWidth > 336 || cloud.mascotBubbleWidth < 200)
                 root.fail("Invalid mascot bubble width: " + cloud.mascotBubbleWidth);
-            cloud.mascotDodgeOverride = "top";
-            if (!cloud.mascotDodgedToTop) root.fail("mascotDodgeOverride='top' failed");
-            cloud.mascotDodgeOverride = "side";
-            if (cloud.mascotDodgedToTop || cloud.mascotHorizontalSideX < 0) root.fail("mascotDodgeOverride='side' failed");
+            if (!cloud.mascotSidePlaced || cloud.y < 200)
+                root.fail("Bubble did not stay naturally beside Companion: side=" + cloud.mascotSidePlaced + " y=" + cloud.y);
+            NiriService.activeWindow = { app_id: "kitty", title: "nvim" };
+            if (!cloud.activeWindowHasBottomInput || Math.abs(cloud.mascotOcclusionTarget - 0.44) > 0.01 || !cloud.mascotPassThrough)
+                root.fail("Bottom-input window did not trigger soft 3D occlusion & pass-through: target=" + cloud.mascotOcclusionTarget);
+            if (!cloud.mascotSidePlaced || cloud.y < 200)
+                root.fail("Bottom-input bubble teleported away from Companion: y=" + cloud.y);
+            cloud.notifyOcclusionPointer(cloud.x + 2, cloud.y + 2);
+            if (!cloud.mascotPointerOccluded || Math.abs(cloud.mascotOcclusionTarget - 0.86) > 0.01 || !cloud.mascotPassThrough)
+                root.fail("Pointer approach did not trigger deep 0.86 occlusion");
+            cloud.notifyOcclusionPointer(cloud.x + 10, cloud.y - 40);
+            if (cloud.mascotPointerOccluded || Math.abs(cloud.mascotOcclusionTarget - 0.44) > 0.01)
+                root.fail("Pointer exit did not restore soft occlusion");
+            cloud.actorHoveredOverride = true;
+            if (!cloud.mascotRevealPinned || cloud.mascotOcclusionTarget !== 0.0 || cloud.mascotPassThrough || !cloud.mascotHoverActionsActive)
+                root.fail("Hovering Companion did not solidify & enable interactions: pinned=" + cloud.mascotRevealPinned + " target=" + cloud.mascotOcclusionTarget);
+            cloud.actorHoveredOverride = false;
+            NiriService.activeWindow = null;
             if (CompSvc.AquaMind.history.length !== prevLen)
                 root.fail("showMascotRemark polluted history");
             CompSvc.AquaMind.dismissMascotRemark();

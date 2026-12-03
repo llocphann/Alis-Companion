@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 import Quickshell
 import Quickshell.Wayland
 import qs.services
@@ -23,14 +24,19 @@ Item {
     property real outputHeight: 680
     property real topSafeInset: 14
     property real bottomSafeInset: 14
-    property string mascotDodgeOverride: "" // "" | "top" | "side" | "above"
+    property bool desktopHasWindows: false
+    property bool actorHoveredOverride: false
+    readonly property bool actorCurrentlyHovered: Boolean(root.actor && root.actor.hovered) || root.actorHoveredOverride
+    property bool mascotPointerOccluded: false
+    property bool mascotRevealPinned: false
+    property real _lastOcclusionDist: -1
+    property double _lastOcclusionTripMs: 0
+    property bool mascotDitherShaderError: false
     property bool _pendingFocusSidebarSearch: false
     property bool allowed: false
     property bool sidebarOpen: false
     property bool embeddedMode: false
     readonly property bool isMascotBubble: !root.embeddedMode && !root.editing && !AquaMind.contextOpen && !root.pocketOpen && !root.wardrobeOpen && AquaMind.source === "mascot" && AquaMind.text.length > 0
-    onIsMascotBubbleChanged: if (!isMascotBubble)
-        root.mascotDodgeOverride = ""
     function isBottomInputWindow(appId, title): bool {
         const a = String(appId ?? "").trim().toLowerCase();
         const t = String(title ?? "").trim().toLowerCase();
@@ -52,8 +58,108 @@ Item {
         return root.isBottomInputWindow(app, title);
     }
     readonly property string actorEdge: String(actor?.edge ?? "bottom")
-    readonly property string mascotEffectivePlacement: root.mascotDodgeOverride.length > 0 ? root.mascotDodgeOverride : AquaMind.ambientBubblePlacement
-    readonly property bool mascotDodgedToTop: root.isMascotBubble && (root.mascotEffectivePlacement === "top" || (root.mascotEffectivePlacement === "smart" && root.actorEdge === "bottom" && root.activeWindowHasBottomInput))
+    readonly property bool mascotOcclusionAvailable: root.isMascotBubble && AquaMind.ambientOcclusionFade && (root.desktopHasWindows || root.activeWindowHasBottomInput || AquaMind.ambientBubbleClickThrough)
+    readonly property real mascotOcclusionTarget: {
+        if (!root.isMascotBubble || root.mascotRevealPinned)
+            return 0.0;
+        if (root.mascotOcclusionAvailable && root.mascotPointerOccluded)
+            return 0.86;
+        if ((root.mascotOcclusionAvailable && root.activeWindowHasBottomInput) || AquaMind.ambientBubbleClickThrough)
+            return 0.44;
+        return 0.0;
+    }
+    property real mascotOcclusionProgress: root.mascotOcclusionTarget
+    Behavior on mascotOcclusionProgress {
+        enabled: Appearance.animationsEnabled && root.visible
+        NumberAnimation {
+            duration: 180
+            easing.type: Easing.OutCubic
+        }
+    }
+    readonly property bool mascotPassThrough: root.isMascotBubble && !root.mascotRevealPinned && (AquaMind.ambientBubbleClickThrough || (root.mascotOcclusionAvailable && (root.activeWindowHasBottomInput || root.mascotPointerOccluded)))
+    readonly property bool mascotDitherShaderActive: root.isMascotBubble && root.mascotOcclusionProgress > 0.01 && Appearance.effectsEnabled && !root.mascotDitherShaderError && GraphicsInfo.api !== GraphicsInfo.Software && AbyssRenderPolicy.aquaQuality !== "performance"
+    Timer {
+        id: mascotRevealReleaseTimer
+        interval: 650
+        repeat: false
+        onTriggered: if (!root.actorCurrentlyHovered && !root.cloudHovered)
+            root.mascotRevealPinned = false
+    }
+    Timer {
+        id: mascotOcclusionSafetyTimer
+        interval: 4500
+        repeat: false
+        onTriggered: {
+            root.mascotPointerOccluded = false;
+            root._lastOcclusionDist = -1;
+        }
+    }
+    function _syncMascotExpiryPause(): void {
+        if (!root.editing && AquaMind.source === "mascot")
+            AquaMind.pauseMascotExpiry(root.mascotRevealPinned || (!root.mascotPassThrough && root.cloudHovered));
+    }
+    function notifyOcclusionPointer(sceneX, sceneY): void {
+        if (!root.visible || !root.mascotOcclusionAvailable || root.mascotRevealPinned || root.actorCurrentlyHovered)
+            return;
+        if (root.actor) {
+            const al = root.actorVisualLeft - 4;
+            const ar = root.actorVisualLeft + root.actorVisualWidth + 4;
+            const at = root.actorVisualTop - 4;
+            const ab = root.actorVisualBottom + 4;
+            if (sceneX >= al && sceneX <= ar && sceneY >= at && sceneY <= ab)
+                return;
+        }
+        const cx = Math.max(root.x, Math.min(sceneX, root.x + root.width));
+        const cy = Math.max(root.y, Math.min(sceneY, root.y + root.height));
+        const dist = Math.hypot(sceneX - cx, sceneY - cy);
+        const now = Date.now();
+        if (dist <= 8) {
+            root.mascotPointerOccluded = true;
+            root._lastOcclusionDist = dist;
+            root._lastOcclusionTripMs = now;
+            mascotOcclusionSafetyTimer.restart();
+        } else if (dist <= 24) {
+            if (!root.mascotPointerOccluded) {
+                root.mascotPointerOccluded = true;
+                root._lastOcclusionDist = dist;
+                root._lastOcclusionTripMs = now;
+                mascotOcclusionSafetyTimer.restart();
+            } else if ((now - root._lastOcclusionTripMs) >= 220 && (root._lastOcclusionDist < 0 || dist > root._lastOcclusionDist + 2.5)) {
+                root.mascotPointerOccluded = false;
+                root._lastOcclusionDist = -1;
+                mascotOcclusionSafetyTimer.stop();
+            } else {
+                root._lastOcclusionDist = dist;
+            }
+        } else {
+            if (root.mascotPointerOccluded) {
+                root.mascotPointerOccluded = false;
+                mascotOcclusionSafetyTimer.stop();
+            }
+            root._lastOcclusionDist = -1;
+        }
+    }
+    onActorCurrentlyHoveredChanged: {
+        if (root.isMascotBubble && root.actorCurrentlyHovered) {
+            root.mascotRevealPinned = true;
+            root.mascotPointerOccluded = false;
+            mascotRevealReleaseTimer.stop();
+            mascotOcclusionSafetyTimer.stop();
+        } else if (root.mascotRevealPinned && !root.cloudHovered) {
+            mascotRevealReleaseTimer.interval = 650;
+            mascotRevealReleaseTimer.restart();
+        }
+    }
+    onMascotRevealPinnedChanged: root._syncMascotExpiryPause()
+    onIsMascotBubbleChanged: {
+        if (!isMascotBubble) {
+            root.mascotPointerOccluded = false;
+            root.mascotRevealPinned = false;
+            root._lastOcclusionDist = -1;
+            mascotRevealReleaseTimer.stop();
+            mascotOcclusionSafetyTimer.stop();
+        }
+    }
     readonly property alias inputField: message
     readonly property bool hasSidebarInputFocus: chatSidebarLoader.active && Boolean(chatSidebarLoader.item?.hasActiveInputFocus)
     property bool wantsKeyboardFocus: false
@@ -83,7 +189,7 @@ Item {
             if (active && root.visible && !root.embeddedMode) {
                 if (!root.editing && AquaMind.source === "mascot") {
                     if ((mascotActionChipRow.visible && mascotActionChipBtn.hovered)
-                            || (mascotHoverActions.visible && (mascotReplyBtn.hovered || mascotDodgeBtn.hovered || mascotMuteAppBtn.hovered || mascotDismissBtn.hovered)))
+                            || (mascotHoverActions.visible && (mascotReplyBtn.hovered || mascotMuteAppBtn.hovered || mascotDismissBtn.hovered)))
                         return;
                     AquaMind.dismissMascotRemark();
                     return;
@@ -100,8 +206,24 @@ Item {
         id: talkCloudHover
         blocking: false
     }
-    onCloudHoveredChanged: if (!root.editing && AquaMind.source === "mascot")
-        AquaMind.pauseMascotExpiry(cloudHovered)
+    onCloudHoveredChanged: {
+        if (root.isMascotBubble) {
+            if (root.cloudHovered) {
+                if (root.mascotRevealPinned) {
+                    mascotRevealReleaseTimer.stop();
+                } else if (root.mascotOcclusionAvailable) {
+                    root.mascotPointerOccluded = true;
+                    root._lastOcclusionDist = 0;
+                    root._lastOcclusionTripMs = Date.now();
+                    mascotOcclusionSafetyTimer.restart();
+                }
+            } else if (root.mascotRevealPinned && !root.actorCurrentlyHovered) {
+                mascotRevealReleaseTimer.interval = 450;
+                mascotRevealReleaseTimer.restart();
+            }
+        }
+        root._syncMascotExpiryPause();
+    }
     onHasSidebarInputFocusChanged: if (hasSidebarInputFocus)
         root.wantsKeyboardFocus = true
     onHasSwarmInputFocusChanged: if (hasSwarmInputFocus)
@@ -1817,6 +1939,16 @@ Item {
     }
     Connections {
         target: AquaMind
+        function onTextChanged(): void {
+            if (root.isMascotBubble && AquaMind.text.length > 0) {
+                root.mascotPointerOccluded = false;
+                root._lastOcclusionDist = -1;
+                mascotOcclusionSafetyTimer.stop();
+                if (!root.actorCurrentlyHovered)
+                    root.mascotRevealPinned = false;
+                root._syncMascotExpiryPause();
+            }
+        }
         function onContextOpenChanged(): void {
             if (AquaMind.contextOpen) {
                 root.wardrobeOpen = false;
@@ -1850,7 +1982,7 @@ Item {
             }
         }
     }
-    readonly property bool mascotHoverActionsActive: !root.editing && !AquaMind.contextOpen && AquaMind.source === "mascot" && root.cloudHovered && AquaMind.text.length > 0 && !AquaMind.ambientBubbleClickThrough
+    readonly property bool mascotHoverActionsActive: root.isMascotBubble && !root.mascotPassThrough && (root.cloudHovered || root.mascotRevealPinned)
     property real mascotHoverActionsProgress: mascotHoverActionsActive ? 1.0 : 0.0
     Behavior on mascotHoverActionsProgress {
         enabled: Appearance.animationsEnabled && root.visible
@@ -1860,19 +1992,30 @@ Item {
         }
     }
     readonly property real mascotHoverActionsHeight: Math.round((content.spacing + 28) * mascotHoverActionsProgress)
-    readonly property real nonEditingContentHeight: AquaMind.contextOpen ? content.implicitHeight : (mascotTopDodgeTag.visible ? (mascotTopDodgeTag.height + 4) : 0) + speechText.implicitHeight + (AquaMind.checkInStage.length > 0 ? content.spacing + 28 : 0) + (mascotActionChipRow.visible ? content.spacing + mascotActionChipRow.height : 0) + mascotHoverActionsHeight
+    readonly property real nonEditingContentHeight: AquaMind.contextOpen ? content.implicitHeight : speechText.implicitHeight + (AquaMind.checkInStage.length > 0 ? content.spacing + 28 : 0) + (mascotActionChipRow.visible ? content.spacing + mascotActionChipRow.height : 0) + mascotHoverActionsHeight
     readonly property real compactPanelHeight: wardrobeOpen ? Math.min(540, Math.max(320, outputHeight - 48)) : Math.min(440, Math.max(280, outputHeight - 48))
     readonly property real expandedSwarmHeight: Math.min(540, Math.max(340, outputHeight - 48))
     readonly property real baseCloudHeight: embeddedMode ? (parent ? parent.height : outputHeight) : (editing || pocketOpen || wardrobeOpen || swarmVisualActive) ? Math.round(compactPanelHeight + (expandedSwarmHeight - compactPanelHeight) * effectiveSwarmProgress) : nonEditingContentHeight + bodyTop + 12
     height: embeddedMode ? baseCloudHeight : Math.round(baseCloudHeight * editorScaleFactor)
     visible: embeddedMode || (allowed && actor && actor.visible && actor.inputReady && (pocketOpen || wardrobeOpen || swarmOpen || AquaMind.text.length > 0 || AquaMind.conversationOpen || AquaMind.contextOpen))
-    opacity: (root.isMascotBubble && AquaMind.ambientBubbleClickThrough) ? 0.84 : 1.0
+    opacity: root.mascotDitherShaderActive ? 1.0 : (root.isMascotBubble ? Math.max(0.14, 1.0 - root.mascotOcclusionProgress * 0.82) : 1.0)
     Behavior on opacity {
         enabled: Appearance.animationsEnabled && root.visible
         NumberAnimation {
             duration: 150
             easing.type: Easing.OutCubic
         }
+    }
+    layer.enabled: root.mascotDitherShaderActive
+    layer.smooth: true
+    layer.effect: ShaderEffect {
+        property var source
+        property vector2d bubbleSize: Qt.vector2d(Math.max(1, root.width), Math.max(1, root.height))
+        property real occlusion: root.mascotOcclusionProgress
+        property real cellPx: 2.0
+        fragmentShader: Qt.resolvedUrl("AquaOcclusionDither.frag.qsb")
+        onStatusChanged: if (status === ShaderEffect.Error)
+            root.mascotDitherShaderError = true
     }
     readonly property real actorVisualScale: (visible && actor) ? Math.max(.1, Number(actor.scale) || 1) : 1
     readonly property real actorVisualWidth: (visible && actor) ? actor.width * actorVisualScale : 0
@@ -1909,35 +2052,22 @@ Item {
         }
         return -1;
     }
-    readonly property bool mascotSideEligible: root.isMascotBubble && !root.mascotDodgedToTop && (root.mascotEffectivePlacement === "side" || root.mascotEffectivePlacement === "smart")
+    readonly property bool mascotSideEligible: root.isMascotBubble && AquaMind.ambientBubblePlacement !== "above"
     readonly property real mascotHorizontalSideX: root.mascotSideEligible ? root.mascotBesideActorX : -1
     readonly property bool mascotSidePlaced: root.mascotSideEligible && root.mascotHorizontalSideX >= 0
-    readonly property bool mascotTopDodgeBesideActor: root.mascotDodgedToTop
-        && root.mascotBesideActorX >= 0
-        && (root.actorEdge === "top"
-            || ((root.actorEdge === "left" || root.actorEdge === "right")
-                && root.actorVisualTop < root.topSafeInset + root.height + root.anchorGap))
-    x: embeddedMode ? 0 : (visible ? (
-        root.mascotSidePlaced
-            ? root.mascotHorizontalSideX
-            : (root.mascotTopDodgeBesideActor
-                ? root.mascotBesideActorX
-                : Math.max(12, Math.min(outputWidth - width - 12, actorCenterX - width / 2)))
-    ) : 0)
+    x: embeddedMode ? 0 : (visible ? (root.mascotSidePlaced ? root.mascotHorizontalSideX : Math.max(12, Math.min(outputWidth - width - 12, actorCenterX - width / 2))) : 0)
     y: embeddedMode ? 0 : (visible ? (
-        root.mascotDodgedToTop
-            ? (root.actorEdge === "top"
-                ? (root.mascotTopDodgeBesideActor
+        root.mascotSidePlaced
+            ? (root.actorEdge === "bottom"
+                ? Math.max(root.topSafeInset, Math.min(outputHeight - height - root.bottomSafeInset, actorVisualBottom - height))
+                : (root.actorEdge === "top"
                     ? Math.max(root.topSafeInset, Math.min(outputHeight - height - root.bottomSafeInset, actorVisualTop))
-                    : Math.min(outputHeight - height - 12, actorVisualBottom + anchorGap))
-                : Math.max(12, Math.min(outputHeight - height - 12, root.topSafeInset)))
-            : (root.mascotSidePlaced
-                ? (root.actorEdge === "bottom"
-                    ? Math.max(root.topSafeInset, Math.min(outputHeight - height - root.bottomSafeInset, actorVisualBottom - height))
-                    : (root.actorEdge === "top"
-                        ? Math.max(root.topSafeInset, Math.min(outputHeight - height - root.bottomSafeInset, actorVisualTop))
-                        : Math.max(root.topSafeInset, Math.min(outputHeight - height - root.bottomSafeInset, actorCenterY - height / 2))))
-                : (actorVisualTop - height - anchorGap >= 12 ? actorVisualTop - height - anchorGap : Math.min(outputHeight - height - 12, actorVisualBottom + anchorGap)))
+                    : Math.max(root.topSafeInset, Math.min(outputHeight - height - root.bottomSafeInset, actorCenterY - height / 2))))
+            : ((root.isMascotBubble && root.actorEdge === "top")
+                ? Math.min(outputHeight - height - root.bottomSafeInset, actorVisualBottom + anchorGap)
+                : (actorVisualTop - height - anchorGap >= (root.isMascotBubble ? root.topSafeInset : 12)
+                    ? actorVisualTop - height - anchorGap
+                    : Math.min(outputHeight - height - (root.isMascotBubble ? root.bottomSafeInset : 12), actorVisualBottom + anchorGap)))
     ) : 0)
     z: 240
     function containsScenePoint(point): bool {
@@ -1951,6 +2081,7 @@ Item {
         anchors.fill: parent
         anchors.margins: -3
         radius: root.edgeRadius + 3
+        opacity: root.isMascotBubble ? Math.max(0.0, 1.0 - root.mascotOcclusionProgress * 1.45) : 1.0
         color: AbyssStyle.glow
         border.width: 3
         border.color: AbyssStyle.shadow
@@ -2553,43 +2684,13 @@ Item {
                 font.weight: Font.DemiBold
             }
         }
-        Row {
-            id: mascotTopDodgeTag
-            objectName: "aquaMascotTopDodgeTag"
-            visible: root.mascotDodgedToTop && root.actorEdge !== "top"
-            x: 0
-            y: 0
-            width: content.width
-            height: visible ? 16 : 0
-            spacing: 5
-            Rectangle {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 6
-                height: 6
-                radius: 3
-                color: AbyssStyle.accent
-            }
-            StyledText {
-                anchors.verticalCenter: parent.verticalCenter
-                text: String(Cast.METADATA[Cast.normalize(root.actor?.character ?? "aqua")]?.name ?? "Companion")
-                font.pixelSize: Appearance.font.pixelSize.smallest - 1
-                font.weight: Font.DemiBold
-                color: AbyssStyle.accent
-            }
-            StyledText {
-                anchors.verticalCenter: parent.verticalCenter
-                text: "· Ambient"
-                font.pixelSize: Appearance.font.pixelSize.smallest - 1
-                color: AbyssStyle.textColorMuted
-            }
-        }
         StyledText {
             id: speechText
             objectName: "aquaSpeechText"
             readonly property string displaySpeech: root.compactBubbleSource(String(AquaMind.text ?? ""))
             readonly property bool useRichSpeech: root.containsMarkdownSyntax(displaySpeech)
             x: 0
-            y: todayContextHeader.visible ? (todayContextHeader.height + content.spacing) : (mascotTopDodgeTag.visible ? (mascotTopDodgeTag.height + 4) : 0)
+            y: todayContextHeader.visible ? (todayContextHeader.height + content.spacing) : 0
             width: content.width
             Layout.fillWidth: true
             visible: !root.editing
@@ -2648,35 +2749,6 @@ Item {
                     }
                 }
                 RippleButton {
-                    id: mascotDodgeBtn
-                    objectName: "aquaMascotDodgeBtn"
-                    visible: root.actorEdge !== "top"
-                    width: 22; height: 22
-                    implicitWidth: 22; implicitHeight: 22
-                    padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
-                    buttonRadius: 11
-                    colBackground: root.colBoxLayer
-                    colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.22)
-                    onClicked: {
-                        if (root.mascotDodgedToTop) {
-                            const pref = AquaMind.ambientBubblePlacement;
-                            root.mascotDodgeOverride = (pref === "above") ? "above" : "side";
-                        } else {
-                            root.mascotDodgeOverride = "top";
-                        }
-                    }
-                    StyledToolTip {
-                        extraVisibleCondition: mascotDodgeBtn.buttonHovered
-                        text: root.mascotDodgedToTop ? Translation.tr("Move bubble to edge") : Translation.tr("Move bubble to top")
-                    }
-                    contentItem: MaterialSymbol {
-                        anchors.centerIn: parent
-                        text: root.mascotDodgedToTop ? "vertical_align_bottom" : "vertical_align_top"
-                        iconSize: 13
-                        color: Appearance.colors.colSubtext
-                    }
-                }
-                RippleButton {
                     id: mascotMuteAppBtn
                     objectName: "aquaMascotMuteAppBtn"
                     readonly property string boundApp: String(AquaMind._lastMascotFocusApp ?? "").trim()
@@ -2722,7 +2794,7 @@ Item {
         Row {
             id: mascotActionChipRow
             objectName: "aquaMascotActionChipRow"
-            visible: root.isMascotBubble && !AquaMind.ambientBubbleClickThrough && Boolean(AquaMind.lastMascotActionChip && AquaMind.lastMascotActionChip.label)
+            visible: root.isMascotBubble && !root.mascotPassThrough && Boolean(AquaMind.lastMascotActionChip && AquaMind.lastMascotActionChip.label)
             x: 0
             y: speechText.y + speechText.implicitHeight + content.spacing
             width: content.width

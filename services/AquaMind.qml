@@ -916,8 +916,11 @@ Singleton {
     readonly property bool ambientVisualPeek: options.ambientVisualPeek === true
     readonly property string ambientBubblePlacement: {
         const raw = String(options.ambientBubblePlacement ?? "smart").trim().toLowerCase();
-        return (raw === "smart" || raw === "side" || raw === "top" || raw === "above") ? raw : "smart";
+        if (raw === "top")
+            return "smart";
+        return (raw === "smart" || raw === "side" || raw === "above") ? raw : "smart";
     }
+    readonly property bool ambientOcclusionFade: options.ambientOcclusionFade !== false
     readonly property bool ambientBubbleClickThrough: options.ambientBubbleClickThrough === true
     property var recentMascotComments: []
     property var recentMascotAngles: []

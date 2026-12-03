@@ -938,10 +938,19 @@ ContentPage {
                         }
 
                         CompactToggle {
+                            objectName: "companionAmbientOcclusion"
+                            buttonIcon: "blur_on"
+                            text: "3D occlusion fade"
+                            tooltipText: "Softly screen-door dissolve ambient bubbles over app inputs and cursor, clicking straight through; hover Companion to reveal clearly and interact."
+                            checked: AquaMind.ambientOcclusionFade
+                            onToggledByUser: checked => Config.setNestedValue("abyss.companionMind.ambientOcclusionFade", checked)
+                        }
+
+                        CompactToggle {
                             objectName: "companionAmbientClickThrough"
                             buttonIcon: "touch_app"
-                            text: "Click-through ambient bubble"
-                            tooltipText: "Let clicks and typing pass straight through floating ambient mascot remarks with soft translucency."
+                            text: "Always click-through"
+                            tooltipText: "Keep ambient remarks click-through everywhere, even over empty desktop."
                             checked: AquaMind.ambientBubbleClickThrough
                             onToggledByUser: checked => Config.setNestedValue("abyss.companionMind.ambientBubbleClickThrough", checked)
                         }
@@ -1321,13 +1330,12 @@ ContentPage {
                         InlineChoice {
                             objectName: "aquaAmbientBubblePlacementChoice"
                             Layout.preferredWidth: 1
-                            label: "Ambient placement"
-                            description: "Keep floating remarks clear of active app inputs"
+                            label: "Ambient anchor"
+                            description: "Anchor floating remarks cleanly beside or above Companion"
                             comboMinWidth: 132
                             options: [
-                                { displayName: "Smart dodge", value: "smart" },
+                                { displayName: "Beside mascot (auto)", value: "smart" },
                                 { displayName: "Beside mascot", value: "side" },
-                                { displayName: "Top edge", value: "top" },
                                 { displayName: "Above mascot", value: "above" }
                             ]
                             currentValue: AquaMind.ambientBubblePlacement
