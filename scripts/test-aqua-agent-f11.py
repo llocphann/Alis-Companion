@@ -3425,13 +3425,16 @@ if len(sys.argv) > 1 and sys.argv[1] == "info":
                 emit=False,
             )
             assert s_state["swarmId"] and len(s_state["members"]) == 3
+            assert len(s_state["board"]) == 1, f"Expected 1 consolidated coordinator kickoff brief, got {s_state['board']}"
+            assert len(s_state["board"][0].get("assignments") or []) == 2, s_state["board"][0]
+            assert "@researcher-1" in s_state["board"][0]["text"] and "@verifier-1" in s_state["board"][0]["text"]
             s_state = swarm_store.record_worker_completion(
                 s_state,
                 "researcher-1",
                 {"summary": "Memory check complete.", "toolCount": 2, "elapsedMs": 120},
                 emit=False,
             )
-            assert len(s_state["board"]) >= 3 and len(s_state["graph"]["nodes"]) == 3
+            assert len(s_state["board"]) == 2 and len(s_state["graph"]["nodes"]) == 3
         finally:
             if old_xdg_state is None:
                 os.environ.pop("XDG_STATE_HOME", None)

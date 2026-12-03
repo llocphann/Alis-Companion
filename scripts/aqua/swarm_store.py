@@ -96,6 +96,158 @@ def extract_mentions(text: str) -> list[str]:
     return found
 
 
+_ROLE_DEFAULT_TASK_PREFIX: dict[str, str] = {
+    "researcher": "Inspect context, files, and diagnostics for",
+    "planner": "Design execution steps and trade-offs for",
+    "coder": "Prepare concrete code changes for",
+    "executor": "Execute workspace and desktop actions for",
+    "verifier": "Audit worker outputs, regressions, and completion criteria for",
+}
+
+_LEGACY_ASSIGNMENT_RE = re.compile(
+    r"^@([a-zA-Z0-9_-]+)\s+\[([^\]]+)\]\s+Assignment:\s*(.+)$",
+    re.DOTALL,
+)
+
+
+def _strip_inline_md(text: str) -> str:
+    cleaned = re.sub(r"\*\*([\s\S]+?)\*\*", r"\1", str(text or ""))
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _format_kickoff_brief_text(
+    clean_goal: str,
+    pinned_model: str,
+    assignments: list[dict],
+    execution_mode: str = "serial",
+) -> str:
+    mode_label = (
+        "parallel layer execution"
+        if str(execution_mode or "").strip().lower() == "parallel"
+        else "sequential VRAM-safe execution"
+    )
+    count = len(assignments)
+    worker_word = "worker" if count == 1 else "workers"
+    header = (
+        f"Mission: {clean_goal}\n"
+        f"Model: {pinned_model} · {count} {worker_word} ({mode_label})"
+    )
+    if not assignments:
+        return header
+    lines = [f"• @{a['id']} ({a['title']}): {a['task']}" for a in assignments]
+    return header + "\nAssignments:\n" + "\n".join(lines)
+
+
+def _consolidate_legacy_kickoff_briefs(
+    board: list[dict],
+    members: list[dict],
+    fallback_model: str = "",
+) -> list[dict]:
+    """Fold legacy 1+N consecutive coordinator kickoff brief cards into one idempotent card."""
+    if len(board) < 2:
+        return board
+    member_map = {str(m.get("id") or ""): m for m in members if isinstance(m, dict)}
+    out: list[dict] = []
+    i = 0
+    total = len(board)
+    while i < total:
+        post = board[i]
+        if (
+            isinstance(post, dict)
+            and str(post.get("sender") or "") == "coordinator"
+            and str(post.get("kind") or "") == "brief"
+            and (
+                str(post.get("text") or "").lstrip().startswith("@all Mission started:")
+                or str(post.get("text") or "").lstrip().startswith("Mission:")
+            )
+        ):
+            j = i + 1
+            folded_assignments: list[dict] = []
+            existing_asgn = post.get("assignments")
+            if isinstance(existing_asgn, list):
+                folded_assignments.extend(a for a in existing_asgn if isinstance(a, dict))
+            seen_ids = {str(a.get("id") or "") for a in folded_assignments}
+            merged_mentions = list(post.get("mentions") or []) if isinstance(post.get("mentions"), list) else []
+
+            while j < total:
+                nxt = board[j]
+                if not (
+                    isinstance(nxt, dict)
+                    and str(nxt.get("sender") or "") == "coordinator"
+                    and str(nxt.get("kind") or "") == "brief"
+                ):
+                    break
+                m = _LEGACY_ASSIGNMENT_RE.match(str(nxt.get("text") or "").strip())
+                if not m:
+                    break
+                wid = m.group(1).strip()
+                title = m.group(2).strip()
+                task = m.group(3).strip()
+                if wid and wid not in seen_ids:
+                    mem = member_map.get(wid) or {}
+                    role_guess = str(mem.get("role") or re.sub(r"-\d+$", "", wid)).lower()
+                    if role_guess not in ROLE_META:
+                        role_guess = "researcher"
+                    meta = ROLE_META[role_guess]
+                    folded_assignments.append(
+                        {
+                            "id": wid,
+                            "role": role_guess,
+                            "title": title or str(mem.get("title") or meta["title"]),
+                            "icon": str(mem.get("icon") or meta["icon"]),
+                            "task": task,
+                        }
+                    )
+                    seen_ids.add(wid)
+                for mn in (nxt.get("mentions") if isinstance(nxt.get("mentions"), list) else [wid]):
+                    m_low = str(mn or "").lower()[:32]
+                    if m_low and m_low not in merged_mentions:
+                        merged_mentions.append(m_low)
+                j += 1
+
+            if j > i + 1:
+                raw_lines = [ln.strip() for ln in str(post.get("text") or "").splitlines() if ln.strip()]
+                model_idx = -1
+                for idx_ln, ln in enumerate(raw_lines):
+                    if re.match(r"^(?:Pinned\s+model|Model)\s*:", ln, flags=re.IGNORECASE):
+                        model_idx = idx_ln
+                        break
+                goal_parts = raw_lines[:model_idx] if model_idx > 0 else (raw_lines[:1] if raw_lines else [])
+                goal_raw = " ".join(goal_parts)
+                goal_raw = re.sub(r"^@all\s+Mission\s+started:\s*", "", goal_raw, flags=re.IGNORECASE)
+                goal_raw = re.sub(r"^Mission:\s*", "", goal_raw, flags=re.IGNORECASE)
+                clean_goal = re.sub(r"\s+", " ", _strip_inline_md(goal_raw)).strip() or "Swarm mission"
+                model_line = raw_lines[model_idx] if model_idx >= 0 else ""
+                m_mod = re.search(
+                    r"(?:Pinned\s+model|Model)\s*:\s*`?([^`\n(·]+)`?",
+                    model_line,
+                    flags=re.IGNORECASE,
+                )
+                pinned_model = (
+                    _strip_inline_md(m_mod.group(1)).strip()
+                    if m_mod and _strip_inline_md(m_mod.group(1)).strip()
+                    else (str(fallback_model or "").strip() or "local-pinned")
+                )
+                exec_mode = "parallel" if "parallel" in model_line.lower() else "serial"
+                merged_post = dict(post)
+                merged_post["mentions"] = merged_mentions[:16]
+                merged_post["assignments"] = folded_assignments
+                merged_post["text"] = _format_kickoff_brief_text(
+                    clean_goal,
+                    pinned_model,
+                    folded_assignments,
+                    execution_mode=exec_mode,
+                )[:2400]
+                out.append(merged_post)
+                i = j
+                continue
+
+        out.append(post)
+        i += 1
+    return out
+
+
 def _make_member(
     member_id: str,
     role: str,
@@ -118,7 +270,7 @@ def _make_member(
         "icon": meta["icon"],
         "layer": int(meta["layer"]),
         "readOnly": bool(meta["readOnly"]),
-        "status": status if status in ("waiting", "working", "done", "stopped") else "waiting",
+        "status": status if status in ("waiting", "working", "done", "stopped", "error") else "waiting",
         "model": str(model or "local-pinned")[:120],
         "task": str(task or "")[:360],
         "summary": str(summary or "")[:480],
@@ -137,6 +289,10 @@ def _rebuild_graph(state: dict) -> dict:
         lyr = max(0, min(3, int(m.get("layer", ROLE_META.get(str(m.get("role")), ROLE_META["researcher"])["layer"]))))
         layer_Buckets.setdefault(lyr, []).append(m)
 
+    occupied_layers = [lyr for lyr in sorted(layer_Buckets.keys()) if layer_Buckets[lyr]]
+    tier_map = {lyr: idx for idx, lyr in enumerate(occupied_layers)}
+    tier_count = max(1, len(occupied_layers))
+
     nodes: list[dict] = []
     for lyr in sorted(layer_Buckets.keys()):
         bucket = layer_Buckets[lyr]
@@ -150,6 +306,8 @@ def _rebuild_graph(state: dict) -> dict:
                     "title": str(m.get("title") or "Worker"),
                     "icon": str(m.get("icon") or "smart_toy"),
                     "layer": lyr,
+                    "tier": tier_map.get(lyr, 0),
+                    "tierCount": tier_count,
                     "slot": slot,
                     "layerCount": total_in_layer,
                     "status": str(m.get("status") or "waiting"),
@@ -178,8 +336,17 @@ def _rebuild_graph(state: dict) -> dict:
         eid = f"{src_id}->{dst_id}"
         if any(e["id"] == eid for e in edges):
             return
-        active = dst["status"] == "working" or (kind == "reports" and src["status"] == "working")
-        completed = src["status"] == "done" and dst["status"] == "done"
+        src_st = str(src.get("status") or "waiting")
+        dst_st = str(dst.get("status") or "waiting")
+        if kind == "delegates":
+            active = dst_st == "working"
+            completed = dst_st == "done"
+        elif kind == "reports":
+            active = src_st == "working" or (src_st == "done" and dst_st == "working")
+            completed = src_st == "done" and dst_st == "done"
+        else:
+            active = dst_st == "working" and src_st in ("done", "working")
+            completed = src_st == "done" and dst_st == "done"
         edges.append(
             {
                 "id": eid,
@@ -197,10 +364,6 @@ def _rebuild_graph(state: dict) -> dict:
         first_wave = layer1 if layer1 else (layer2 if layer2 else layer3)
         for w in first_wave:
             _add_edge("coordinator", w["id"], "delegates", "brief")
-        if not layer1 and layer2 and layer3:
-            for w2 in layer2:
-                for w3 in layer3:
-                    _add_edge(w2["id"], w3["id"], "verifies", "verify")
 
     if layer1 and layer2:
         for w1 in layer1:
@@ -285,6 +448,11 @@ def _normalize_loaded_state(data: dict, now_ms: int | None = None) -> dict:
             max_seq = max(max_seq, int(m.get("seq") or 0))
         except (TypeError, ValueError):
             pass
+    data["board"] = _consolidate_legacy_kickoff_briefs(
+        data["board"],
+        data["members"],
+        fallback_model=str(data.get("model") or ""),
+    )
     data["nextSeq"] = max(1, cur_next, max_seq + 1)
     data["graph"] = _rebuild_graph(data)
     return data
@@ -392,6 +560,7 @@ def _append_board_post(
     text: str,
     kind: str = "finding",
     mentions: list[str] | None = None,
+    assignments: list[dict] | None = None,
     now_ms: int | None = None,
 ) -> dict:
     ts = _now_ms(now_ms)
@@ -415,10 +584,12 @@ def _append_board_post(
         "senderTitle": sender_title,
         "role": role,
         "kind": kind if kind in ("brief", "finding", "verdict", "synthesis", "user", "status") else "finding",
-        "mentions": [str(x).lower()[:32] for x in parsed_mentions[:8]],
+        "mentions": [str(x).lower()[:32] for x in parsed_mentions[:16]],
         "text": clean_text,
         "timestampMs": ts,
     }
+    if isinstance(assignments, list) and assignments:
+        msg["assignments"] = [a for a in assignments if isinstance(a, dict)]
     state.setdefault("board", []).append(msg)
     if sender_obj is not None:
         sender_obj["lastSeq"] = seq
@@ -437,43 +608,44 @@ def next_worker_id(state: dict, role: str) -> str:
 def build_default_swarm_roster(goal: str, subtasks: list[dict], model: str = "") -> list[dict]:
     """Ensure a balanced Coordinator + multi-specialist worker roster for /swarm."""
     pinned_model = str(model or "local-pinned")[:120]
+    clean_goal = str(goal or "").strip()
     roster: list[dict] = [
         _make_member(
             "coordinator",
             "coordinator",
-            task=f"Coordinate swarm mission and synthesize findings for: {goal[:200]}",
+            task=f"Coordinate swarm mission and synthesize findings for: {clean_goal[:200]}",
             status="working",
             model=pinned_model,
-            summary="Partitioning goal and posting briefs onto the board...",
+            summary="Partitioning goal and posting brief onto the board...",
         )
     ]
     raw_specs = list(subtasks or [])
     if len(raw_specs) < 2:
-        folded = goal.lower()
+        folded = clean_goal.lower()
         is_code = bool(re.search(r"\b(code|bug|fix|refactor|qml|python|rust|test|git|script|build)\b", folded))
         raw_specs = [
             {
                 "role": "researcher",
-                "task": f"Inspect context, files, and constraints for: {goal[:220]}",
+                "task": f"Inspect context, files, and constraints for: {clean_goal[:220]}",
             },
             {
                 "role": "coder" if is_code else "planner",
                 "task": (
-                    f"Formulate concrete code/implementation changes for: {goal[:220]}"
+                    f"Formulate concrete code/implementation changes for: {clean_goal[:220]}"
                     if is_code
-                    else f"Design structured execution steps and trade-offs for: {goal[:220]}"
+                    else f"Design structured execution steps and trade-offs for: {clean_goal[:220]}"
                 ),
             },
             {
                 "role": "verifier",
-                "task": f"Verify edge cases, safety gates, and regressions for: {goal[:220]}",
+                "task": f"Verify edge cases, safety gates, and regressions for: {clean_goal[:220]}",
             },
         ]
     elif not any(str(s.get("role")) == "verifier" for s in raw_specs) and len(raw_specs) < 4:
         raw_specs.append(
             {
                 "role": "verifier",
-                "task": f"Audit worker outputs, regressions, and completion criteria for: {goal[:220]}",
+                "task": f"Audit worker outputs, regressions, and completion criteria for: {clean_goal[:220]}",
             }
         )
 
@@ -484,11 +656,17 @@ def build_default_swarm_roster(goal: str, subtasks: list[dict], model: str = "")
             r = "researcher"
         role_counts[r] = role_counts.get(r, 0) + 1
         wid = f"{r}-{role_counts[r]}"
+        raw_task = str(spec.get("task") or "").strip()
+        if not raw_task or (clean_goal and raw_task.lower() == clean_goal.lower()):
+            prefix = _ROLE_DEFAULT_TASK_PREFIX.get(r, "Execute assigned slice for")
+            effective_task = f"{prefix}: {clean_goal[:220]}" if clean_goal else prefix
+        else:
+            effective_task = raw_task
         roster.append(
             _make_member(
                 wid,
                 r,
-                task=str(spec.get("task") or goal)[:360],
+                task=effective_task[:360],
                 status="waiting",
                 model=pinned_model,
                 summary="Queued on shared board",
@@ -502,6 +680,7 @@ def start_swarm_mission(
     subtasks: list[dict],
     *,
     model: str = "",
+    execution_mode: str = "serial",
     now_ms: int | None = None,
     emit: bool = True,
 ) -> dict:
@@ -522,26 +701,27 @@ def start_swarm_mission(
         "members": members,
         "board": [],
     }
-    worker_mentions = [m["id"] for m in members if m["id"] != "coordinator"]
+    assignments = [
+        {
+            "id": w["id"],
+            "role": w["role"],
+            "title": w["title"],
+            "icon": w["icon"],
+            "task": w["task"],
+        }
+        for w in members
+        if w["id"] != "coordinator"
+    ]
+    worker_mentions = [a["id"] for a in assignments]
     _append_board_post(
         state,
         sender="coordinator",
         kind="brief",
         mentions=["all"] + worker_mentions,
-        text=f"@all Mission started: **{clean_goal}**\nPinned model: `{pinned_model}` (sequential VRAM-safe execution across {len(worker_mentions)} workers).",
+        assignments=assignments,
+        text=_format_kickoff_brief_text(clean_goal, pinned_model, assignments, execution_mode=execution_mode),
         now_ms=ts,
     )
-    for w in members:
-        if w["id"] == "coordinator":
-            continue
-        _append_board_post(
-            state,
-            sender="coordinator",
-            kind="brief",
-            mentions=[w["id"]],
-            text=f"@{w['id']} [{w['title']}] Assignment: {w['task']}",
-            now_ms=ts,
-        )
     return save_state(state, emit=emit, now_ms=ts)
 
 

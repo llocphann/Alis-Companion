@@ -5489,10 +5489,16 @@ def run_swarm_mission(
     swarm_opts["forceSubagents"] = True
     scale = assess_task_scale_for_subagents(clean_goal, swarm_opts)
     pinned_model = str(options.get("model") or options.get("routedModel") or "local-pinned").strip()
+    route_meta = options.get("modelRoute") if isinstance(options.get("modelRoute"), dict) else {}
+    ep_val = str(options.get("endpoint") or route_meta.get("selectedEndpoint") or "").strip()
+    prov_val = str(options.get("provider") or route_meta.get("provider") or "").strip()
+    is_local_swarm = _is_local_swarm_endpoint(ep_val, prov_val, options)
+
     state = swarm_store.start_swarm_mission(
         clean_goal,
         scale.get("subtasks") or [],
         model=pinned_model,
+        execution_mode="serial" if is_local_swarm else "parallel",
         now_ms=now_ms,
         emit=True,
     )
@@ -5500,11 +5506,6 @@ def run_swarm_mission(
     total_w = max(1, len(workers))
     accumulated_hints: list[str] = []
     worker_bullets: list[str] = []
-
-    route_meta = options.get("modelRoute") if isinstance(options.get("modelRoute"), dict) else {}
-    ep_val = str(options.get("endpoint") or route_meta.get("selectedEndpoint") or "").strip()
-    prov_val = str(options.get("provider") or route_meta.get("provider") or "").strip()
-    is_local_swarm = _is_local_swarm_endpoint(ep_val, prov_val, options)
 
     state_lock = threading.Lock()
     layer_buckets: dict[int, list[tuple[int, dict]]] = {}
