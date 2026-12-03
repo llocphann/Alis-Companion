@@ -137,7 +137,8 @@ Window {
                 Ai.modelList=Object.keys(Ai.models);Ai.currentModelId="tiny:local"
                 settings.activeSection="ai"
                 Config.setNestedValues({"abyss.companionMind.proactive":"manual",
-                    "abyss.companionMind.model":"tiny:local","abyss.companionMind.obsidianEnabled":false})
+                    "abyss.companionMind.model":"tiny:local","abyss.companionMind.obsidianEnabled":false,
+                    "integrations.alisIntergration.nexus":false})
                 wait(80)
                 const cadences=AquaMind.proactiveProfiles
                 check(AquaMind.proactive==="manual" && !AquaMind.proactiveIdleEnabled
@@ -309,7 +310,8 @@ Window {
                 Ai.modelList=Object.keys(Ai.models);Ai.currentModelId="tiny:local"
                 AquaMind.dismiss()
                 const testVault=Quickshell.env("AQUA_TEST_VAULT")
-                Config.setNestedValues({"abyss.companionMind.obsidianEnabled":true,"todo.obsidian.vaultPath":testVault})
+                Config.setNestedValues({"abyss.companionMind.obsidianEnabled":true,"todo.obsidian.vaultPath":testVault,
+                    "integrations.alisIntergration.nexus":false})
                 wait(40)
                 check(!AquaMind.obsidianEnabled && AquaMind.payload("check_in").vault===""
                     && !root.named(settings,"aquaConnectObsidian") && !root.named(cloud,"aquaChatOpenJournal"),
@@ -1391,21 +1393,21 @@ Window {
                 const origM3Primary = Appearance.m3colors.m3primary
                 const origM3Tertiary = Appearance.m3colors.m3tertiary
                 const origDarkMode = Appearance.m3colors.darkmode
-                const origWaveTopR = voiceWaveBar15.topStopColor.r
+                const origWaveTopR = voiceWaveBar15.color.r
                 Appearance.m3colors.m3primary = "#ff785a"
                 wait(15)
                 check(Qt.colorEqual(voiceStage.voiceAccentColor, Appearance.colors.colPrimary)
-                    && Qt.colorEqual(voiceOrbCoreCircle.coreTopColor, Appearance.colors.colPrimary)
+                    && Qt.colorEqual(voiceOrbCoreCircle.color, Appearance.colors.colPrimary)
                     && Qt.colorEqual(voiceStatusDot.color, Appearance.colors.colPrimary)
                     && Qt.colorEqual(voiceDoneBtn.colBackground, Appearance.colors.colPrimary)
                     && !Qt.colorEqual(voiceControl.colBackgroundToggled, Appearance.colors.colPrimary)
                     && !!voiceStageBackdrop && !root.named(cloud, "aquaVoiceShimmerLine")
-                    && Math.abs(voiceWaveBar15.topStopColor.r - origWaveTopR) > 0.05,
+                    && Math.abs(voiceWaveBar15.color.r - origWaveTopR) > 0.05,
                     "Voice Stage did not dynamically auto-theme to Appearance.colors.colPrimary: "
                     + JSON.stringify({
                         accent: String(voiceStage.voiceAccentColor),
                         primary: String(Appearance.colors.colPrimary),
-                        waveTopR: voiceWaveBar15.topStopColor.r,
+                        waveTopR: voiceWaveBar15.color.r,
                         origWaveTopR: origWaveTopR,
                         backdropR: voiceStageBackdrop?.radius
                     }))
@@ -1668,13 +1670,19 @@ Window {
 
                 field.text = "inspect @sel"
                 wait(20)
+                check(cloud.isMentionPrefix && cloud.slashMenuOpen && cloud.filteredSlashCommands.length === 2
+                    && cloud.filteredSlashCommands[0].cmd === "@selection"
+                    && cloud.filteredSlashCommands[1].cmd === "@selected",
+                    "@mention autocomplete did not filter @selection and @selected for 'inspect @sel'")
+                field.text = "inspect @selecti"
+                wait(20)
                 check(cloud.isMentionPrefix && cloud.slashMenuOpen && cloud.filteredSlashCommands.length === 1
                     && cloud.filteredSlashCommands[0].cmd === "@selection",
-                    "@mention autocomplete did not filter @selection for 'inspect @sel'")
+                    "@mention autocomplete did not filter @selection for 'inspect @selecti'")
                 cloud.selectSlashCommand(cloud.filteredSlashCommands[0], false)
                 wait(20)
                 check(field.text === "inspect @selection " && !cloud.slashMenuOpen,
-                    "selecting @selection did not replace @sel token in composer")
+                    "selecting @selection did not replace @selecti token in composer")
                 field.text = ""
 
                 AquaMind.simulatedStreamingText = ""

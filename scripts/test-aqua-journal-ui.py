@@ -45,7 +45,8 @@ FloatingWindow {
     tryCompare(AlisCompanion,"available",true,3000)
     Ai._initialized=true;Ai.models=({});Ai.modelList=[];Ai.currentModelId=""
     Config.setNestedValues({"abyss.companionMind.proactive":"manual",
-     "abyss.companionMind.obsidianEnabled":true,"todo.obsidian.vaultPath":Quickshell.env("JOURNAL_FIXTURE_VAULT")})
+     "abyss.companionMind.obsidianEnabled":true,"todo.obsidian.vaultPath":Quickshell.env("JOURNAL_FIXTURE_VAULT"),
+     "integrations.alisIntergration.nexus":false})
     tryVerify(()=>!AquaMind.available && !AquaMind.obsidianEnabled,3000)
     AquaMind.hostVisible=true;AquaMind.hostIdle=false
     AquaMind.askCheckIn("mood");wait(60)

@@ -240,23 +240,18 @@ Item {
                         colBackground: Qt.alpha(AbyssStyle.accent, 0.16)
                         colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.28)
                         onClicked: {
-                            if (AquaMind.swarmBusy) {
-                                root.swarmPaused = true;
-                                AquaMind.stopSwarm();
-                            } else {
-                                root.swarmPaused = false;
-                                const g = root.swarmGoal.trim();
-                                root.prefillChatRequested(g ? ("/swarm " + g) : "/swarm ");
-                            }
+                            root.swarmPaused = false;
+                            const g = root.swarmGoal.trim();
+                            root.prefillChatRequested(g ? ("/swarm " + g) : "/swarm ");
                         }
                         StyledToolTip {
                             extraVisibleCondition: pauseResumeSwarmBtn.buttonHovered
-                            text: AquaMind.swarmBusy ? "Pause /swarm" : "Resume /swarm"
+                            text: "Resume /swarm"
                         }
                         contentItem: Item {
                             MaterialSymbol {
                                 anchors.centerIn: parent
-                                text: AquaMind.swarmBusy ? "pause_circle" : "play_circle"
+                                text: "play_circle"
                                 iconSize: 14
                                 color: AbyssStyle.accent
                             }
@@ -356,11 +351,14 @@ Item {
                                 required property var modelData
                                 objectName: modelData.obj
                                 readonly property bool active: root.activeSubTab === modelData.key
+                                readonly property string displayText: modelData.count > 0 ? (modelData.label + " " + modelData.count) : modelData.label
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
+                                Layout.preferredWidth: Math.max(1, subTabNaturalWidth)
                                 Layout.fillHeight: true
+                                readonly property real subTabNaturalWidth: 13 + 3 + subTabLabel.implicitWidth + 8
                                 implicitHeight: 22
-                                implicitWidth: subTabInner.implicitWidth + 10
+                                implicitWidth: subTabNaturalWidth
                                 leftPadding: 0
                                 rightPadding: 0
                                 topPadding: 0
@@ -376,21 +374,31 @@ Item {
                                     if (modelData.key === "graph")
                                         dagCanvas.requestPaint();
                                 }
+                                StyledToolTip {
+                                    extraVisibleCondition: subTabBtn.buttonHovered && subTabLabel.truncated
+                                    text: subTabBtn.displayText
+                                }
                                 contentItem: Item {
+                                    id: subTabContent
                                     clip: true
                                     Row {
                                         id: subTabInner
                                         anchors.centerIn: parent
-                                        spacing: 3
+                                        spacing: subTabContent.width < 84 ? 2 : 3
                                         MaterialSymbol {
+                                            id: subTabIcon
                                             anchors.verticalCenter: parent.verticalCenter
                                             text: subTabBtn.modelData.icon
-                                            iconSize: 13
+                                            iconSize: subTabContent.width < 84 ? 12 : 13
                                             color: subTabBtn.active ? AbyssStyle.accent : AbyssStyle.textColorMuted
                                         }
                                         StyledText {
+                                            id: subTabLabel
                                             anchors.verticalCenter: parent.verticalCenter
-                                            text: subTabBtn.modelData.count > 0 ? (subTabBtn.modelData.label + " " + subTabBtn.modelData.count) : subTabBtn.modelData.label
+                                            width: Math.min(implicitWidth, Math.max(0, subTabContent.width - subTabIcon.width - subTabInner.spacing - 6))
+                                            text: subTabBtn.displayText
+                                            elide: Text.ElideRight
+                                            maximumLineCount: 1
                                             font.pixelSize: Appearance.font.pixelSize.smallest - 1
                                             font.weight: subTabBtn.active ? Font.DemiBold : Font.Normal
                                             color: subTabBtn.active ? AbyssStyle.textColor : AbyssStyle.textColorMuted

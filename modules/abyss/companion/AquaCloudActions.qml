@@ -140,6 +140,7 @@ Item {
                         // same transition without a second color animator.
                         MaterialSymbol {
                             objectName: "aquaObsidianGlyph"
+                            animateColor: false
                             iconSize: cloud.width * 0.44
                             color: ai?.paintInk ?? AbyssStyle.accent
                             text: "auto_stories"
@@ -156,6 +157,7 @@ Item {
                             property color color: ai?.paintInk ?? AbyssStyle.accent
                             MaterialSymbol {
                                 anchors.centerIn: parent
+                                animateColor: false
                                 iconSize: cloud.width * 0.42
                                 color: parent.color
                                 text: "inventory_2"
@@ -250,6 +252,7 @@ Item {
                     MaterialSymbol {
                         objectName: "aquaPomodoroGlyph"
                         anchors.centerIn: parent
+                        animateColor: false
                         iconSize: pomodoro.width * 0.42
                         color: ai?.paintInk ?? AbyssStyle.accent
                         text: TimerService.pomodoroRunning && !TimerService.pomodoroPaused ? "timelapse" : "timer"

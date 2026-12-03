@@ -23,7 +23,8 @@ Item {
     property real outputHeight: 680
     property real topSafeInset: 14
     property real bottomSafeInset: 14
-    property string mascotDodgeOverride: "" // "" | "top" | "side"
+    property string mascotDodgeOverride: "" // "" | "top" | "side" | "above"
+    property bool _pendingFocusSidebarSearch: false
     property bool allowed: false
     property bool sidebarOpen: false
     property bool embeddedMode: false
@@ -412,7 +413,7 @@ Item {
     }
     property real editorExpandProgress: root.editorMode ? 1.0 : 0.0
     Behavior on editorExpandProgress {
-        enabled: root.visible
+        enabled: Appearance.animationsEnabled && root.visible
         NumberAnimation {
             duration: 240
             easing.type: Easing.OutCubic
@@ -420,7 +421,7 @@ Item {
     }
     property real swarmExpandProgress: root.swarmOpen ? 1.0 : 0.0
     Behavior on swarmExpandProgress {
-        enabled: root.visible && root.editing && !root.pocketOpen && !root.wardrobeOpen && (root.canShowBothSidebarsSideBySide || !root.sidebarOpen)
+        enabled: Appearance.animationsEnabled && root.visible && root.editing && !root.pocketOpen && !root.wardrobeOpen && (root.canShowBothSidebarsSideBySide || !root.sidebarOpen)
         NumberAnimation {
             duration: 240
             easing.type: Easing.OutCubic
@@ -454,6 +455,8 @@ Item {
                 root.swarmOpen = false;
             customSidebarWidth = minSidebarWidth;
             AquaMind.customSidebarWidth = minSidebarWidth;
+        } else {
+            root._pendingFocusSidebarSearch = false;
         }
     }
     onSwarmOpenChanged: {
@@ -1581,7 +1584,7 @@ Item {
     readonly property real expandedSwarmWidth: Math.min(Math.max(420, outputWidth - 24), Math.round(compactPanelWidth + swarmSidebarTargetWidth + 10))
     readonly property real baseCloudWidth: embeddedMode ? (parent ? parent.width : outputWidth) : panelMode ? Math.round(compactPanelWidth + (expandedSwarmWidth - compactPanelWidth) * effectiveSwarmProgress) : (root.isMascotBubble ? root.mascotBubbleWidth : Math.min(380, Math.max(220, outputWidth - 32)))
     width: embeddedMode ? baseCloudWidth : Math.round(baseCloudWidth * editorScaleFactor)
-    focus: visible && (!editing || (!message.activeFocus && !editorTextArea.activeFocus && !root.hasA2uiInputFocus && !root.hasSidebarInputFocus && !root.anySelectableTextFocused))
+    focus: visible && (!editing || (!message.activeFocus && !message.focus && !sudoPasswordField.activeFocus && !sudoPasswordField.focus && !editorTextArea.activeFocus && !editorTextArea.focus && !root.hasA2uiInputFocus && !root.hasSidebarInputFocus && !(chatSidebarLoader.active && chatSidebarLoader.focus) && !root._pendingFocusSidebarSearch && !root.anySelectableTextFocused))
     function closePopup(): void {
         root.profileStage = 0;
         root.chatCheckInField = "";
@@ -1662,7 +1665,104 @@ Item {
         onActivated: root.handleEscape()
         onActivatedAmbiguously: root.handleEscape()
     }
+    function toggleLeftSidebar(): void {
+        if (root.wardrobeOpen) {
+            root.wardrobeOpen = false;
+            if (!root.embeddedMode)
+                AquaMind.openChat();
+        }
+        if (root.pocketOpen) {
+            if (root.embeddedMode)
+                root.embeddedPocketOpen = false;
+            else
+                AquaMind.openChat();
+        }
+        if (AquaMind.contextOpen && !root.embeddedMode)
+            AquaMind.openChat();
+        const nextOpen = !root.sidebarOpen;
+        if (nextOpen && !root.canShowBothSidebarsSideBySide && root.swarmOpen)
+            root.swarmOpen = false;
+        root.sidebarOpen = nextOpen;
+        if (root.sidebarOpen && AquaMind.threads.length === 0)
+            AquaMind.refreshThreads();
+    }
+    function openSidebarAndFocusSearch(): void {
+        if (root.wardrobeOpen) {
+            root.wardrobeOpen = false;
+            if (!root.embeddedMode)
+                AquaMind.openChat();
+        }
+        if (root.pocketOpen) {
+            if (root.embeddedMode)
+                root.embeddedPocketOpen = false;
+            else
+                AquaMind.openChat();
+        }
+        if (AquaMind.contextOpen && !root.embeddedMode)
+            AquaMind.openChat();
+        if (!root.sidebarOpen) {
+            if (!root.canShowBothSidebarsSideBySide && root.swarmOpen)
+                root.swarmOpen = false;
+            root.sidebarOpen = true;
+            if (AquaMind.threads.length === 0)
+                AquaMind.refreshThreads();
+        }
+        root.wantsKeyboardFocus = true;
+        if (chatSidebarLoader.status === Loader.Ready && chatSidebarLoader.item && typeof chatSidebarLoader.item.focusSearch === "function") {
+            root._pendingFocusSidebarSearch = false;
+            chatSidebarLoader.item.focusSearch();
+        } else {
+            root._pendingFocusSidebarSearch = true;
+        }
+    }
+    function handleChatboxShortcut(event): bool {
+        if (!event || !root.panelMode || root.editorMode)
+            return false;
+        const ctrl = Boolean(event.modifiers & Qt.ControlModifier);
+        const shift = Boolean(event.modifiers & Qt.ShiftModifier);
+        const alt = Boolean(event.modifiers & Qt.AltModifier);
+        if (!ctrl || alt)
+            return false;
+        if (!shift && event.key === Qt.Key_B) {
+            root.toggleLeftSidebar();
+            event.accepted = true;
+            return true;
+        }
+        if (shift && event.key === Qt.Key_N) {
+            if (root.wardrobeOpen)
+                root.wardrobeOpen = false;
+            if (root.pocketOpen) {
+                if (root.embeddedMode)
+                    root.embeddedPocketOpen = false;
+                else
+                    AquaMind.openChat();
+            }
+            if (AquaMind.contextOpen && !root.embeddedMode)
+                AquaMind.openChat();
+            const curProjId = String(AquaMind.activeThread?.projectId ?? "");
+            AquaMind.createThread("", curProjId);
+            root.focusPrimaryInput();
+            event.accepted = true;
+            return true;
+        }
+        if (shift && event.key === Qt.Key_S) {
+            if (root.swarmOpen)
+                root.swarmOpen = false;
+            else
+                root.openSwarm();
+            event.accepted = true;
+            return true;
+        }
+        if (!shift && event.key === Qt.Key_F) {
+            root.openSidebarAndFocusSearch();
+            event.accepted = true;
+            return true;
+        }
+        return false;
+    }
     Keys.onPressed: event => {
+        if (root.handleChatboxShortcut(event))
+            return;
         if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Period && AquaMind.isWorking) {
             AquaMind.cancel();
             event.accepted = true;
@@ -1751,9 +1851,8 @@ Item {
     readonly property real actorCenterX: actorVisualLeft + actorVisualWidth / 2
     readonly property real actorCenterY: actorVisualTop + actorVisualHeight / 2
     readonly property real anchorGap: Math.max(6, Math.min(10, actorVisualHeight * .08))
-    readonly property bool mascotSideEligible: root.isMascotBubble && !root.mascotDodgedToTop && (root.mascotEffectivePlacement === "side" || root.mascotEffectivePlacement === "smart")
-    readonly property real mascotHorizontalSideX: {
-        if (!root.mascotSideEligible)
+    readonly property real mascotBesideActorX: {
+        if (!root.isMascotBubble)
             return -1;
         const rx = root.actorVisualLeft + root.actorVisualWidth + root.anchorGap;
         const lx = root.actorVisualLeft - root.anchorGap - root.width;
@@ -1778,11 +1877,24 @@ Item {
         }
         return -1;
     }
+    readonly property bool mascotSideEligible: root.isMascotBubble && !root.mascotDodgedToTop && (root.mascotEffectivePlacement === "side" || root.mascotEffectivePlacement === "smart")
+    readonly property real mascotHorizontalSideX: root.mascotSideEligible ? root.mascotBesideActorX : -1
     readonly property bool mascotSidePlaced: root.mascotSideEligible && root.mascotHorizontalSideX >= 0
-    x: embeddedMode ? 0 : (visible ? (root.mascotSidePlaced ? root.mascotHorizontalSideX : Math.max(12, Math.min(outputWidth - width - 12, actorCenterX - width / 2))) : 0)
+    readonly property bool mascotTopDodgeBesideActor: root.mascotDodgedToTop && root.actorEdge === "top" && root.mascotBesideActorX >= 0
+    x: embeddedMode ? 0 : (visible ? (
+        root.mascotSidePlaced
+            ? root.mascotHorizontalSideX
+            : (root.mascotTopDodgeBesideActor
+                ? root.mascotBesideActorX
+                : Math.max(12, Math.min(outputWidth - width - 12, actorCenterX - width / 2)))
+    ) : 0)
     y: embeddedMode ? 0 : (visible ? (
         root.mascotDodgedToTop
-            ? Math.max(12, Math.min(outputHeight - height - 12, root.topSafeInset))
+            ? (root.actorEdge === "top"
+                ? (root.mascotTopDodgeBesideActor
+                    ? Math.max(root.topSafeInset, Math.min(outputHeight - height - root.bottomSafeInset, actorVisualTop))
+                    : Math.min(outputHeight - height - 12, actorVisualBottom + anchorGap))
+                : Math.max(12, Math.min(outputHeight - height - 12, root.topSafeInset)))
             : (root.mascotSidePlaced
                 ? (root.actorEdge === "bottom"
                     ? Math.max(root.topSafeInset, Math.min(outputHeight - height - root.bottomSafeInset, actorVisualBottom - height))
@@ -1857,25 +1969,7 @@ Item {
             colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.14)
             colBackgroundToggled: Qt.alpha(AbyssStyle.accent, 0.24)
             colBackgroundToggledHover: Qt.alpha(AbyssStyle.accent, 0.32)
-            onClicked: {
-                if (root.wardrobeOpen) {
-                    root.wardrobeOpen = false;
-                    if (!root.embeddedMode)
-                        AquaMind.openChat();
-                }
-                if (root.pocketOpen) {
-                    if (root.embeddedMode)
-                        root.embeddedPocketOpen = false;
-                    else
-                        AquaMind.openChat();
-                }
-                const nextOpen = !root.sidebarOpen;
-                if (nextOpen && !root.canShowBothSidebarsSideBySide && root.swarmOpen)
-                    root.swarmOpen = false;
-                root.sidebarOpen = nextOpen;
-                if (root.sidebarOpen && AquaMind.threads.length === 0)
-                    AquaMind.refreshThreads();
-            }
+            onClicked: root.toggleLeftSidebar()
             StyledToolTip {
                 extraVisibleCondition: sidebarToggleBtn.buttonHovered
                 text: Translation.tr("Chats & Projects Sidebar")
@@ -2313,6 +2407,12 @@ Item {
                 return item ? item.threadMatchesFilter(thread) : false;
             }
             asynchronous: (Quickshell.env("QT_QUICK_BACKEND") !== "software") && status !== Loader.Ready
+            onLoaded: {
+                if (root._pendingFocusSidebarSearch && item && typeof item.focusSearch === "function") {
+                    root._pendingFocusSidebarSearch = false;
+                    item.focusSearch();
+                }
+            }
             sourceComponent: Component {
                 AquaChatSidebar {
                     anchors.fill: parent
@@ -2420,7 +2520,7 @@ Item {
         Row {
             id: mascotTopDodgeTag
             objectName: "aquaMascotTopDodgeTag"
-            visible: root.mascotDodgedToTop
+            visible: root.mascotDodgedToTop && root.actorEdge !== "top"
             x: 0
             y: 0
             width: content.width
@@ -2514,13 +2614,21 @@ Item {
                 RippleButton {
                     id: mascotDodgeBtn
                     objectName: "aquaMascotDodgeBtn"
+                    visible: root.actorEdge !== "top"
                     width: 22; height: 22
                     implicitWidth: 22; implicitHeight: 22
                     padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
                     buttonRadius: 11
                     colBackground: root.colBoxLayer
                     colBackgroundHover: Qt.alpha(AbyssStyle.accent, 0.22)
-                    onClicked: root.mascotDodgeOverride = root.mascotDodgedToTop ? "side" : "top"
+                    onClicked: {
+                        if (root.mascotDodgedToTop) {
+                            const pref = AquaMind.ambientBubblePlacement;
+                            root.mascotDodgeOverride = (pref === "above") ? "above" : "side";
+                        } else {
+                            root.mascotDodgeOverride = "top";
+                        }
+                    }
                     StyledToolTip {
                         extraVisibleCondition: mascotDodgeBtn.buttonHovered
                         text: root.mascotDodgedToTop ? Translation.tr("Move bubble to edge") : Translation.tr("Move bubble to top")
@@ -2535,16 +2643,20 @@ Item {
                 RippleButton {
                     id: mascotMuteAppBtn
                     objectName: "aquaMascotMuteAppBtn"
+                    readonly property string boundApp: String(AquaMind._lastMascotFocusApp ?? "").trim()
+                    visible: boundApp.length > 0
                     width: 22; height: 22
                     implicitWidth: 22; implicitHeight: 22
                     padding: 0; leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
                     buttonRadius: 11
                     colBackground: root.colBoxLayer
                     colBackgroundHover: Qt.alpha(Appearance.colors.colError, 0.22)
-                    onClicked: AquaMind.muteMascotApp()
+                    onClicked: AquaMind.muteMascotApp(mascotMuteAppBtn.boundApp)
                     StyledToolTip {
                         extraVisibleCondition: mascotMuteAppBtn.buttonHovered
-                        text: Translation.tr("Mute ambient remarks for this app (1h)")
+                        text: mascotMuteAppBtn.boundApp.length > 0
+                            ? Translation.tr("Mute ambient remarks for %1 (1h)").arg(mascotMuteAppBtn.boundApp)
+                            : Translation.tr("Mute ambient remarks for this app (1h)")
                     }
                     contentItem: MaterialSymbol {
                         anchors.centerIn: parent
@@ -2563,6 +2675,10 @@ Item {
                     colBackground: root.colBoxLayer
                     colBackgroundHover: root.colBoxHover
                     onClicked: AquaMind.dismissMascotRemark()
+                    StyledToolTip {
+                        extraVisibleCondition: mascotDismissBtn.buttonHovered
+                        text: Translation.tr("Dismiss")
+                    }
                     contentItem: MaterialSymbol { anchors.centerIn: parent; text: "close"; iconSize: 13; color: Appearance.colors.colSubtext }
                 }
             }
@@ -2570,7 +2686,7 @@ Item {
         Row {
             id: mascotActionChipRow
             objectName: "aquaMascotActionChipRow"
-            visible: !root.editing && AquaMind.source === "mascot" && Boolean(AquaMind.lastMascotActionChip && AquaMind.lastMascotActionChip.label)
+            visible: root.isMascotBubble && !AquaMind.ambientBubbleClickThrough && Boolean(AquaMind.lastMascotActionChip && AquaMind.lastMascotActionChip.label)
             x: 0
             y: speechText.y + speechText.implicitHeight + content.spacing
             width: content.width
@@ -5890,12 +6006,14 @@ Item {
                 border.width: 1
                 border.color: (chatImageDropArea.containsDrag || chatBodyDropArea.containsDrag) ? AbyssStyle.accent : (root.voiceStageActive ? ColorUtils.transparentize(root.voiceAccentColor, 0.45) : (root.slashMenuOpen ? Qt.alpha(AbyssStyle.accent, 0.35) : Qt.alpha(AbyssStyle.textColor, .09)))
                 Behavior on color {
+                    enabled: Appearance.animationsEnabled
                     ColorAnimation {
                         duration: 160
                         easing.type: Easing.OutCubic
                     }
                 }
                 Behavior on border.color {
+                    enabled: Appearance.animationsEnabled
                     ColorAnimation {
                         duration: 160
                         easing.type: Easing.OutCubic
@@ -6087,7 +6205,7 @@ Item {
                         x: 0
                         y: composerContent.previewOffset
                         width: parent.width
-                        height: visible ? Math.min(124, Math.max(38, message.implicitHeight)) : 0
+                        height: visible ? Math.min(124, Math.max(40, message.implicitHeight)) : 0
                         contentWidth: width
                         contentHeight: Math.max(height, message.implicitHeight)
                         clip: true
@@ -6241,6 +6359,8 @@ Item {
                                 message.accepted();
                             }
                             Keys.onPressed: event => {
+                                if (root.handleChatboxShortcut(event))
+                                    return;
                                 if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_C && String(message.selectedText ?? "").length === 0 && root.copyActiveSelection()) {
                                     event.accepted = true;
                                     return;
@@ -7354,7 +7474,7 @@ Item {
             Qt.callLater(() => {
                 if (!root._destroyed && root.editing && root.wantsKeyboardFocus) {
                     root.scrollToLatestMessage();
-                    if (!root.voiceStageActive)
+                    if (!root.voiceStageActive && !root.hasSidebarInputFocus && !root._pendingFocusSidebarSearch)
                         root.focusPrimaryInput();
                 }
             });

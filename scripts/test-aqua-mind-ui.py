@@ -37,6 +37,8 @@ class Handler(fixture.Handler):
         if self.path=='/api/chat' and 'slow' in self.calls[-1][1]['messages'][-1]['content']:time.sleep(.3)
         try:super().respond(value,status)
         except BrokenPipeError:pass
+if not os.environ.get('WAYLAND_DISPLAY'):
+    print('SKIP: Aqua mind UI proof requires Wayland');raise SystemExit(77)
 server=fixture.ThreadingHTTPServer(('127.0.0.1',0),Handler)
 thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
 core=runpy.run_path(str(ROOT/'scripts/aqua-manual-visual-matrix.py'))
@@ -55,8 +57,6 @@ try:
         env=core['private_env'](xdg,private/'result.json')
         # The settings text field imports its dormant native context menu.
         # All input still targets this test's own ordinary Qt window.
-        if not os.environ.get('WAYLAND_DISPLAY'):
-            print('SKIP: Aqua mind UI proof requires Wayland');raise SystemExit(0)
         env.update(QT_QPA_PLATFORM='wayland',WAYLAND_DISPLAY=os.environ['WAYLAND_DISPLAY'],
                    XDG_RUNTIME_DIR=os.environ['XDG_RUNTIME_DIR'])
         env.update(QT_QUICK_BACKEND='software',QT_QUICK_CONTROLS_STYLE='Basic',QT_QPA_PLATFORMTHEME='generic',

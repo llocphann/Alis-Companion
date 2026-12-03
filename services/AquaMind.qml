@@ -4629,6 +4629,7 @@ Singleton {
         if (!talkEnabled || !String(value).trim())
             return;
         lastMascotActionChip = null;
+        _lastMascotFocusApp = "";
         if (from === "ai" && typeof AquaGamification !== "undefined")
             AquaGamification.recordChat(root.character);
         text = String(value).slice(0, 420);
@@ -4640,16 +4641,64 @@ Singleton {
             expiry.restart();
         }
     }
+    function _isDesktopFullscreen(): bool {
+        try {
+            if (typeof GameMode !== "undefined" && GameMode && GameMode.hasVisibleFullscreenWindow === true)
+                return true;
+            if (typeof NiriService !== "undefined" && NiriService) {
+                const wins = Array.isArray(NiriService.windows) ? NiriService.windows : [];
+                const focused = wins.find(w => w && w.is_focused === true) ?? null;
+                if (focused) {
+                    if (focused.is_fullscreen === true)
+                        return true;
+                    if (typeof GameMode !== "undefined" && GameMode && typeof GameMode.isWindowFullscreen === "function" && GameMode.isWindowFullscreen(focused))
+                        return true;
+                }
+                if (Boolean(NiriService.activeWindow?.is_fullscreen))
+                    return true;
+            }
+        } catch (_e) {}
+        return false;
+    }
+    function _canDisplayAmbientNow(allowForce = false): bool {
+        if (!ambientMascotEnabled || !talkEnabled || !hostVisible || hostBlocked)
+            return false;
+        if (conversationOpen || contextOpen || sidebarChatOpen || isWorking || busy || draining)
+            return false;
+        if (voiceModeOpen || voiceRecording || voiceTranscribing || ttsSpeaking || voiceReplySpeaking)
+            return false;
+        if (text.length > 0 && source !== "mascot")
+            return false;
+        if (focusSessionActive || (typeof GameMode !== "undefined" && GameMode?.active === true) || (typeof Notifications !== "undefined" && Notifications?.silent === true))
+            return false;
+        if (_isDesktopFullscreen())
+            return false;
+        if (!allowForce) {
+            const now = new Date();
+            const minuteOfDay = now.getHours() * 60 + now.getMinutes();
+            const qStart = options.proactiveQuietStart ?? 1320;
+            const qEnd = options.proactiveQuietEnd ?? 480;
+            // Proactive quiet hours apply to ambient mascot remarks only when proactive scheduling is explicitly enabled.
+            const quietActive = (options.proactiveEnabled === true && options.proactiveQuietEnabled === true)
+                && (qStart > qEnd ? (minuteOfDay >= qStart || minuteOfDay < qEnd) : (minuteOfDay >= qStart && minuteOfDay < qEnd));
+            if (quietActive)
+                return false;
+        }
+        return true;
+    }
     property var lastMascotActionChip: null
-    function showMascotRemark(remark, expr = "happy", actionChip = null): bool {
+    function showMascotRemark(remark, expr = "happy", actionChip = null, focusApp = ""): bool {
         const clean = String(remark ?? "").trim();
         if (!talkEnabled || !clean || conversationOpen || contextOpen || sidebarChatOpen)
+            return false;
+        if (_isDesktopFullscreen() || (typeof GameMode !== "undefined" && GameMode?.active === true) || (typeof Notifications !== "undefined" && Notifications?.silent === true))
             return false;
         const rawExpr = String(expr || "happy").trim().toLowerCase();
         const mappedExpr = rawExpr === "calm" ? "idle" : (rawExpr === "curious" ? "thinking" : rawExpr);
         text = clean.slice(0, 220);
         source = "mascot";
         lastMascotActionChip = (actionChip && typeof actionChip === "object" && actionChip.label) ? actionChip : null;
+        _lastMascotFocusApp = String(focusApp ?? "").trim();
         lastMascotRemarkMs = Date.now();
         recentMascotComments = recentMascotComments.concat([text]).slice(-20);
         expiry.interval = 9500;
@@ -4673,6 +4722,7 @@ Singleton {
             return;
         expiry.stop();
         lastMascotActionChip = null;
+        _lastMascotFocusApp = "";
         text = "";
         source = "built-in";
     }
@@ -4812,19 +4862,9 @@ Singleton {
     }
 
     function requestAmbientMascotCommentary(force = false): bool {
-        if (!ambientMascotEnabled || !talkEnabled || !hostVisible || hostBlocked)
-            return false;
-        if (conversationOpen || contextOpen || sidebarChatOpen || isWorking || busy || draining)
-            return false;
-        if (voiceModeOpen || voiceRecording || voiceTranscribing || ttsSpeaking || voiceReplySpeaking)
+        if (!_canDisplayAmbientNow(force))
             return false;
         if (ambientCommentaryWorker.running)
-            return false;
-        if (text.length > 0 && source !== "mascot")
-            return false;
-        if (focusSessionActive || (typeof GameMode !== "undefined" && GameMode?.active === true) || (typeof Notifications !== "undefined" && Notifications?.silent === true))
-            return false;
-        if (typeof NiriService !== "undefined" && Boolean(NiriService.activeWindow?.is_fullscreen))
             return false;
         const now = new Date();
         const nowMs = now.getTime();
@@ -4834,14 +4874,6 @@ Singleton {
             return false;
         if (Date.now() - startedAt < 20000 && !force)
             return false;
-        const minuteOfDay = now.getHours() * 60 + now.getMinutes();
-        const qStart = options.proactiveQuietStart ?? 1320;
-        const qEnd = options.proactiveQuietEnd ?? 480;
-        // Proactive quiet hours apply to ambient mascot remarks only when proactive scheduling is explicitly enabled.
-        const quietActive = (options.proactiveEnabled === true && options.proactiveQuietEnabled === true)
-            && (qStart > qEnd ? (minuteOfDay >= qStart || minuteOfDay < qEnd) : (minuteOfDay >= qStart && minuteOfDay < qEnd));
-        if (quietActive && !force)
-            return false;
         const hasBatt = (typeof Battery !== "undefined" && Battery?.available);
         const battPct = hasBatt ? Math.round(Number(Battery.percentage ?? 1) * (Number(Battery.percentage ?? 1) <= 1.05 ? 100 : 1)) : 100;
         const battChg = hasBatt ? Boolean(Battery.isCharging) : true;
@@ -4850,7 +4882,6 @@ Singleton {
 
         const desktopCtx = buildAmbientDesktopContext(now, hasBatt, battPct, battChg);
         const focusApp = String(desktopCtx.focusedApp ?? "").trim();
-        _lastMascotFocusApp = focusApp;
         if (!force && focusApp.length > 0 && isMascotAppMuted(focusApp, nowMs))
             return false;
         const routeModelId = actionModel || model;
@@ -4884,7 +4915,7 @@ Singleton {
                 : ((typeof PowerProfiles !== "undefined" && PowerProfiles.profile === PowerProfile.Performance) ? "performance" : "balanced"),
             batteryPercent: battPct,
             batteryCharging: battChg,
-            fullscreen: false,
+            fullscreen: _isDesktopFullscreen(),
             desktopContext: desktopCtx,
             recentComments: root.recentMascotComments.slice(-14),
             recentAngles: root.recentMascotAngles.slice(-4),
@@ -4896,6 +4927,8 @@ Singleton {
             lastSceneCue: root.lastMascotSceneCue
         };
         ambientCommentaryWorker._requestAppKey = root._lastObservedAppKey;
+        ambientCommentaryWorker._requestFocusApp = focusApp;
+        ambientCommentaryWorker._requestForced = Boolean(force);
         ambientCommentaryWorker.running = true;
         return true;
     }
@@ -9319,6 +9352,8 @@ Singleton {
         stdinEnabled: true
         property var requestPayload: ({})
         property string _requestAppKey: ""
+        property string _requestFocusApp: ""
+        property bool _requestForced: false
         property bool _exited: false
         property int _exitCode: 0
         property bool _stdoutDone: false
@@ -9360,6 +9395,12 @@ Singleton {
             }
             if (ambientCommentaryWorker._requestAppKey && root._lastObservedAppKey && ambientCommentaryWorker._requestAppKey !== root._lastObservedAppKey)
                 return;
+            const nowMs = Date.now();
+            if (!root._canDisplayAmbientNow(ambientCommentaryWorker._requestForced))
+                return;
+            const reqFocusApp = String(ambientCommentaryWorker._requestFocusApp ?? "").trim();
+            if (!ambientCommentaryWorker._requestForced && reqFocusApp.length > 0 && root.isMascotAppMuted(reqFocusApp, nowMs))
+                return;
             root._lastAmbientSkipMs = 0;
             const remark = String(parsed.result.remark ?? "").trim();
             const expr = String(parsed.result.expression ?? "happy").trim();
@@ -9372,9 +9413,9 @@ Singleton {
                 root.lastMascotVisualHash = vhash;
             if (scue.length > 0)
                 root.lastMascotSceneCue = scue.slice(0, 80);
-            if (remark.length > 0 && !root.conversationOpen && !root.contextOpen && !root.isWorking && !root.busy) {
-                const filteredChip = root._filterAmbientActionChip(parsed.result.actionChip ?? null, Date.now());
-                root.showMascotRemark(remark, expr, filteredChip);
+            if (remark.length > 0) {
+                const filteredChip = root._filterAmbientActionChip(parsed.result.actionChip ?? null, nowMs);
+                root.showMascotRemark(remark, expr, filteredChip, reqFocusApp);
             }
         }
     }

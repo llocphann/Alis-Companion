@@ -82,6 +82,17 @@ Rectangle {
     readonly property var allProjects: sidebar.mind?.projects ?? []
     readonly property var unassignedThreads: (sidebar.mind?.threads ?? []).filter(t => t && !String(t.projectId ?? "").trim() && sidebar.threadMatchesFilter(t))
 
+    function focusSearch(): void {
+        if (sidebar._destroyed)
+            return
+        Qt.callLater(() => {
+            if (!sidebar._destroyed && sidebarSearchInput) {
+                sidebarSearchInput.forceActiveFocus()
+                sidebarSearchInput.selectAll()
+            }
+        })
+    }
+
     function openNewProjectEditor(): void {
         editorMode = "new_project"
         editorTargetId = ""
