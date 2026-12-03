@@ -5032,6 +5032,7 @@ Singleton {
         _continuousVoiceFollowUpArmed = false;
         continuousVoiceResumeTimer.stop();
         lastMascotActionChip = null;
+        _lastMascotFocusApp = "";
         if (automaticOffer && Persistent.states.aquaProactive) {
             const state = Persistent.states.aquaProactive;
             state.dismissals = Math.min(3, state.dismissals + 1);
@@ -5057,6 +5058,7 @@ Singleton {
         _continuousVoiceFollowUpArmed = false;
         continuousVoiceResumeTimer.stop();
         lastMascotActionChip = null;
+        _lastMascotFocusApp = "";
         cancel();
         history = [];
         historyLoaded = true;
@@ -6761,6 +6763,8 @@ Singleton {
         id: expiry
         repeat: false
         onTriggered: if (!root.conversationOpen && !root.contextOpen) {
+            root.lastMascotActionChip = null;
+            root._lastMascotFocusApp = "";
             root.text = "";
             root.source = "built-in";
             root.checkInStage = "";

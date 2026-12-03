@@ -60,6 +60,7 @@ def test_qml_runtime_offscreen() -> None:
     qml_code = r'''
 import QtQuick
 import QtQuick.Controls
+import QtTest
 import Quickshell
 import qs
 import qs.modules.common
@@ -70,13 +71,9 @@ import "optional/alis-companion/modules/abyss/companion" as CompMod
 ShellRoot {
     id: root
     Component.onCompleted: Quickshell.watchFiles = false
-    property int ticks: 0
     property bool done: false
-    property int step: 0
     function fail(msg) {
-        console.error("COMP_BOOST_QOL_FAIL: " + msg);
-        root.done = true;
-        Qt.quit();
+        throw new Error(msg);
     }
     function findObj(node, name) {
         if (!node) return null;
@@ -92,7 +89,7 @@ ShellRoot {
     FloatingWindow {
         id: win
         visible: true
-        implicitWidth: 900
+        implicitWidth: 960
         implicitHeight: 680
         color: "#091319"
 
@@ -111,7 +108,7 @@ ShellRoot {
             id: cloud
             actor: actor
             allowed: true
-            outputWidth: 900
+            outputWidth: 960
             outputHeight: 680
         }
 
@@ -122,20 +119,16 @@ ShellRoot {
             width: 264
             height: 360
         }
-    }
 
-    Timer {
-        interval: 40
-        running: true
-        repeat: true
-        onTriggered: {
-            if (root.done) return;
-            if (!Config.ready || !actor.inputReady) {
-                if (++root.ticks > 120) root.fail("Config/actor ready timeout");
-                return;
-            }
-            try {
-                if (root.step === 0) {
+        TestCase {
+            id: tc
+            when: false
+            optional: true
+            function runChecks() {
+                try {
+                    tryCompare(Config, "ready", true, 5000);
+                    tryCompare(actor, "inputReady", true, 5000);
+
                     // 1. Niri 25.11+ fullscreen suppression (window_size matches output logical size, no is_fullscreen field)
                     CompSvc.AquaMind.hostVisible = true;
                     CompSvc.AquaMind.hostBlocked = false;
@@ -167,7 +160,13 @@ ShellRoot {
                     if (!muteBtn || !muteBtn.visible || muteBtn.boundApp !== "kitty")
                         root.fail("mascotMuteAppBtn should bind to 'kitty' and be visible");
 
-                    // Click-through hides action chip row
+                    // AquaMind.dismiss() must also clear _lastMascotFocusApp and lastMascotActionChip
+                    CompSvc.AquaMind.dismiss();
+                    if (CompSvc.AquaMind._lastMascotFocusApp !== "" || CompSvc.AquaMind.lastMascotActionChip !== null)
+                        root.fail("AquaMind.dismiss() leaked stale _lastMascotFocusApp or lastMascotActionChip");
+
+                    // Re-show and test click-through hides action chip row
+                    CompSvc.AquaMind.showMascotRemark("Compiling again!", "happy", { label: "Inspect", prompt: "inspect" }, "kitty");
                     Config.setNestedValue("abyss.companionMind.ambientBubbleClickThrough", true);
                     if (chipRow.visible)
                         root.fail("Action chip row stayed visible when ambientBubbleClickThrough=true");
@@ -189,26 +188,32 @@ ShellRoot {
                         root.fail("Second dodge click lost 'above' preference, got: " + cloud.mascotDodgeOverride);
                     Config.setNestedValue("abyss.companionMind.ambientBubblePlacement", "smart");
 
-                    // Top edge non-overlap check (wide & narrow)
-                    actor.edge = "top";
-                    actor.x = 420;
-                    actor.y = 14;
-                    cloud.mascotDodgeOverride = "top";
-                    if (dodgeBtn.visible)
-                        root.fail("mascotDodgeBtn should hide when actorEdge === 'top'");
+                    // Top edge & top-near left edge non-overlap check (wide & narrow)
                     const overlapsActor = () => (
                         cloud.x < cloud.actorVisualLeft + cloud.actorVisualWidth
                         && cloud.x + cloud.width > cloud.actorVisualLeft
                         && cloud.y < cloud.actorVisualBottom
                         && cloud.y + cloud.height > cloud.actorVisualTop
                     );
+                    actor.edge = "top";
+                    actor.x = 420;
+                    actor.y = 14;
+                    cloud.mascotDodgeOverride = "top";
+                    if (dodgeBtn.visible)
+                        root.fail("mascotDodgeBtn should hide when actorEdge === 'top'");
                     if (overlapsActor())
                         root.fail("Top-edge ambient bubble overlapped actor in wide mode: cloud=(" + cloud.x + "," + cloud.y + "," + cloud.width + "x" + cloud.height + ")");
                     cloud.outputWidth = 300;
                     actor.x = 122;
                     if (overlapsActor() || cloud.y < cloud.actorVisualBottom)
                         root.fail("Top-edge ambient bubble overlapped actor in narrow mode: cloudY=" + cloud.y + " actorBottom=" + cloud.actorVisualBottom);
-                    cloud.outputWidth = 900;
+                    cloud.outputWidth = 960;
+                    actor.edge = "left";
+                    actor.x = 12;
+                    actor.y = 14;
+                    cloud.mascotDodgeOverride = "top";
+                    if (overlapsActor())
+                        root.fail("Left-edge top-dodged ambient bubble overlapped actor near top corner: cloud=(" + cloud.x + "," + cloud.y + ")");
                     actor.edge = "bottom";
                     actor.x = 420;
                     actor.y = 600;
@@ -235,68 +240,100 @@ ShellRoot {
                     if (bTab.width <= 0 || mTab.width <= 0 || gTab.width <= 0 || (bTab.x + bTab.width > subTabs.width + 1) || (gTab.x + gTab.width > subTabs.width + 1))
                         root.fail("Swarm sub-tabs overflowed 264px container: " + JSON.stringify({ subW: subTabs.width, bW: bTab.width, mW: mTab.width, gW: gTab.width }));
 
-                    // 4. Chatbox keyboard shortcuts: Ctrl+B, Ctrl+Shift+S, Ctrl+Shift+N, Ctrl+F
+                    // 4. Real Qt keyClick Chatbox shortcuts: Ctrl+B, Ctrl+Shift+S, Ctrl+F, Ctrl+B from search input, Ctrl+Shift+N from wardrobe
                     CompSvc.AquaMind.openChat();
                     cloud.sidebarOpen = false;
                     cloud.swarmOpen = false;
-                    let ev = { key: Qt.Key_B, modifiers: Qt.ControlModifier, accepted: false };
-                    if (!cloud.handleChatboxShortcut(ev) || !ev.accepted || !cloud.sidebarOpen)
-                        root.fail("Ctrl+B did not open Left Sidebar");
-                    ev = { key: Qt.Key_B, modifiers: Qt.ControlModifier, accepted: false };
-                    if (!cloud.handleChatboxShortcut(ev) || !ev.accepted || cloud.sidebarOpen)
-                        root.fail("Second Ctrl+B did not close Left Sidebar");
+                    wait(40);
+                    cloud.focusPrimaryInput();
+                    wait(40);
+                    if (!cloud.inputField.activeFocus)
+                        root.fail("Chatbox composer did not acquire activeFocus");
 
-                    ev = { key: Qt.Key_S, modifiers: Qt.ControlModifier | Qt.ShiftModifier, accepted: false };
-                    if (!cloud.handleChatboxShortcut(ev) || !ev.accepted || !cloud.swarmOpen)
-                        root.fail("Ctrl+Shift+S did not open Swarm Right Sidebar");
-                    ev = { key: Qt.Key_S, modifiers: Qt.ControlModifier | Qt.ShiftModifier, accepted: false };
-                    if (!cloud.handleChatboxShortcut(ev) || !ev.accepted || cloud.swarmOpen)
-                        root.fail("Second Ctrl+Shift+S did not close Swarm Right Sidebar");
+                    keyClick(Qt.Key_B, Qt.ControlModifier);
+                    wait(40);
+                    if (!cloud.sidebarOpen)
+                        root.fail("Real Ctrl+B did not open Left Sidebar");
 
-                    ev = { key: Qt.Key_N, modifiers: Qt.ControlModifier | Qt.ShiftModifier, accepted: false };
-                    if (!cloud.handleChatboxShortcut(ev) || !ev.accepted)
-                        root.fail("Ctrl+Shift+N was not accepted");
-
-                    ev = { key: Qt.Key_F, modifiers: Qt.ControlModifier, accepted: false };
-                    if (!cloud.handleChatboxShortcut(ev) || !ev.accepted || !cloud.sidebarOpen)
-                        root.fail("Ctrl+F did not open Left Sidebar for search");
-
-                    root.step = 1;
-                    return;
-                }
-                if (root.step === 1) {
-                    const searchInput = root.findObj(cloud, "aquaSidebarSearchInput");
-                    if (!searchInput) {
-                        if (++root.ticks > 160) root.fail("aquaSidebarSearchInput never loaded after Ctrl+F");
-                        return;
+                    keyClick(Qt.Key_F, Qt.ControlModifier);
+                    let searchInput = null;
+                    for (let k = 0; k < 40; ++k) {
+                        searchInput = root.findObj(cloud, "aquaSidebarSearchInput");
+                        if (searchInput && searchInput.activeFocus)
+                            break;
+                        wait(25);
                     }
-                    if (cloud._pendingFocusSidebarSearch)
-                        root.fail("_pendingFocusSidebarSearch was not consumed after sidebar loaded");
-                    if (!searchInput.activeFocus) {
-                        const qwin = searchInput.Window.window;
-                        if (qwin && !qwin.active)
-                            qwin.requestActivate();
-                        if (++root.ticks > 160) root.fail("Ctrl+F did not focus aquaSidebarSearchInput: " + JSON.stringify({
-                            qwinActive: qwin ? qwin.active : null,
-                            qwinFocusItem: qwin ? String(qwin.activeFocusItem) : null,
-                            searchFocus: searchInput.focus,
-                            searchActiveFocus: searchInput.activeFocus,
-                            searchVisible: searchInput.visible,
-                            searchEnabled: searchInput.enabled,
-                            sidebarOpen: cloud.sidebarOpen,
-                            sidebarVisualActive: cloud.sidebarVisualActive,
-                            pending: cloud._pendingFocusSidebarSearch
-                        }));
-                        return;
-                    }
+                    if (!searchInput || !searchInput.activeFocus || cloud._pendingFocusSidebarSearch)
+                        root.fail("Real Ctrl+F did not focus aquaSidebarSearchInput");
+
+                    // Ctrl+F while already in sidebar search selects all
+                    searchInput.text = "query";
+                    searchInput.cursorPosition = 0;
+                    keyClick(Qt.Key_F, Qt.ControlModifier);
+                    wait(30);
+                    if (String(searchInput.selectedText ?? "") !== "query")
+                        root.fail("Repeated Ctrl+F in sidebarSearchInput did not selectAll(): '" + String(searchInput.selectedText ?? "") + "'");
+
+                    // Ctrl+B while sidebarSearchInput has focus must close sidebar AND restore keyboard focus so another Ctrl+B works!
+                    keyClick(Qt.Key_B, Qt.ControlModifier);
+                    wait(60);
+                    if (cloud.sidebarOpen)
+                        root.fail("Ctrl+B from sidebarSearchInput did not close Left Sidebar");
+                    if (!cloud.inputField.activeFocus && !cloud.activeFocus)
+                        root.fail("Closing Left Sidebar via Ctrl+B dropped keyboard focus to null");
+                    keyClick(Qt.Key_B, Qt.ControlModifier);
+                    wait(40);
+                    if (!cloud.sidebarOpen)
+                        root.fail("Subsequent Ctrl+B failed after closing sidebar from search input");
+                    keyClick(Qt.Key_B, Qt.ControlModifier);
+                    wait(40);
+
+                    // Ctrl+Shift+S toggles Swarm Right Sidebar via real keyClick
+                    keyClick(Qt.Key_S, Qt.ControlModifier | Qt.ShiftModifier);
+                    wait(40);
+                    if (!cloud.swarmOpen)
+                        root.fail("Real Ctrl+Shift+S did not open Swarm Right Sidebar");
+                    keyClick(Qt.Key_S, Qt.ControlModifier | Qt.ShiftModifier);
+                    wait(40);
+                    if (cloud.swarmOpen)
+                        root.fail("Second real Ctrl+Shift+S did not close Swarm Right Sidebar");
+
+                    // Ctrl+Shift+N while wardrobeOpen=true in floating mode must keep popup open in Chat and preserve active project
+                    CompSvc.AquaMind.dismiss();
+                    wait(30);
+                    cloud.wardrobeOpen = true;
+                    wait(30);
+                    if (!cloud.visible || CompSvc.AquaMind.conversationOpen)
+                        root.fail("Wardrobe setup did not open floating popup without conversationOpen");
+                    const evNew = { key: Qt.Key_N, modifiers: Qt.ControlModifier | Qt.ShiftModifier, accepted: false };
+                    if (!cloud.handleChatboxShortcut(evNew) || !evNew.accepted)
+                        root.fail("Ctrl+Shift+N from Wardrobe was not accepted");
+                    wait(30);
+                    if (!cloud.visible || !CompSvc.AquaMind.conversationOpen || cloud.wardrobeOpen)
+                        root.fail("Ctrl+Shift+N from floating Wardrobe vanished popup instead of opening Chat");
+
                     console.log("COMP_BOOST_QOL_PASS");
-                    root.done = true;
-                    Qt.quit();
+                } catch (e) {
+                    console.error("COMP_BOOST_QOL_FAIL: " + String(e));
                 }
-            } catch (e) {
-                root.fail(String(e));
+                root.done = true;
+                shutdownTimer.start();
             }
         }
+    }
+
+    Timer {
+        id: shutdownTimer
+        interval: 30
+        repeat: false
+        onTriggered: Qt.quit()
+    }
+
+    Timer {
+        interval: 120
+        running: true
+        repeat: false
+        onTriggered: tc.runChecks()
     }
 }
 '''

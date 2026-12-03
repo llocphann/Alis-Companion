@@ -1679,12 +1679,26 @@ Item {
         }
         if (AquaMind.contextOpen && !root.embeddedMode)
             AquaMind.openChat();
+        const hadSidebarFocus = root.hasSidebarInputFocus || root._pendingFocusSidebarSearch;
         const nextOpen = !root.sidebarOpen;
         if (nextOpen && !root.canShowBothSidebarsSideBySide && root.swarmOpen)
             root.swarmOpen = false;
         root.sidebarOpen = nextOpen;
-        if (root.sidebarOpen && AquaMind.threads.length === 0)
-            AquaMind.refreshThreads();
+        if (root.sidebarOpen) {
+            if (AquaMind.threads.length === 0)
+                AquaMind.refreshThreads();
+        } else if (hadSidebarFocus) {
+            root._pendingFocusSidebarSearch = false;
+            root.wantsKeyboardFocus = true;
+            Qt.callLater(() => {
+                if (!root._destroyed && root.visible && !root.sidebarOpen) {
+                    if (root.editing && !root.voiceStageActive)
+                        root.focusPrimaryInput();
+                    else
+                        root.forceActiveFocus();
+                }
+            });
+        }
     }
     function openSidebarAndFocusSearch(): void {
         if (root.wardrobeOpen) {
@@ -1729,8 +1743,11 @@ Item {
             return true;
         }
         if (shift && event.key === Qt.Key_N) {
-            if (root.wardrobeOpen)
+            if (root.wardrobeOpen) {
                 root.wardrobeOpen = false;
+                if (!root.embeddedMode)
+                    AquaMind.openChat();
+            }
             if (root.pocketOpen) {
                 if (root.embeddedMode)
                     root.embeddedPocketOpen = false;
@@ -1739,6 +1756,8 @@ Item {
             }
             if (AquaMind.contextOpen && !root.embeddedMode)
                 AquaMind.openChat();
+            if (!root.embeddedMode && !AquaMind.conversationOpen)
+                AquaMind.openChat();
             const curProjId = String(AquaMind.activeThread?.projectId ?? "");
             AquaMind.createThread("", curProjId);
             root.focusPrimaryInput();
@@ -1746,10 +1765,23 @@ Item {
             return true;
         }
         if (shift && event.key === Qt.Key_S) {
-            if (root.swarmOpen)
+            if (root.swarmOpen) {
+                const hadSwarmFocus = root.hasSwarmInputFocus;
                 root.swarmOpen = false;
-            else
+                if (hadSwarmFocus) {
+                    root.wantsKeyboardFocus = true;
+                    Qt.callLater(() => {
+                        if (!root._destroyed && root.visible && !root.swarmOpen) {
+                            if (root.editing && !root.voiceStageActive)
+                                root.focusPrimaryInput();
+                            else
+                                root.forceActiveFocus();
+                        }
+                    });
+                }
+            } else {
                 root.openSwarm();
+            }
             event.accepted = true;
             return true;
         }
@@ -1880,7 +1912,11 @@ Item {
     readonly property bool mascotSideEligible: root.isMascotBubble && !root.mascotDodgedToTop && (root.mascotEffectivePlacement === "side" || root.mascotEffectivePlacement === "smart")
     readonly property real mascotHorizontalSideX: root.mascotSideEligible ? root.mascotBesideActorX : -1
     readonly property bool mascotSidePlaced: root.mascotSideEligible && root.mascotHorizontalSideX >= 0
-    readonly property bool mascotTopDodgeBesideActor: root.mascotDodgedToTop && root.actorEdge === "top" && root.mascotBesideActorX >= 0
+    readonly property bool mascotTopDodgeBesideActor: root.mascotDodgedToTop
+        && root.mascotBesideActorX >= 0
+        && (root.actorEdge === "top"
+            || ((root.actorEdge === "left" || root.actorEdge === "right")
+                && root.actorVisualTop < root.topSafeInset + root.height + root.anchorGap))
     x: embeddedMode ? 0 : (visible ? (
         root.mascotSidePlaced
             ? root.mascotHorizontalSideX
