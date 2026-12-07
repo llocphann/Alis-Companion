@@ -9,9 +9,9 @@ Ambient 3D liquid companions (**Aqua**, **Octo**, **Finn**, **Moby**, **Raya**, 
 
 ## Highlights
 
-- **6-Cast & 6-Tier Wardrobe** — Switch across Aqua, Octo, Finn, Moby, Raya, and Chomp with Bubble-Integrated Thinking and Common -> Mythic Wardrobe perks.
+- **6-Cast & 6-Tier Wardrobe** — Switch across Aqua, Octo, Finn, Moby, Raya, and Chomp with Bubble-Integrated Thinking, 3D screen-door camera occlusion fade, and Common -> Mythic Wardrobe perks.
 - **Frameless Chat, Ambient Cloud & Pocket** — Non-overlapping remark cloud, inline Left Edgebar Pocket, and Journal Mood/Energy/Weight check-in chips.
-- **Standalone `/swarm` Workspace** — Multi-agent `Board | Members | Graph` right sidebar synced directly with the Chatbox composer.
+- **Standalone `/swarm` Workspace** — Multi-agent `Board | Members | Graph` right sidebar featuring a layered DAG topology graph, symmetric role chips, and consolidated kickoff briefs synced directly with the Chatbox composer.
 - **Unified Nexus Vault RAG** — Indexes `<vault>/90_System/99_RAG/` via external FTS5 SQLite (`nexus_rag.db`) with live Alis telemetry tools.
 - **Voice & Adaptive Reasoning** — Sound-reactive waveform capture, `en-US-AvaMultilingualNeural` streaming TTS, and mmBERT Auto Thinking Effort.
 
@@ -20,6 +20,10 @@ Ambient 3D liquid companions (**Aqua**, **Octo**, **Finn**, **Moby**, **Raya**, 
 | Desktop Companion & Settings | Frameless Chatbox & Check-ins |
 | :---: | :---: |
 | ![Alis-Companion Desktop & Settings](assets/screenshots/companion-cast-thinking.png) | ![Alis-Companion Chatbox](assets/screenshots/companion-chat-swarm.png) |
+
+| Standalone `/swarm` · Board, Members & DAG Graph | |
+| :---: | :---: |
+| ![Alis-Companion Swarm DAG Graph](assets/screenshots/companion-swarm-graph.png) | |
 
 ## Installation
 

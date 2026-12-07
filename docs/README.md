@@ -14,6 +14,7 @@ Human-readable Markdown knowledge notes live inside the active Nexus Vault under
 ## Runtime IPC, History Sync & Nexus Save
 
 - **Daemonized Hot IPC**: Hot `local_mind.py` workers in `services/AquaMind.qml` route through `--use-daemon` (`scripts/aqua/companion_daemon.py` Unix socket) with automatic single-shot fallback under isolated test runs, eliminating repeated cold Python startups.
+- **Layered Swarm DAG Graph & 3D Screen-Door Occlusion Fade**: `AquaSwarmPane.qml` renders consolidated kickoff briefs, symmetric 264/320/480px role chips, and an interactive layered DAG Graph, while `WaterDropletBody.qml` uses screen-door camera occlusion fading when ambient overlays cross the cast viewport.
 - **SQLite-Synced Regenerate**: Regenerating the latest assistant bubble deletes the discarded turn in `history_store.py` (`history_delete_last_turn`) across `messages`, `thread_messages`, `message_meta`, `message_surfaces`, and `messages_fts` before re-sending, preventing resurrected replies on restart.
 - **One-Click Save to Nexus**: Assistant bubbles in `AquaTalkCloud.qml` expose a 1-click Save to Nexus action delegating cleanly to `AlisIntergration.nexus.createNoteWithContent` (or `createNoteInFolder` fallback) when Nexus is enabled.
 
