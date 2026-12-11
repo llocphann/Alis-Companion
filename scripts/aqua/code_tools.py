@@ -95,10 +95,18 @@ def search_code(workspace_dir, query, max_results=20):
                     continue
                 f_str, line_no, snippet = parts
                 fpath = Path(f_str)
-                if fpath.is_symlink():
+                if (
+                    is_symlink_raw(fpath, root_dir=root)
+                    or fpath.is_symlink()
+                    or is_forbidden_path(fpath)
+                    or is_sensitive_path(fpath)
+                ):
+                    continue
+                resolved_match = fpath.resolve(strict=False)
+                if is_forbidden_path(resolved_match) or is_sensitive_path(resolved_match):
                     continue
                 try:
-                    rel = str(fpath.resolve(strict=False).relative_to(root))
+                    rel = str(resolved_match.relative_to(root))
                 except ValueError:
                     continue
                 matches.append({
@@ -252,7 +260,22 @@ def query_lsp(workspace_dir, action="symbols", symbol="", file_path="", language
 
     # Collect workspace symbols and definitions safely
     all_symbols = []
-    target_files = [Path(root / file_path).resolve(strict=False)] if file_path else files
+    if file_path:
+        raw_fp = Path(file_path)
+        cand_raw = raw_fp if raw_fp.is_absolute() else (root / raw_fp)
+        if is_symlink_raw(cand_raw, root_dir=root) or is_forbidden_path(cand_raw) or is_sensitive_path(cand_raw):
+            raise CodeToolError("forbidden_path", f"Access to sensitive or symlink path '{file_path}' is blocked.")
+        cand_resolved = cand_raw.resolve(strict=False)
+        if not cand_resolved.is_relative_to(root):
+            raise CodeToolError("path_outside_workspace", f"File '{file_path}' is outside workspace '{root}'.")
+        if is_forbidden_path(cand_resolved) or is_sensitive_path(cand_resolved):
+            raise CodeToolError("forbidden_path", f"Access to sensitive path '{file_path}' is blocked.")
+        target_files = [cand_resolved]
+    else:
+        target_files = [
+            p for p in files
+            if not is_forbidden_path(p) and not is_sensitive_path(p) and p.is_relative_to(root)
+        ]
     for fpath in target_files:
         if fpath in files:
             all_symbols.extend(extract_file_symbols(fpath, root))
@@ -290,8 +313,12 @@ def query_lsp(workspace_dir, action="symbols", symbol="", file_path="", language
     if action == "diagnostics":
         diagnostics = []
         for fpath in target_files[:40]:
+            if is_forbidden_path(fpath) or is_sensitive_path(fpath):
+                continue
+            if not fpath.is_relative_to(root):
+                raise CodeToolError("path_outside_workspace", f"File '{fpath}' is outside workspace '{root}'.")
             rel = str(fpath.relative_to(root))
-            if fpath.suffix == ".py":
+            if fpath.suffix == ".py" and fpath.is_file() and not fpath.is_symlink():
                 try:
                     source = fpath.read_text(encoding="utf-8")
                     ast.parse(source, filename=rel)
@@ -323,7 +350,17 @@ def run_project_tests(workspace_dir, command=None, timeout_sec=30.0):
     elif (root / "Cargo.toml").is_file():
         cmd = ["cargo", "test", "--offline"]
     else:
-        py_tests = sorted(root.glob("**/test*.py"))
+        py_tests: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
+            for fname in sorted(filenames):
+                if fname.startswith("test") and fname.endswith(".py"):
+                    cand = Path(dirpath) / fname
+                    if not cand.is_symlink() and not is_forbidden_path(cand) and not is_sensitive_path(cand):
+                        py_tests.append(cand)
+                        break
+            if py_tests:
+                break
         if py_tests:
             cmd = ["python3", str(py_tests[0])]
         else:
@@ -848,6 +885,7 @@ def read_file(file_path, max_chars=24000, start_line=1, end_line=250):
         "format": fmt,
         "text": clipped,
         "content": clipped,
+        "truncated": len(full_text) > limit,
         "paragraphs": paragraphs,
         "tables": tables,
         "markdownTables": markdown_tables,
@@ -1408,13 +1446,17 @@ def convert_or_create_document(source_path_or_content, output_path, title=""):
 
     src_text = ""
     src_is_file = False
+    src_truncated = False
+    max_conv_chars = 200_000
     if isinstance(source_path_or_content, Path):
         cand = source_path_or_content.expanduser().resolve(strict=False)
         if cand.exists() and cand.is_file():
             if rag_store.is_forbidden_path(cand):
                 return {"ok": False, "error": "forbidden_path", "path": str(cand)}
             src_is_file = True
-            src_text = read_file(cand).get("text", "")
+            r_info = read_file(cand, max_chars=max_conv_chars)
+            src_text = str(r_info.get("text") or "")
+            src_truncated = bool(r_info.get("truncated", False))
     else:
         raw_src = str(source_path_or_content or "")
         if "\n" not in raw_src and len(raw_src.strip()) <= 512 and raw_src.strip():
@@ -1424,11 +1466,17 @@ def convert_or_create_document(source_path_or_content, output_path, title=""):
                     if rag_store.is_forbidden_path(cand):
                         return {"ok": False, "error": "forbidden_path", "path": str(cand)}
                     src_is_file = True
-                    src_text = read_file(cand).get("text", "")
+                    r_info = read_file(cand, max_chars=max_conv_chars)
+                    src_text = str(r_info.get("text") or "")
+                    src_truncated = bool(r_info.get("truncated", False))
             except OSError:
                 src_is_file = False
         if not src_is_file:
-            src_text = raw_src
+            if len(raw_src) > max_conv_chars:
+                src_text = raw_src[:max_conv_chars]
+                src_truncated = True
+            else:
+                src_text = raw_src
 
     doc_title = str(title or "").strip()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1454,6 +1502,7 @@ def convert_or_create_document(source_path_or_content, output_path, title=""):
         "bytes": out.stat().st_size if out.exists() else 0,
         "title": doc_title or out.stem,
         "sourceWasFile": src_is_file,
+        "truncated": src_truncated,
     }
 
 

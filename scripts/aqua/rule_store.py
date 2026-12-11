@@ -180,28 +180,40 @@ def load_rules_state(now_ms=None):
     }
 
 
+def _save_rules_state_unlocked(state):
+    path = _state_file()
+    payload = (json.dumps(state, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".agent_rules_", dir=str(path.parent))
+    fd_handed = False
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd_handed = True
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    finally:
+        if not fd_handed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def save_rules_state(state):
     path = _state_file()
     lock_path = path.with_suffix(".lock")
-    payload = (json.dumps(state, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("utf-8")
     with open(lock_path, "a+") as lock_f:
         fcntl.flock(lock_f, fcntl.LOCK_EX)
         try:
-            fd, tmp_name = tempfile.mkstemp(prefix=".agent_rules_", dir=str(path.parent))
-            try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, path)
-                os.chmod(path, 0o600)
-            finally:
-                if os.path.exists(tmp_name):
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
+            _save_rules_state_unlocked(state)
         finally:
             fcntl.flock(lock_f, fcntl.LOCK_UN)
 
@@ -436,66 +448,82 @@ def evaluate_triggers(
 ):
     """Evaluate whether a proactive rule should fire right now, enforcing all safety gates."""
     ts = _now_ms(now_ms)
-    state = load_rules_state(ts)
+    lock_path = _state_file().with_suffix(".lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            state = load_rules_state(ts)
 
-    if state.get("globalStop", False):
-        return {"triggered": [], "didTrigger": False, "reason": "global_stop_active"}
-    if active_run_busy:
-        return {"triggered": [], "didTrigger": False, "reason": "single_active_run_busy"}
-    if screen_locked:
-        return {"triggered": [], "didTrigger": False, "reason": "screen_locked"}
-    if fullscreen_active:
-        return {"triggered": [], "didTrigger": False, "reason": "fullscreen_blocked"}
-    if quiet_hours_active:
-        return {"triggered": [], "didTrigger": False, "reason": "quiet_hours_blocked"}
-    if focus_active and event_type != "focus_end":
-        return {"triggered": [], "didTrigger": False, "reason": "focus_mode_active"}
+            if state.get("globalStop", False):
+                return {"triggered": [], "didTrigger": False, "reason": "global_stop_active"}
+            if active_run_busy:
+                return {"triggered": [], "didTrigger": False, "reason": "single_active_run_busy"}
+            if screen_locked:
+                return {"triggered": [], "didTrigger": False, "reason": "screen_locked"}
+            if fullscreen_active:
+                return {"triggered": [], "didTrigger": False, "reason": "fullscreen_blocked"}
+            if quiet_hours_active:
+                return {"triggered": [], "didTrigger": False, "reason": "quiet_hours_blocked"}
+            if focus_active and event_type != "focus_end":
+                return {"triggered": [], "didTrigger": False, "reason": "focus_mode_active"}
 
-    today = _today_str(ts)
-    dedup_key = trigger_key or f"{event_type}:{event_id}:{time_hm}:{today}"
-    if dedup_key in state.get("processedKeys", []):
-        if ts - int(state.get("lastStartupMs", 0)) < 10_000:
-            return {"triggered": [], "didTrigger": False, "reason": "startup_grace"}
-        return {"triggered": [], "didTrigger": False, "reason": "duplicate_trigger_suppressed"}
-    if ts - int(state.get("lastStartupMs", 0)) < 10_000:
-        return {"triggered": [], "didTrigger": False, "reason": "startup_grace"}
+            today = _today_str(ts)
+            dedup_key = trigger_key or f"{event_type}:{event_id}:{time_hm}:{today}"
+            if dedup_key in state.get("processedKeys", []):
+                if ts - int(state.get("lastStartupMs", 0)) < 10_000:
+                    return {"triggered": [], "didTrigger": False, "reason": "startup_grace"}
+                return {"triggered": [], "didTrigger": False, "reason": "duplicate_trigger_suppressed"}
+            if ts - int(state.get("lastStartupMs", 0)) < 10_000:
+                return {"triggered": [], "didTrigger": False, "reason": "startup_grace"}
 
-    for rule in state["rules"]:
-        if not rule.get("enabled", False) or rule.get("triggerType") != event_type:
-            continue
-        spec = rule.get("triggerSpec", {})
-        if event_type == "planner_event" and spec.get("eventId") != str(event_id):
-            continue
-        if event_type == "schedule_time" and spec.get("timeHm") != str(time_hm):
-            continue
+            exhausted_rule_id = ""
+            for rule in state["rules"]:
+                if not rule.get("enabled", False) or rule.get("triggerType") != event_type:
+                    continue
+                spec = rule.get("triggerSpec", {})
+                if event_type == "planner_event" and spec.get("eventId") != str(event_id):
+                    continue
+                if event_type == "schedule_time" and spec.get("timeHm") != str(time_hm):
+                    continue
 
-        # Reset daily counter if date changed
-        if rule.get("lastRunDate") != today:
-            rule["lastRunDate"] = today
-            rule["runsToday"] = 0
-        max_daily = int(rule.get("budget", {}).get("maxRunsPerDay", 2))
-        if int(rule.get("runsToday", 0)) >= max_daily:
-            return {"triggered": [], "didTrigger": False, "reason": "daily_rule_budget_exhausted", "ruleId": rule["ruleId"]}
+                # Reset daily counter if date changed
+                if rule.get("lastRunDate") != today:
+                    rule["lastRunDate"] = today
+                    rule["runsToday"] = 0
+                max_daily = int(rule.get("budget", {}).get("maxRunsPerDay", 2))
+                if int(rule.get("runsToday", 0)) >= max_daily:
+                    if not exhausted_rule_id:
+                        exhausted_rule_id = str(rule.get("ruleId") or "")
+                    continue
 
-        rule["runsToday"] = int(rule.get("runsToday", 0)) + 1
-        rule["lastRunDate"] = today
-        state["processedKeys"] = (state.get("processedKeys", []) + [dedup_key])[-128:]
-        state["updatedAtMs"] = ts
-        save_rules_state(state)
-        fired_rule = {
-            **rule,
-            "budget": {
-                **(rule.get("budget") or {}),
-                "allowGuiTakeover": False,
-            },
-            "allowGuiTakeover": False,
-            "userActivelyWorking": bool(user_actively_typing),
-        }
-        return {
-            "triggered": [fired_rule],
-            "didTrigger": True,
-            "reason": "ok",
-            "rule": fired_rule,
-        }
+                rule["runsToday"] = int(rule.get("runsToday", 0)) + 1
+                rule["lastRunDate"] = today
+                state["processedKeys"] = (state.get("processedKeys", []) + [dedup_key])[-128:]
+                state["updatedAtMs"] = ts
+                _save_rules_state_unlocked(state)
+                fired_rule = {
+                    **rule,
+                    "budget": {
+                        **(rule.get("budget") or {}),
+                        "allowGuiTakeover": False,
+                    },
+                    "allowGuiTakeover": False,
+                    "userActivelyWorking": bool(user_actively_typing),
+                }
+                return {
+                    "triggered": [fired_rule],
+                    "didTrigger": True,
+                    "reason": "ok",
+                    "rule": fired_rule,
+                }
 
-    return {"triggered": [], "didTrigger": False, "reason": "no_matching_rule"}
+            if exhausted_rule_id:
+                return {
+                    "triggered": [],
+                    "didTrigger": False,
+                    "reason": "daily_rule_budget_exhausted",
+                    "ruleId": exhausted_rule_id,
+                }
+            return {"triggered": [], "didTrigger": False, "reason": "no_matching_rule"}
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)

@@ -259,7 +259,7 @@ function validateActionSpec(action, opts, dataModel, scopeList) {
             } else if (!isSafeClientAction(args.action)) {
                 return false
             }
-        } else if (fc.call === "openFile") {
+        } else if (fc.call === "openFile" || fc.call === "revealFile") {
             const pPtr = extractPointer(args.path)
             if (pPtr) {
                 if (checkPointerArgs) {

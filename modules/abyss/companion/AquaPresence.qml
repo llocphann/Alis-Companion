@@ -290,11 +290,13 @@ Item {
         advance()
         return traveling
     }
+    property bool _live: true
+    Component.onDestruction: _live = false
     function scheduleHomeReturn(): void {
         homeReturnDeadline.stop()
     }
     function returnToHome(immediate = false): bool {
-        if (!permitted || occluded || !Scene.valid(scene) || !homeEdge || requestedReveal<=0 || Date.now()<hiddenUntil) return false
+        if (!root._live || !permitted || occluded || !Scene.valid(scene) || !homeEdge || requestedReveal<=0 || Date.now()<hiddenUntil) return false
         const home=homePlacement()
         if (!home.qualified || !Scene.clearAt(scene,home)) return false
         homeReturnDeadline.stop()
@@ -505,7 +507,7 @@ Item {
         scheduleHomeReturn()
     }
     function synchronize(): void {
-        if (!initialized) return
+        if (!root._live || !initialized) return
         if (!permitted || occluded || !Scene.valid(scene)) {hideImmediately();return}
         if (handoffActive) return
         if (hiddenUntil>Date.now()) {
@@ -540,6 +542,7 @@ Item {
         if (requestedReveal<.99) pause()
     }
     function pause(force = false): void {
+        if (!root._live) return
         if (portalActive) {
             if (force || interactionHeld || !motionEnabled || !permitted || requestedReveal<.99) {
                 clearMotion()
@@ -782,7 +785,7 @@ Item {
         if (!water.qualified || !moveTo(water.placement,true)) hideImmediately()
     }
     function explore(): void {
-        if (!canExplore || traveling || directed || travelId===0) return
+        if (!root._live || !canExplore || traveling || directed || travelId===0) return
         const here=position(), support=Scene.supportAt(scene,here)
         if (!support) {
             const floor=Scene.landingBelow(scene,here)
@@ -829,7 +832,7 @@ Item {
             surfaceDeadline.start()
     }
     function offerSurface(): void {
-        if (!surfaceDue || !canExplore || traveling || directed) return
+        if (!root._live || !surfaceDue || !canExplore || traveling || directed) return
         surfaceDue=false
         const candidates=Scene.surfacePoints(scene)
         // One 62% offer after a stable surface has remained open. Hover/task
@@ -873,6 +876,7 @@ Item {
         return false
     }
     function reconcileScene(): void {
+        if (!root._live) return
         if (!permitted || occluded || !Scene.valid(scene)) {hideImmediately();return}
         if (handoffActive) return
         if (portalActive) {

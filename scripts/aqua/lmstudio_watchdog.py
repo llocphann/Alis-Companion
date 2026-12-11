@@ -84,6 +84,25 @@ def get_system_and_gpu_memory_mb() -> tuple[int, int]:
     return mem_avail_mb, gtt_free_mb
 
 
+_LMSTUDIO_MARKERS = ("lmstudio", ".lmstudio", "lm-studio", "lm_studio")
+
+
+def _is_lmstudio_llama_cmdline(cmdline: str, *, is_gdb: bool = False) -> bool:
+    """Return True only when a llama worker executable (or gdb targeting it) clearly belongs to LM Studio."""
+    raw = str(cmdline or "")
+    if not raw.strip():
+        return False
+    low_full = raw.replace("\x00", " ").lower()
+    if "ollama" in low_full:
+        return False
+    if is_gdb:
+        return any(marker in low_full for marker in _LMSTUDIO_MARKERS)
+    # Require the executable itself (argv[0]) to belong to LM Studio so standalone user
+    # `llama-server -m ~/.lmstudio/models/...` is never misidentified and killed.
+    argv0 = (raw.split("\x00", 1)[0] if "\x00" in raw else raw.strip().split()[0]).lower()
+    return any(marker in argv0 for marker in _LMSTUDIO_MARKERS)
+
+
 def find_lmstudio_worker_pids(
     cache_ttl_sec: float = _PID_SCAN_TTL_SEC,
     force_refresh: bool = False,
@@ -111,11 +130,14 @@ def find_lmstudio_worker_pids(
                     with open(f"/proc/{name}/comm", "rb") as cf:
                         comm = cf.read(64).decode("utf-8", errors="replace").strip().lower()
                     if "llama" in comm:
-                        llama_pids.append(int(name))
+                        with open(f"/proc/{name}/cmdline", "rb") as cmdf:
+                            cmdline = cmdf.read(4096).decode("utf-8", errors="replace")
+                        if _is_lmstudio_llama_cmdline(cmdline, is_gdb=False):
+                            llama_pids.append(int(name))
                     elif comm == "gdb":
                         with open(f"/proc/{name}/cmdline", "rb") as cmdf:
-                            cmdline = cmdf.read(4096).decode("utf-8", errors="replace").lower()
-                        if "llama" in cmdline or "lmstudio" in cmdline:
+                            cmdline = cmdf.read(4096).decode("utf-8", errors="replace")
+                        if _is_lmstudio_llama_cmdline(cmdline, is_gdb=True):
                             gdb_pids.append(int(name))
                 except OSError:
                     continue
@@ -145,7 +167,10 @@ def kill_runaway_lmstudio_workers(
     else:
         llama_pids, gdb_pids = find_lmstudio_worker_pids(force_refresh=not only_gdb)
     targets = gdb_pids if only_gdb else (gdb_pids + llama_pids)
+    protected_pids = {1, os.getpid(), os.getppid()}
     for pid in targets:
+        if pid in protected_pids or pid <= 1:
+            continue
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:

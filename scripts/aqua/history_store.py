@@ -255,6 +255,21 @@ def _migrate_to_v2(db: sqlite3.Connection) -> None:
         db.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, thread_id UNINDEXED, content_folded, tokenize='unicode61')"
         )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS trg_messages_after_delete_fts
+               AFTER DELETE ON messages
+               BEGIN
+                   DELETE FROM messages_fts WHERE message_id = OLD.id;
+               END"""
+        )
+        orphan_row = db.execute(
+            "SELECT 1 FROM messages_fts WHERE CAST(message_id AS INTEGER) NOT IN (SELECT id FROM messages) LIMIT 1"
+        ).fetchone()
+        if orphan_row is not None:
+            db.execute(
+                "DELETE FROM messages_fts WHERE CAST(message_id AS INTEGER) NOT IN (SELECT id FROM messages)"
+            )
+            db.execute("DELETE FROM state_kv WHERE key='fts_sync_sig'")
     except sqlite3.Error:
         pass
 
@@ -347,21 +362,73 @@ def _migrate_to_v3(db: sqlite3.Connection) -> None:
         db.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, thread_id UNINDEXED, content_folded, tokenize='unicode61')"
         )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS trg_messages_after_delete_fts
+               AFTER DELETE ON messages
+               BEGIN
+                   DELETE FROM messages_fts WHERE message_id = OLD.id;
+               END"""
+        )
+        orphan_row = db.execute(
+            "SELECT 1 FROM messages_fts WHERE CAST(message_id AS INTEGER) NOT IN (SELECT id FROM messages) LIMIT 1"
+        ).fetchone()
+        if orphan_row is not None:
+            db.execute(
+                "DELETE FROM messages_fts WHERE CAST(message_id AS INTEGER) NOT IN (SELECT id FROM messages)"
+            )
+            db.execute("DELETE FROM state_kv WHERE key='fts_sync_sig'")
     except sqlite3.Error:
         pass
     db.execute("PRAGMA user_version = 3")
 
 
+def _ensure_fts_purge_trigger(db: sqlite3.Connection) -> bool:
+    """Idempotently install AFTER DELETE trigger on messages and purge legacy FTS orphans."""
+    try:
+        done_row = db.execute(
+            "SELECT value FROM state_kv WHERE key='fts_purge_trigger_v1'"
+        ).fetchone()
+        if done_row and str(done_row[0] or "") == "1":
+            return False
+        db.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, thread_id UNINDEXED, content_folded, tokenize='unicode61')"
+        )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS trg_messages_after_delete_fts
+               AFTER DELETE ON messages
+               BEGIN
+                   DELETE FROM messages_fts WHERE message_id = OLD.id;
+               END"""
+        )
+        orphan_row = db.execute(
+            "SELECT 1 FROM messages_fts WHERE CAST(message_id AS INTEGER) NOT IN (SELECT id FROM messages) LIMIT 1"
+        ).fetchone()
+        if orphan_row is not None:
+            db.execute(
+                "DELETE FROM messages_fts WHERE CAST(message_id AS INTEGER) NOT IN (SELECT id FROM messages)"
+            )
+            db.execute("DELETE FROM state_kv WHERE key='fts_sync_sig'")
+        db.execute(
+            "INSERT OR REPLACE INTO state_kv(key, value) VALUES('fts_purge_trigger_v1', '1')"
+        )
+        return True
+    except sqlite3.Error:
+        return False
+
+
 def _ensure_schema_and_migrate(db: sqlite3.Connection) -> bool:
     uv_row = db.execute("PRAGMA user_version").fetchone()
     uv = int(uv_row[0] or 0) if uv_row else 0
-    if uv >= 3:
-        return False
+    changed = False
     if uv < 2:
         _migrate_to_v2(db)
+        changed = True
     if uv < 3:
         _migrate_to_v3(db)
-    return True
+        changed = True
+    if _ensure_fts_purge_trigger(db):
+        changed = True
+    return changed
 
 
 def _connect() -> sqlite3.Connection:
@@ -738,6 +805,16 @@ def _trim(db: sqlite3.Connection, thread_id: str) -> None:
                )""",
             (thread_id, cutoff[0]),
         )
+        try:
+            db.execute(
+                """DELETE FROM messages_fts WHERE CAST(message_id AS INTEGER) IN (
+                       SELECT message_id FROM thread_messages WHERE thread_id=? AND message_id<?
+                   )""",
+                (thread_id, cutoff[0]),
+            )
+            db.execute("DELETE FROM state_kv WHERE key='fts_sync_sig'")
+        except sqlite3.Error:
+            pass
         db.execute(
             "DELETE FROM thread_messages WHERE thread_id=? AND message_id<?",
             (thread_id, cutoff[0]),
@@ -1258,6 +1335,11 @@ def clear(thread_id: str | None = None) -> None:
                 "DELETE FROM messages WHERE id IN (SELECT message_id FROM thread_messages WHERE thread_id=?)",
                 (tid,),
             )
+            try:
+                db.execute("DELETE FROM messages_fts WHERE thread_id=?", (tid,))
+                db.execute("DELETE FROM state_kv WHERE key='fts_sync_sig'")
+            except sqlite3.Error:
+                pass
             db.execute("DELETE FROM thread_messages WHERE thread_id=?", (tid,))
             db.execute(
                 "UPDATE threads SET title=?, updated_ms=? WHERE id=?",
@@ -1514,6 +1596,11 @@ def execute_thread_action(payload: dict) -> dict:
                     "DELETE FROM messages WHERE id IN (SELECT message_id FROM thread_messages WHERE thread_id=?)",
                     (target_id,),
                 )
+                try:
+                    db.execute("DELETE FROM messages_fts WHERE thread_id=?", (target_id,))
+                    db.execute("DELETE FROM state_kv WHERE key='fts_sync_sig'")
+                except sqlite3.Error:
+                    pass
                 db.execute("DELETE FROM thread_messages WHERE thread_id=?", (target_id,))
                 db.execute("DELETE FROM threads WHERE id=?", (target_id,))
                 _cleanup_session_ephemera(target_id)
@@ -1571,6 +1658,11 @@ def execute_thread_action(payload: dict) -> dict:
                     "DELETE FROM messages WHERE id IN (SELECT message_id FROM thread_messages WHERE thread_id=?)",
                     (target_id,),
                 )
+                try:
+                    db.execute("DELETE FROM messages_fts WHERE thread_id=?", (target_id,))
+                    db.execute("DELETE FROM state_kv WHERE key='fts_sync_sig'")
+                except sqlite3.Error:
+                    pass
                 db.execute("DELETE FROM thread_messages WHERE thread_id=?", (target_id,))
                 db.execute("UPDATE threads SET updated_ms=? WHERE id=?", (now, target_id))
                 _cleanup_session_ephemera(target_id)
@@ -1721,24 +1813,33 @@ def execute_thread_action(payload: dict) -> dict:
                     wm_row = db.execute("SELECT value FROM state_kv WHERE key='fts_sync_sig'").fetchone()
                     cur_sig = f"{max_mid}:{total_msgs}"
                     if not wm_row or str(wm_row[0] or "") != cur_sig:
-                        db.execute("DELETE FROM messages_fts")
+                        db.execute(
+                            "DELETE FROM messages_fts WHERE CAST(message_id AS INTEGER) NOT IN (SELECT id FROM messages)"
+                        )
+                        existing_fts_ids = {
+                            int(r[0])
+                            for r in db.execute("SELECT CAST(message_id AS INTEGER) FROM messages_fts").fetchall()
+                        }
                         all_m_rows = db.execute(
                             """SELECT m.id, COALESCE(tm.thread_id, ?), m.content
                                FROM messages m
                                LEFT JOIN thread_messages tm ON tm.message_id = m.id""",
                             (DEFAULT_THREAD_ID,),
                         ).fetchall()
-                        db.executemany(
-                            "INSERT INTO messages_fts(message_id, thread_id, content_folded) VALUES (?, ?, ?)",
-                            [
-                                (
-                                    int(mid),
-                                    str(mtid or DEFAULT_THREAD_ID),
-                                    knowledge_index.fold_text(str(mc or ""), include_cjk_bigrams=True),
-                                )
-                                for mid, mtid, mc in all_m_rows
-                            ],
-                        )
+                        missing_rows = [
+                            (
+                                int(mid),
+                                str(mtid or DEFAULT_THREAD_ID),
+                                knowledge_index.fold_text(str(mc or ""), include_cjk_bigrams=True),
+                            )
+                            for mid, mtid, mc in all_m_rows
+                            if int(mid) not in existing_fts_ids
+                        ]
+                        if missing_rows:
+                            db.executemany(
+                                "INSERT INTO messages_fts(message_id, thread_id, content_folded) VALUES (?, ?, ?)",
+                                missing_rows,
+                            )
                         db.execute(
                             "INSERT OR REPLACE INTO state_kv(key, value) VALUES ('fts_sync_sig', ?)",
                             (cur_sig,),
@@ -1810,18 +1911,31 @@ def execute_thread_action(payload: dict) -> dict:
                     turn_idx = -1
                     snippet = ""
                     matched_role = ""
+                    def _find_folded_orig_pos(raw_text: str, needles: list[str]) -> int:
+                        if not raw_text or not needles:
+                            return -1
+                        f_parts: list[str] = []
+                        orig_map: list[int] = []
+                        for o_idx, ch in enumerate(raw_text):
+                            cf = knowledge_index.fold_text(ch)
+                            if cf:
+                                f_parts.append(cf)
+                                orig_map.extend([o_idx] * len(cf))
+                        folded_joined = "".join(f_parts)
+                        for nd in needles:
+                            if not nd:
+                                continue
+                            fp = folded_joined.find(nd)
+                            if fp != -1 and fp < len(orig_map):
+                                return orig_map[fp]
+                        return -1
+
                     for idx, (m_role, m_content) in enumerate(msg_rows):
                         c_str = str(m_content or "")
                         pos = c_str.lower().find(q_lower)
                         if pos == -1 and q_folded:
-                            f_str = knowledge_index.fold_text(c_str)
-                            pos = f_str.find(q_folded)
-                            if pos == -1 and fts_terms:
-                                for ft in fts_terms:
-                                    p_ft = f_str.find(ft)
-                                    if p_ft != -1:
-                                        pos = p_ft
-                                        break
+                            needles = [q_folded] + list(fts_terms or [])
+                            pos = _find_folded_orig_pos(c_str, needles)
                         if pos != -1:
                             turn_idx = idx
                             matched_role = str(m_role or "user")
@@ -2017,6 +2131,11 @@ def execute_thread_action(payload: dict) -> dict:
                             "DELETE FROM messages WHERE id IN (SELECT message_id FROM thread_messages WHERE thread_id=?)",
                             (tid_item,),
                         )
+                        try:
+                            db.execute("DELETE FROM messages_fts WHERE thread_id=?", (tid_item,))
+                            db.execute("DELETE FROM state_kv WHERE key='fts_sync_sig'")
+                        except sqlite3.Error:
+                            pass
                         db.execute("DELETE FROM thread_messages WHERE thread_id=?", (tid_item,))
                     db.execute("DELETE FROM threads WHERE project_id=?", (proj_id,))
                 else:

@@ -21,7 +21,8 @@ import threading
 import time
 from typing import Any
 
-_ACTIVE_CHILD: subprocess.Popen | None = None
+_CHILDREN_LOCK = threading.Lock()
+_ACTIVE_CHILDREN: set[subprocess.Popen] = set()
 _STOPPING = False
 
 
@@ -82,29 +83,106 @@ class _EdgeSynthSession:
         self._loop = None
 
 
-def _cleanup_child() -> None:
-    global _ACTIVE_CHILD
-    proc = _ACTIVE_CHILD
-    _ACTIVE_CHILD = None
-    if proc is not None and proc.poll() is None:
-        try:
+def _terminate_proc(proc: subprocess.Popen, wait_sec: float = 1.5) -> None:
+    if proc.poll() is not None:
+        return
+    pgid = getattr(proc, "pid", 0) or 0
+    try:
+        if pgid > 1:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            except OSError:
+                proc.terminate()
+        else:
             proc.terminate()
-            proc.wait(timeout=1.5)
-        except Exception:
-            try:
+        proc.wait(timeout=wait_sec)
+    except Exception:
+        try:
+            if pgid > 1:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+            else:
                 proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=1.5)
-            except Exception:
-                pass
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=wait_sec)
+        except Exception:
+            pass
+
+
+def _register_child(proc: subprocess.Popen) -> bool:
+    with _CHILDREN_LOCK:
+        if _STOPPING:
+            should_kill = True
+        else:
+            _ACTIVE_CHILDREN.add(proc)
+            should_kill = False
+    if should_kill:
+        _terminate_proc(proc, wait_sec=0.5)
+        return False
+    return True
+
+
+def _unregister_child(proc: subprocess.Popen) -> None:
+    with _CHILDREN_LOCK:
+        _ACTIVE_CHILDREN.discard(proc)
+
+
+def _run_tracked_subprocess(cmd: list[str], timeout_sec: float) -> int:
+    if _STOPPING:
+        return -1
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return -1
+    if not _register_child(proc):
+        return -1
+    try:
+        return int(proc.wait(timeout=timeout_sec))
+    except Exception:
+        _terminate_proc(proc, wait_sec=1.0)
+        return -1
+    finally:
+        _unregister_child(proc)
+
+
+def _cleanup_child() -> None:
+    with _CHILDREN_LOCK:
+        procs = list(_ACTIVE_CHILDREN)
+        _ACTIVE_CHILDREN.clear()
+    for proc in procs:
+        _terminate_proc(proc, wait_sec=1.5)
 
 
 def _handle_signal(_signum: int, _frame) -> None:
+    """Async-signal-safe stop trigger: never acquire _CHILDREN_LOCK here (main thread may hold it)."""
     global _STOPPING
     _STOPPING = True
-    _cleanup_child()
+    try:
+        for proc in tuple(_ACTIVE_CHILDREN):
+            pid = getattr(proc, "pid", 0) or 0
+            if pid > 1:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except OSError:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+    except Exception:
+        pass
     raise SystemExit(0)
 
 
@@ -138,12 +216,9 @@ def _synth_edge_mp3(
             if _STOPPING:
                 return False
             try:
-                subprocess.run(
+                _run_tracked_subprocess(
                     [edge_cli, "--voice", voice, "--rate", attempt_rate, "--text", text, "--write-media", str(out_mp3)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=9.0,
-                    check=False,
+                    timeout_sec=9.0,
                 )
                 if out_mp3.is_file() and out_mp3.stat().st_size > 128:
                     return True
@@ -174,12 +249,9 @@ def _prepare_chunk(
         return out_mp3, temps
     if play_bin and ffmpeg_bin:
         try:
-            subprocess.run(
+            _run_tracked_subprocess(
                 [ffmpeg_bin, "-y", "-loglevel", "quiet", "-threads", "1", "-i", str(out_mp3), "-threads", "1", str(out_wav)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=4.5,
-                check=False,
+                timeout_sec=4.5,
             )
             if out_wav.is_file() and out_wav.stat().st_size > 64:
                 return out_wav, temps
@@ -189,7 +261,6 @@ def _prepare_chunk(
 
 
 def _play_file(path: Path, play_bin: str, ffplay_bin: str, mpv_bin: str = "") -> None:
-    global _ACTIVE_CHILD
     if _STOPPING or not path or not path.is_file():
         return
     if path.suffix.lower() == ".wav" and play_bin:
@@ -204,30 +275,7 @@ def _play_file(path: Path, play_bin: str, ffplay_bin: str, mpv_bin: str = "") ->
         cmd = [play_bin, str(path)]
     else:
         return
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError:
-        return
-    _ACTIVE_CHILD = proc
-    try:
-        proc.wait(timeout=45.0)
-    except Exception:
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    pass
-    finally:
-        if _ACTIVE_CHILD is proc:
-            _ACTIVE_CHILD = None
+    _run_tracked_subprocess(cmd, timeout_sec=45.0)
 
 
 def _run_stream_queue(
@@ -286,7 +334,7 @@ def _run_stream_queue(
 
     def _reader_worker() -> None:
         offset = 0
-        partial = ""
+        partial_bytes = b""
         last_activity = time.monotonic()
         eof_seen = False
         try:
@@ -295,18 +343,18 @@ def _run_stream_queue(
                     break
                 if queue_file.is_file():
                     try:
-                        with open(queue_file, "r", encoding="utf-8", errors="replace") as fh:
+                        with open(queue_file, "rb") as fh:
                             fh.seek(offset)
                             chunk = fh.read()
                             offset = fh.tell()
                     except OSError:
-                        chunk = ""
+                        chunk = b""
                     if chunk:
                         last_activity = time.monotonic()
-                        partial += chunk
-                        while "\n" in partial:
-                            line, partial = partial.split("\n", 1)
-                            clean_line = line.strip()
+                        partial_bytes += chunk
+                        while b"\n" in partial_bytes:
+                            raw_line, partial_bytes = partial_bytes.split(b"\n", 1)
+                            clean_line = raw_line.decode("utf-8", errors="replace").strip()
                             if not clean_line:
                                 continue
                             if clean_line.startswith("{"):
@@ -325,8 +373,9 @@ def _run_stream_queue(
                                 text_q.put(clean_line)
                 if not eof_seen:
                     time.sleep(0.05)
-            if partial.strip() and not _STOPPING and not eof_seen:
-                rem = partial.strip()
+            rem_text = partial_bytes.decode("utf-8", errors="replace").strip()
+            if rem_text and not _STOPPING and not eof_seen:
+                rem = rem_text
                 if rem.startswith("{"):
                     try:
                         obj = json.loads(rem)
@@ -343,35 +392,40 @@ def _run_stream_queue(
     reader_t = threading.Thread(target=_reader_worker, daemon=True, name="tts-live-reader")
     synth_t.start()
     reader_t.start()
+    try:
+        if first_audio is not None and first_audio.is_file() and not _STOPPING:
+            _play_file(first_audio, play_bin, ffplay_bin, mpv_bin)
+            for p_done in (first_audio, first_mp3):
+                if p_done is not None:
+                    try:
+                        p_done.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
-    if first_audio is not None and first_audio.is_file() and not _STOPPING:
-        _play_file(first_audio, play_bin, ffplay_bin, mpv_bin)
-        for p_done in (first_audio, first_mp3):
-            if p_done is not None:
-                try:
-                    p_done.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-    while not _STOPPING:
-        try:
-            item = audio_q.get(timeout=0.1)
-        except queue.Empty:
-            if not synth_t.is_alive() and audio_q.empty():
+        while not _STOPPING:
+            try:
+                item = audio_q.get(timeout=0.1)
+            except queue.Empty:
+                if not synth_t.is_alive() and audio_q.empty():
+                    break
+                continue
+            if item is None:
                 break
-            continue
-        if item is None:
-            break
-        audio_file, temps = item
-        if audio_file and audio_file.is_file() and not _STOPPING:
-            _play_file(audio_file, play_bin, ffplay_bin, mpv_bin)
-        for p_tmp in list(temps) + ([audio_file] if audio_file is not None else []):
-            if p_tmp is not None:
-                try:
-                    p_tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-    return 0
+            audio_file, temps = item
+            if audio_file and audio_file.is_file() and not _STOPPING:
+                _play_file(audio_file, play_bin, ffplay_bin, mpv_bin)
+            for p_tmp in list(temps) + ([audio_file] if audio_file is not None else []):
+                if p_tmp is not None:
+                    try:
+                        p_tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return 0
+    finally:
+        if _STOPPING:
+            _cleanup_child()
+            synth_t.join(timeout=0.6)
+            _cleanup_child()
 
 
 def main() -> int:
@@ -469,24 +523,31 @@ def main() -> int:
             finally:
                 synth_session.close()
 
+        prefetch_thread: threading.Thread | None = None
         if remaining:
             prefetch_thread = threading.Thread(target=_prefetch_worker, daemon=True, name="tts-prefetch")
             prefetch_thread.start()
 
-        if first_audio.is_file() and not _STOPPING:
-            _play_file(first_audio, play_bin, ffplay_bin, mpv_bin)
+        try:
+            if first_audio.is_file() and not _STOPPING:
+                _play_file(first_audio, play_bin, ffplay_bin, mpv_bin)
 
-        for idx_zero, ev in enumerate(slot_events):
-            while not ev.wait(timeout=0.1):
+            for idx_zero, ev in enumerate(slot_events):
+                while not ev.wait(timeout=0.1):
+                    if _STOPPING:
+                        break
                 if _STOPPING:
                     break
-            if _STOPPING:
-                break
-            audio_file, temps = slot_results[idx_zero]
-            to_unlink.extend(temps)
-            if audio_file and audio_file.is_file() and not _STOPPING:
-                _play_file(audio_file, play_bin, ffplay_bin, mpv_bin)
-        return 0
+                audio_file, temps = slot_results[idx_zero]
+                to_unlink.extend(temps)
+                if audio_file and audio_file.is_file() and not _STOPPING:
+                    _play_file(audio_file, play_bin, ffplay_bin, mpv_bin)
+            return 0
+        finally:
+            if _STOPPING and prefetch_thread is not None:
+                _cleanup_child()
+                prefetch_thread.join(timeout=0.6)
+                _cleanup_child()
     finally:
         _cleanup_child()
         for p in to_unlink:

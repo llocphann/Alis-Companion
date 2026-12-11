@@ -87,8 +87,8 @@ def fts5_query_terms(query: str, stop_words: set[str] | None = None, limit: int 
             terms.append(span)
 
     for raw_tok in re.findall(r"[a-z0-9_+\-#.:]{2,}", folded):
-        tok = raw_tok.strip(".,:")
-        if len(tok) < 2 or tok in sw:
+        tok = raw_tok.lstrip(".,:#-+").rstrip(".,:#-")
+        if len(tok) < 2 or tok in sw or not any(ch.isalnum() for ch in tok):
             continue
         safe = tok.replace('"', "")
         if safe and safe not in seen:

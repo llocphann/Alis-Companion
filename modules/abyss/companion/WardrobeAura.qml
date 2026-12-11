@@ -76,7 +76,7 @@ Item {
         y: root.anchor.auraY - height * 0.5
         width: 84 + root.glowAmount * 14
         height: width
-        opacity: Math.min(1.0, root.blend * (0.28 + root.glowAmount * 0.36) * (0.85 + 0.15 * Math.sin(root.phase * Math.PI * 2)) * root.tierReactiveBoost)
+        opacity: visible ? Math.min(1.0, root.blend * (0.28 + root.glowAmount * 0.36) * (0.85 + 0.15 * Math.sin(root.phase * Math.PI * 2)) * root.tierReactiveBoost) : 0
         antialiasing: true
         preferredRendererType: Shape.CurveRenderer
         ShapePath {
@@ -99,14 +99,14 @@ Item {
         id: auraRingShape
         objectName: "wardrobeAuraRingShape"
         visible: root.activeVisual && root.isBack && (root.motionKind === "pulse" || root.motionKind === "halo_ring" || (root.tierRank >= 3 && !root.powerSaver))
-        readonly property real ringPulse: 0.5 + 0.5 * Math.sin(root.phase * Math.PI * 2)
+        readonly property real ringPulse: visible ? (0.5 + 0.5 * Math.sin(root.phase * Math.PI * 2)) : 0
         x: 38 - width * 0.5
         y: (root.motionKind === "halo_ring" ? (46.14 - root.anchor.crown.y - 4) : root.anchor.auraY) - height * 0.5
         width: root.motionKind === "halo_ring" ? 56 : 68
         height: root.motionKind === "halo_ring" ? 16 : 68
         transformOrigin: Item.Center
-        scale: (root.motionKind === "pulse" || root.tierRank >= 3) ? ((62 + ringPulse * 12) / 68) : 1.0
-        opacity: Math.min(1.0, root.blend * (root.motionKind === "pulse" || root.motionKind === "halo_ring" ? (0.30 + 0.35 * ringPulse) : (0.18 + 0.22 * ringPulse)) * root.tierReactiveBoost)
+        scale: visible && (root.motionKind === "pulse" || root.tierRank >= 3) ? ((62 + ringPulse * 12) / 68) : 1.0
+        opacity: visible ? Math.min(1.0, root.blend * (root.motionKind === "pulse" || root.motionKind === "halo_ring" ? (0.30 + 0.35 * ringPulse) : (0.18 + 0.22 * ringPulse)) * root.tierReactiveBoost) : 0
         antialiasing: true; preferredRendererType: Shape.CurveRenderer
         ShapePath {
             fillColor: "transparent"
@@ -128,8 +128,8 @@ Item {
         width: root.tierRank >= 6 ? 86 : 76
         height: width
         transformOrigin: Item.Center
-        rotation: root.phase * (root.tierRank >= 6 ? 360 : 180)
-        opacity: Math.min(1.0, root.blend * (root.tierRank >= 6 ? 0.62 : (root.tierRank >= 5 ? 0.48 : 0.34)) * root.tierReactiveBoost)
+        rotation: visible ? (root.phase * (root.tierRank >= 6 ? 360 : 180)) : 0
+        opacity: visible ? Math.min(1.0, root.blend * (root.tierRank >= 6 ? 0.62 : (root.tierRank >= 5 ? 0.48 : 0.34)) * root.tierReactiveBoost) : 0
         antialiasing: true
         preferredRendererType: Shape.CurveRenderer
         // Epic+ twin orbital arc filaments
@@ -170,8 +170,8 @@ Item {
         width: 92
         height: 92
         transformOrigin: Item.Center
-        rotation: -root.phase * 240
-        opacity: Math.min(1.0, root.blend * (0.48 + 0.24 * Math.sin(root.phase * Math.PI * 4)) * root.tierReactiveBoost)
+        rotation: visible ? (-root.phase * 240) : 0
+        opacity: visible ? Math.min(1.0, root.blend * (0.48 + 0.24 * Math.sin(root.phase * Math.PI * 4)) * root.tierReactiveBoost) : 0
         antialiasing: true
         preferredRendererType: Shape.CurveRenderer
         ShapePath {
@@ -677,13 +677,15 @@ Item {
 
             visible: root.activeVisual && belongsToLayer
             width: 11 * root.sizeScale; height: width
-            x: posX - width * 0.5
-            y: posY - height * 0.5
-            opacity: root.blend * motionAlpha
-            scale: (0.78 + 0.25 * (depth * 0.5 + 0.5)) * (root.motionKind === "twinkle" ? (0.65 + 0.45 * motionAlpha) : 1.0)
-            rotation: (root.particleKind === "petal" || root.particleKind === "sakura" || root.particleKind === "leaf" || root.particleKind === "maple" || root.particleKind === "confetti" || root.particleKind === "star" || root.particleKind === "snowflake")
-                ? (root.phase * 180 * (index % 2 === 0 ? 1 : -1) + index * 32)
-                : (root.particleKind === "note" ? Math.sin(ang) * 12 : 0)
+            x: visible ? (posX - width * 0.5) : 0
+            y: visible ? (posY - height * 0.5) : 0
+            opacity: visible ? (root.blend * motionAlpha) : 0
+            scale: visible ? ((0.78 + 0.25 * (depth * 0.5 + 0.5)) * (root.motionKind === "twinkle" ? (0.65 + 0.45 * motionAlpha) : 1.0)) : 1
+            rotation: visible
+                ? ((root.particleKind === "petal" || root.particleKind === "sakura" || root.particleKind === "leaf" || root.particleKind === "maple" || root.particleKind === "confetti" || root.particleKind === "star" || root.particleKind === "snowflake")
+                    ? (root.phase * 180 * (index % 2 === 0 ? 1 : -1) + index * 32)
+                    : (root.particleKind === "note" ? Math.sin(ang) * 12 : 0))
+                : 0
 
             // 1. Bubble
             Rectangle {

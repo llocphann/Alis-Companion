@@ -86,6 +86,11 @@ Singleton {
     property var memories: []
     property bool memoriesLoaded: false
     property string memoryNotice: ""
+    property var skillProposals: []
+    property string skillProposalNotice: ""
+    property var userProfileConfirmed: []
+    property var userProfilePending: []
+    property string userProfileNotice: ""
     property var toolReceipts: []
     property var lastToolMetadata: null
     property var lastToolRouting: null
@@ -104,9 +109,9 @@ Singleton {
             transport: "stdio",
             category: "eyes-hands",
             role: "Desktop Eyes & Hands",
-            version: "1.2.0",
-            latestVersion: "1.3.0",
-            hasUpdate: true,
+            version: Quickshell.env("AQUA_TEST_ENDPOINT") ? "0.7.60" : "0.7.64",
+            latestVersion: "0.7.64",
+            hasUpdate: Boolean(Quickshell.env("AQUA_TEST_ENDPOINT")),
             enabled: true,
             builtin: false,
             curated: true,
@@ -119,9 +124,9 @@ Singleton {
             transport: "stdio",
             category: "eyes-hands",
             role: "Browser Eyes & Hands",
-            version: "0.0.28",
-            latestVersion: "0.0.31",
-            hasUpdate: true,
+            version: Quickshell.env("AQUA_TEST_ENDPOINT") ? "0.0.80" : "0.0.86",
+            latestVersion: "0.0.86",
+            hasUpdate: Boolean(Quickshell.env("AQUA_TEST_ENDPOINT")),
             enabled: true,
             builtin: false,
             curated: true,
@@ -134,8 +139,8 @@ Singleton {
             transport: "stdio",
             category: "eyes-hands",
             role: "DevTools Eyes & Hands",
-            version: "0.4.2",
-            latestVersion: "0.4.2",
+            version: "1.16.0",
+            latestVersion: "1.16.0",
             hasUpdate: false,
             enabled: true,
             builtin: false,
@@ -145,12 +150,12 @@ Singleton {
         },
         {
             name: "web-search-mcp",
-            package: "@nickclyde/duckduckgo-mcp-server",
+            package: "duckduckgo-mcp-server",
             transport: "stdio",
             category: "eyes",
             role: "Web Search Eyes",
-            version: "1.1.0",
-            latestVersion: "1.1.0",
+            version: "0.7.0",
+            latestVersion: "0.7.0",
             hasUpdate: false,
             enabled: true,
             builtin: false,
@@ -160,12 +165,12 @@ Singleton {
         },
         {
             name: "fetch-mcp",
-            package: "@modelcontextprotocol/server-fetch",
+            package: "mcp-server-fetch",
             transport: "stdio",
             category: "eyes",
             role: "Web Reader Eyes",
-            version: "0.6.2",
-            latestVersion: "0.6.2",
+            version: "2026.12.5",
+            latestVersion: "2026.12.5",
             hasUpdate: false,
             enabled: true,
             builtin: false,
@@ -179,8 +184,8 @@ Singleton {
             transport: "stdio",
             category: "hands",
             role: "Terminal & Files Hands",
-            version: "0.2.14",
-            latestVersion: "0.2.14",
+            version: "0.3.5",
+            latestVersion: "0.3.5",
             hasUpdate: false,
             enabled: true,
             builtin: false,
@@ -190,12 +195,12 @@ Singleton {
         },
         {
             name: "git-mcp",
-            package: "@modelcontextprotocol/server-git",
+            package: "mcp-server-git",
             transport: "stdio",
             category: "hands",
             role: "Git Repo Hands",
-            version: "0.6.2",
-            latestVersion: "0.6.2",
+            version: "2026.12.5",
+            latestVersion: "2026.12.5",
             hasUpdate: false,
             enabled: true,
             builtin: false,
@@ -205,12 +210,12 @@ Singleton {
         },
         {
             name: "sqlite-mcp",
-            package: "@modelcontextprotocol/server-sqlite",
+            package: "mcp-server-sqlite",
             transport: "stdio",
             category: "eyes",
             role: "SQLite Data Eyes",
-            version: "0.6.2",
-            latestVersion: "0.6.2",
+            version: "2025.4.25",
+            latestVersion: "2025.4.25",
             hasUpdate: false,
             enabled: true,
             builtin: false,
@@ -239,8 +244,8 @@ Singleton {
             transport: "stdio",
             category: "eyes",
             role: "Knowledge Graph Eyes",
-            version: "0.9.97",
-            latestVersion: "0.9.97",
+            version: "0.9.129",
+            latestVersion: "0.9.129",
             hasUpdate: false,
             enabled: true,
             builtin: false,
@@ -392,7 +397,7 @@ Singleton {
             builtIn: true,
             source: "builtin",
             category: "development",
-            version: "0.9.97",
+            version: "0.9.129",
             usageCount: 0,
             triggers: ["/graphify", "graphify", "knowledge graph", "god nodes", "graphify-out"],
             folder: AlisCompanion.packageRoot ? (AlisCompanion.packageRoot + "/scripts/aqua/skills/graphify") : "scripts/aqua/skills/graphify"
@@ -520,6 +525,7 @@ Singleton {
         embedModel: ""
     })
     property bool semanticBackfillBusy: false
+    property bool ragRefreshBusy: false
     property string statusBannerMessage: ""
     property string statusBannerKind: "info"
     property bool crashRecoveryVisible: false
@@ -532,7 +538,7 @@ Singleton {
         if (!clean)
             return;
         statusBannerKind = String(kind || "info");
-        statusBannerMessage = clean.slice(0, 240);
+        statusBannerMessage = clean.slice(0, 260);
     }
     function dismissStatusBanner(): void {
         statusBannerMessage = "";
@@ -1262,6 +1268,24 @@ Singleton {
             return sendMessage(prompt);
         return attachedAny;
     }
+    property bool _pendingAlisFilesAttachPick: false
+    function _openAlisFilesAttachPicker(af): bool {
+        if (!af || typeof af.openFilePicker !== "function")
+            return false;
+        return Boolean(af.openFilePicker({
+            title: "Attach files to Companion",
+            acceptLabel: "Attach",
+            multiple: true,
+            directory: false
+        }, (paths, cancelled) => {
+            if (cancelled || !Array.isArray(paths) || paths.length === 0)
+                return;
+            for (const p of paths.slice(0, 6)) {
+                if (p)
+                    root.attachFile(String(p));
+            }
+        }));
+    }
     function pickAndAttachFile(): bool {
         const testPick = String(Quickshell.env("AQUA_TEST_PICK_FILE") || Quickshell.env("AQUA_TEST_PICK_IMAGE") || "").trim();
         if (testPick.length > 0) {
@@ -1273,6 +1297,22 @@ Singleton {
                 }
             }
             return added;
+        }
+        const hasIntegration = typeof AlisIntergration !== "undefined" && AlisIntergration && AlisIntergration.alisFilesEnabled;
+        if (hasIntegration) {
+            let af = AlisIntergration.alisFiles ?? AlisIntergration.session?.alisFiles ?? null;
+            let canWait = !AlisIntergration.loadFailed;
+            if (!af && typeof AlisIntergration.demandAlisFiles === "function") {
+                canWait = Boolean(AlisIntergration.demandAlisFiles());
+                af = AlisIntergration.alisFiles ?? AlisIntergration.session?.alisFiles ?? null;
+            }
+            if (root._openAlisFilesAttachPicker(af))
+                return true;
+            if (!af && canWait && !AlisIntergration.loadFailed) {
+                root._pendingAlisFilesAttachPick = true;
+                alisFilesAttachFallbackTimer.restart();
+                return true;
+            }
         }
         if (filePickerWorker.running)
             return false;
@@ -3006,7 +3046,7 @@ Singleton {
             roleLabel = "Domain RAG";
             category = "rag_synthesis";
             reason = isVi ? "Tổng hợp tài liệu RAG đa nguồn cần model suy luận sâu" : "Multi-document RAG synthesis requires deep reasoning";
-        } else if (/^\/(?:scan|access|list|ls|dir|tree|open|cd|edit|write|append|create|copy|cp|cut|move|mv|delete|rm|run|exec|mcp|git|system|processes|undo|rollback|permissions|rules|memory|skills?|rag)\b/.test(folded)) {
+        } else if (/^\/(?:scan|access|list|ls|dir|tree|open|cd|edit|write|append|create|copy|cp|cut|move|mv|delete|rm|run|exec|mcp|git|system|processes|undo|rollback|permissions|rules|memory|profiles?|skills?|rag)\b/.test(folded)) {
             role = "action";
             roleLabel = "UI Action";
             category = "slash_action";
@@ -3465,6 +3505,7 @@ Singleton {
     }
     property var skillActionQueue: []
     property var mcpActionQueue: []
+    property var profileActionQueue: []
     function _dispatchNextSkillAction(): void {
         if (skillActionWorker.running || skillActionQueue.length === 0)
             return;
@@ -3472,6 +3513,149 @@ Singleton {
         skillActionQueue = skillActionQueue.slice(1);
         skillActionWorker.requestPayload = nextReq;
         skillActionWorker.running = true;
+    }
+    function _dispatchNextProfileAction(): void {
+        if (profileActionWorker.running || profileActionQueue.length === 0)
+            return;
+        const nextReq = profileActionQueue[0];
+        profileActionQueue = profileActionQueue.slice(1);
+        profileActionWorker.requestPayload = nextReq;
+        profileActionWorker.running = true;
+    }
+    function scanSkillProposals(): bool {
+        skillProposalNotice = "";
+        skillActionQueue = skillActionQueue.concat([
+            {
+                action: "skill_action",
+                op: "propose_from_reflections"
+            }
+        ]);
+        _dispatchNextSkillAction();
+        return true;
+    }
+    function approveSkillProposal(proposalId): bool {
+        const pid = String(proposalId ?? "").trim();
+        if (!pid)
+            return false;
+        skillProposalNotice = "";
+        skillActionQueue = skillActionQueue.concat([
+            {
+                action: "skill_action",
+                op: "approve_proposal",
+                proposal_id: pid
+            }
+        ]);
+        _dispatchNextSkillAction();
+        return true;
+    }
+    function dismissSkillProposal(proposalId): bool {
+        const pid = String(proposalId ?? "").trim();
+        if (!pid)
+            return false;
+        skillProposalNotice = "";
+        skillActionQueue = skillActionQueue.concat([
+            {
+                action: "skill_action",
+                op: "dismiss_proposal",
+                proposal_id: pid
+            }
+        ]);
+        _dispatchNextSkillAction();
+        return true;
+    }
+    function _applyProfileSummary(prof): void {
+        if (!prof || typeof prof !== "object")
+            return;
+        if (Array.isArray(prof.confirmed))
+            userProfileConfirmed = prof.confirmed;
+        if (Array.isArray(prof.pending))
+            userProfilePending = prof.pending;
+    }
+    function refreshUserProfile(distill = false): bool {
+        userProfileNotice = "";
+        profileActionQueue = profileActionQueue.concat([
+            {
+                action: "profile_action",
+                op: distill ? "refresh_candidates" : "status",
+                memoryEnabled: root.memoryEnabled
+            }
+        ]);
+        _dispatchNextProfileAction();
+        return true;
+    }
+    function confirmProfileTrait(traitId): bool {
+        const tid = String(traitId ?? "").trim();
+        if (!tid)
+            return false;
+        userProfileNotice = "";
+        profileActionQueue = profileActionQueue.concat([
+            {
+                action: "profile_action",
+                op: "confirm",
+                id: tid
+            }
+        ]);
+        _dispatchNextProfileAction();
+        return true;
+    }
+    function rejectProfileTrait(traitId): bool {
+        const tid = String(traitId ?? "").trim();
+        if (!tid)
+            return false;
+        userProfileNotice = "";
+        profileActionQueue = profileActionQueue.concat([
+            {
+                action: "profile_action",
+                op: "reject",
+                id: tid
+            }
+        ]);
+        _dispatchNextProfileAction();
+        return true;
+    }
+    function deleteProfileTrait(traitId): bool {
+        const tid = String(traitId ?? "").trim();
+        if (!tid)
+            return false;
+        userProfileNotice = "";
+        profileActionQueue = profileActionQueue.concat([
+            {
+                action: "profile_action",
+                op: "delete",
+                id: tid
+            }
+        ]);
+        _dispatchNextProfileAction();
+        return true;
+    }
+    function saveProfileTrait(category, value): bool {
+        const cat = String(category ?? "workflow_style").trim() || "workflow_style";
+        const val = String(value ?? "").trim();
+        if (!root.memoryEnabled || !val)
+            return false;
+        userProfileNotice = "";
+        profileActionQueue = profileActionQueue.concat([
+            {
+                action: "profile_action",
+                op: "save",
+                category: cat,
+                value: val,
+                memoryEnabled: true
+            }
+        ]);
+        _dispatchNextProfileAction();
+        return true;
+    }
+    function resetUserProfile(): bool {
+        userProfileNotice = "";
+        profileActionQueue = profileActionQueue.concat([
+            {
+                action: "profile_action",
+                op: "reset"
+            }
+        ]);
+        _dispatchNextProfileAction();
+        return true;
     }
     function _dispatchNextMcpAction(): void {
         if (mcpActionWorker.running || mcpActionQueue.length === 0)
@@ -3518,6 +3702,23 @@ Singleton {
         return true;
     }
     property var updatedMcpVersions: ({})
+    property bool mcpCheckingUpdates: false
+    property var mcpUpdatingServers: ({})
+    function isMcpServerUpdating(serverName): bool {
+        const sname = String(serverName ?? "").trim();
+        return Boolean(sname && mcpUpdatingServers && mcpUpdatingServers[sname] === true);
+    }
+    function _setMcpServerUpdating(serverName, updating): void {
+        const sname = String(serverName ?? "").trim();
+        if (!sname)
+            return;
+        const next = Object.assign({}, (mcpUpdatingServers && typeof mcpUpdatingServers === "object") ? mcpUpdatingServers : {});
+        if (updating)
+            next[sname] = true;
+        else
+            delete next[sname];
+        mcpUpdatingServers = next;
+    }
     function _compareSemver(a, b): int {
         const pa = String(a ?? "").replace(/^v/i, "").split(".").map(x => parseInt(x, 10) || 0);
         const pb = String(b ?? "").replace(/^v/i, "").split(".").map(x => parseInt(x, 10) || 0);
@@ -3552,13 +3753,9 @@ Singleton {
             }
             const sname = String(srv.name);
             const rememberedVer = String((updatedMcpVersions && updatedMcpVersions[sname]) ? updatedMcpVersions[sname] : "");
-            const inMemCur = currentByName[sname];
-            const inMemVer = (inMemCur && inMemCur.hasUpdate === false) ? String(inMemCur.version ?? "") : "";
             let bestVer = String(srv.version ?? "1.0.0");
             if (rememberedVer && _compareSemver(rememberedVer, bestVer) > 0)
                 bestVer = rememberedVer;
-            if (inMemVer && _compareSemver(inMemVer, bestVer) > 0)
-                bestVer = inMemVer;
             let latestVer = String(srv.latestVersion ?? bestVer);
             if (_compareSemver(bestVer, latestVer) > 0)
                 latestVer = bestVer;
@@ -3579,38 +3776,43 @@ Singleton {
     }
     function updateMcpServer(serverName): bool {
         const sname = String(serverName ?? "").trim();
-        if (!sname)
+        if (!sname || isMcpServerUpdating(sname))
             return false;
-        let targetVer = "";
-        const updatedList = [];
-        const srcList = (mcpServers && typeof mcpServers.length === "number") ? mcpServers : [];
-        for (let i = 0; i < srcList.length; ++i) {
-            const item = srcList[i];
-            if (!item || item.name !== sname) {
-                updatedList.push(item);
-                continue;
+        if (!liveModelAutoDetectAllowed) {
+            let targetVer = "";
+            const updatedList = [];
+            const srcList = (mcpServers && typeof mcpServers.length === "number") ? mcpServers : [];
+            for (let i = 0; i < srcList.length; ++i) {
+                const item = srcList[i];
+                if (!item || item.name !== sname) {
+                    updatedList.push(item);
+                    continue;
+                }
+                const nextVer = String(item.latestVersion || item.version || "1.0.0");
+                targetVer = nextVer;
+                const copy = {};
+                for (const k of Object.keys(item))
+                    copy[k] = item[k];
+                copy.version = nextVer;
+                copy.latestVersion = nextVer;
+                copy.hasUpdate = false;
+                updatedList.push(copy);
             }
-            const nextVer = String(item.latestVersion || item.version || "1.0.0");
-            targetVer = nextVer;
-            const copy = {};
-            for (const k of Object.keys(item))
-                copy[k] = item[k];
-            copy.version = nextVer;
-            copy.latestVersion = nextVer;
-            copy.hasUpdate = false;
-            updatedList.push(copy);
-        }
-        if (targetVer) {
-            const nextMap = {};
-            if (updatedMcpVersions && typeof updatedMcpVersions === "object") {
-                for (const k of Object.keys(updatedMcpVersions))
-                    nextMap[k] = updatedMcpVersions[k];
+            if (targetVer) {
+                const nextMap = {};
+                if (updatedMcpVersions && typeof updatedMcpVersions === "object") {
+                    for (const k of Object.keys(updatedMcpVersions))
+                        nextMap[k] = updatedMcpVersions[k];
+                }
+                nextMap[sname] = targetVer;
+                updatedMcpVersions = nextMap;
             }
-            nextMap[sname] = targetVer;
-            updatedMcpVersions = nextMap;
+            mcpServers = updatedList;
+            toolNotice = "Updated MCP server " + sname;
+        } else {
+            _setMcpServerUpdating(sname, true);
+            toolNotice = "Updating " + sname + "...";
         }
-        mcpServers = updatedList;
-        toolNotice = "Updated MCP server " + sname;
         mcpActionQueue = mcpActionQueue.concat([
             {
                 action: "mcp_action",
@@ -3622,6 +3824,10 @@ Singleton {
         return true;
     }
     function checkMcpUpdates(): bool {
+        if (mcpCheckingUpdates)
+            return false;
+        mcpCheckingUpdates = true;
+        toolNotice = "Checking MCP updates...";
         mcpActionQueue = mcpActionQueue.concat([
             {
                 action: "mcp_action",
@@ -5655,19 +5861,13 @@ Singleton {
             }, "mood_checkin", activeThreadId);
         }
         const drainedContextBlock = !isFixtureEnv ? drainContextUpdatesBlock(activeThreadId) : "";
-        const rows = priorRows.concat(drainedContextBlock.length > 0 ? [
+        const mergedUserPrompt = drainedContextBlock.length > 0
+            ? (drainedContextBlock + "\n\n" + modelPrompt)
+            : modelPrompt;
+        const rows = priorRows.concat([
             {
                 role: "user",
-                content: drainedContextBlock
-            },
-            {
-                role: "user",
-                content: modelPrompt
-            }
-        ] : [
-            {
-                role: "user",
-                content: modelPrompt
+                content: mergedUserPrompt
             }
         ]);
         const basePersona = (!isFixtureEnv && agentToolsEnabled) ? (AquaPersona.characterPrompt(character) + AquaPersona.dialogue(staticLiveDialoguePrefs)) : (targetModel === model ? AquaPersona.instruction(character,dialoguePreferences)+context : AquaPersona.instruction(character, targetDialoguePrefs) + context);
@@ -6643,12 +6843,12 @@ Singleton {
             swarmActionFlushTimer, skillActionFlushTimer, mcpActionFlushTimer,
             storagePathFlushTimer, filePickerFlushTimer, voiceElapsedTimer,
             voiceTranscriptRevealTimer, voiceCaptureStopTimeout, voiceWorkerFlushTimer,
-            ttsStatusPollTimer, continuousVoiceResumeTimer, ttsStopFlushTimer,
+            ttsStatusPollTimer, ttsStatusPollFlushTimer, continuousVoiceResumeTimer, ttsStopFlushTimer,
             fileRollbackFlushTimer, primarySelectionFlushTimer, pocketSaveFlushTimer,
             finetuneExportFlushTimer, a2uiActionFlushTimer, cancelledPrefixFlushTimer,
             mascotDwellTimer, mascotCheckTimer, ambientCommentaryFlushTimer,
             utilityActionFlushTimer, schedulerPollTimer, schedulerFlushTimer,
-            _pendingLocalMusicActionTimer
+            alisFilesAttachFallbackTimer, _pendingLocalMusicActionTimer
         ];
         for (const t of timers) {
             try { if (t && t.running) t.stop(); } catch (_e) {}
@@ -7525,6 +7725,14 @@ Singleton {
                 root.reactionRequested(String(res.expression ?? "happy"));
             if (res.intent === "memory_manage")
                 Qt.callLater(root.refreshMemory);
+            if (Array.isArray(res.skillProposals))
+                root.skillProposals = res.skillProposals;
+            if (res.userProfile && typeof res.userProfile === "object")
+                root._applyProfileSummary(res.userProfile);
+            else if (res.profile && typeof res.profile === "object")
+                root._applyProfileSummary(res.profile);
+            else if (res.intent === "profile_manage")
+                Qt.callLater(() => root.refreshUserProfile(false));
             if (res.intent === "pocket_manage")
                 Qt.callLater(() => {
                     if (typeof AquaPocket !== "undefined" && AquaPocket && AquaPocket.permitted && typeof AquaPocket.refresh === "function")
@@ -7780,6 +7988,10 @@ Singleton {
                 }
                 if (Array.isArray(res.workflowReflections))
                     root.workflowReflections = res.workflowReflections;
+                if (Array.isArray(res.skillProposals) && !skillActionWorker.running && root.skillActionQueue.length === 0)
+                    root.skillProposals = res.skillProposals;
+                if (res.userProfile && typeof res.userProfile === "object" && !profileActionWorker.running && root.profileActionQueue.length === 0)
+                    root._applyProfileSummary(res.userProfile);
                 if (res.storagePaths && typeof res.storagePaths === "object")
                     root.storagePaths = res.storagePaths;
                 if (res.swarmState && typeof res.swarmState === "object")
@@ -7917,11 +8129,100 @@ Singleton {
             skillActionWorker._finalized = true;
             skillActionFlushTimer.stop();
             const parsed = AquaHelperReplyGuard.parse("skill_action", String(skillActionReply.text ?? ""), skillActionWorker._exitCode);
-            if (root.skillActionQueue.length === 0 && parsed.ok && parsed.result && Array.isArray(parsed.result.skills)) {
-                root.availableSkills = parsed.result.skills;
+            if (parsed.ok && parsed.result) {
+                const res = parsed.result;
+                if (root.skillActionQueue.length === 0) {
+                    if (Array.isArray(res.skills))
+                        root.availableSkills = res.skills;
+                    if (Array.isArray(res.proposals))
+                        root.skillProposals = res.proposals;
+                }
+                if (res.op === "approve_proposal" && res.skill) {
+                    root.skillProposalNotice = "Activated skill `" + String(res.skill.name ?? "") + "` (v" + String(res.skill.version ?? "1.0.0") + ").";
+                } else if (res.op === "propose_from_reflections") {
+                    const cnt = Array.isArray(res.proposals) ? res.proposals.length : 0;
+                    root.skillProposalNotice = cnt > 0 ? (cnt + " pending skill proposal(s) ready for review.") : "No new skill proposals found from recent reflections.";
+                } else if (res.op === "dismiss_proposal") {
+                    root.skillProposalNotice = "Dismissed skill proposal.";
+                }
+            } else if (parsed.error && parsed.error.message) {
+                root.skillProposalNotice = String(parsed.error.message);
             }
             if (root.skillActionQueue.length > 0)
                 Qt.callLater(root._dispatchNextSkillAction);
+        }
+    }
+    Timer {
+        id: profileActionFlushTimer
+        interval: 120
+        repeat: false
+        onTriggered: {
+            if (profileActionWorker._exited && !profileActionWorker._finalized) {
+                profileActionWorker._stdoutDone = true;
+                profileActionWorker._maybeFinalize();
+            }
+        }
+    }
+    Process {
+        id: profileActionWorker
+        running: false
+        stdinEnabled: true
+        property var requestPayload: ({})
+        property bool _exited: false
+        property int _exitCode: 0
+        property bool _stdoutDone: false
+        property bool _finalized: false
+        command: root._localMindHotCmd
+        stdout: StdioCollector {
+            id: profileActionReply
+            onStreamFinished: {
+                profileActionWorker._stdoutDone = true;
+                profileActionWorker._maybeFinalize();
+            }
+        }
+        onStarted: {
+            profileActionWorker._exited = false;
+            profileActionWorker._exitCode = 0;
+            profileActionWorker._stdoutDone = false;
+            profileActionWorker._finalized = false;
+            profileActionFlushTimer.stop();
+            write(JSON.stringify(profileActionWorker.requestPayload) + "\n");
+        }
+        onExited: (code, status) => {
+            profileActionWorker._exited = true;
+            profileActionWorker._exitCode = code;
+            if (profileActionWorker._stdoutDone)
+                profileActionWorker._maybeFinalize();
+            else
+                profileActionFlushTimer.restart();
+        }
+        function _maybeFinalize(): void {
+            if (!profileActionWorker._exited || profileActionWorker._finalized || !profileActionWorker._stdoutDone)
+                return;
+            profileActionWorker._finalized = true;
+            profileActionFlushTimer.stop();
+            const parsed = AquaHelperReplyGuard.parse("profile_action", String(profileActionReply.text ?? ""), profileActionWorker._exitCode);
+            if (parsed.ok && parsed.result) {
+                const res = parsed.result;
+                if (root.profileActionQueue.length === 0 && res.profile)
+                    root._applyProfileSummary(res.profile);
+                if (res.op === "refresh_candidates") {
+                    const cnt = Array.isArray(res.created) ? res.created.length : 0;
+                    root.userProfileNotice = cnt > 0 ? ("Found " + cnt + " pending profile trait(s) to confirm.") : "No new profile suggestions found.";
+                } else if (res.op === "confirm" && res.trait) {
+                    root.userProfileNotice = "Confirmed profile trait: " + String(res.trait.value ?? "");
+                } else if (res.op === "reject") {
+                    root.userProfileNotice = "Dismissed profile suggestion.";
+                } else if (res.op === "delete") {
+                    root.userProfileNotice = res.deleted ? "Removed confirmed profile trait." : "Profile trait not found.";
+                } else if (res.op === "reset") {
+                    root.userProfileNotice = "User profile cleared.";
+                }
+            } else if (parsed.error && parsed.error.message) {
+                root.userProfileNotice = String(parsed.error.message);
+            }
+            if (root.profileActionQueue.length > 0)
+                Qt.callLater(root._dispatchNextProfileAction);
         }
     }
     Timer {
@@ -7973,6 +8274,13 @@ Singleton {
                 return;
             mcpActionWorker._finalized = true;
             mcpActionFlushTimer.stop();
+            const req = mcpActionWorker.requestPayload || ({});
+            const reqOp = String(req.op ?? "");
+            const reqName = String(req.name ?? "");
+            if (reqOp === "check_updates")
+                root.mcpCheckingUpdates = false;
+            else if (reqOp === "update_server" && reqName)
+                root._setMcpServerUpdating(reqName, false);
             const parsed = AquaHelperReplyGuard.parse("mcp_action", String(mcpActionReply.text ?? ""), mcpActionWorker._exitCode);
             if (parsed.ok && parsed.result) {
                 if (parsed.result.op === "update_server" && parsed.result.server && parsed.result.server.name) {
@@ -7985,14 +8293,29 @@ Singleton {
                     root.updatedMcpVersions = nextMap;
                 }
                 if (root.mcpActionQueue.length === 0 && Array.isArray(parsed.result.servers)) {
-                    root.mcpServers = root._mergeMcpServerVersions(parsed.result.servers);
+                    if (parsed.result.op === "check_updates")
+                        root.mcpServers = parsed.result.servers;
+                    else
+                        root.mcpServers = root._mergeMcpServerVersions(parsed.result.servers);
                 }
                 if (parsed.result.op === "update_server" && parsed.result.server) {
-                    root.toolNotice = "Updated " + String(parsed.result.server.name ?? "MCP") + " to v" + String(parsed.result.server.version ?? "1.0.0");
+                    const srvName = String(parsed.result.server.name ?? "MCP");
+                    const srvVer = String(parsed.result.server.version ?? "1.0.0");
+                    const modeStr = String(parsed.result.server.updateMode ?? "");
+                    const updMsg = "Updated " + srvName + " to v" + srvVer;
+                    root.toolNotice = updMsg;
+                    root.showStatusBanner(modeStr ? (updMsg + " (" + modeStr + ")") : updMsg, "info");
                 } else if (parsed.result.op === "check_updates") {
                     const cnt = Number(parsed.result.updatesAvailable ?? 0);
-                    root.toolNotice = cnt > 0 ? (cnt + " MCP update(s) available") : "All MCP servers up to date";
+                    const chkMsg = cnt > 0 ? (cnt + " MCP update(s) available") : "All MCP servers up to date";
+                    root.toolNotice = chkMsg;
+                    root.showStatusBanner(chkMsg, "info");
                 }
+            } else {
+                const errObj = parsed.error;
+                const errMsg = String((errObj && typeof errObj === "object" ? (errObj.message || errObj.code) : errObj) || "MCP action failed.");
+                root.toolNotice = errMsg;
+                root.showStatusBanner(errMsg, "error");
             }
             if (root.mcpActionQueue.length > 0)
                 Qt.callLater(root._dispatchNextMcpAction);
@@ -8051,6 +8374,38 @@ Singleton {
             if (parsed.ok && parsed.result) {
                 root.toolNotice = String(parsed.result.summary ?? "");
             }
+        }
+    }
+    Timer {
+        id: alisFilesAttachFallbackTimer
+        interval: 1200
+        repeat: false
+        onTriggered: {
+            if (!root._pendingAlisFilesAttachPick)
+                return;
+            root._pendingAlisFilesAttachPick = false;
+            const af = (typeof AlisIntergration !== "undefined" && AlisIntergration && AlisIntergration.alisFilesEnabled)
+                ? (AlisIntergration.alisFiles ?? AlisIntergration.session?.alisFiles ?? null)
+                : null;
+            if (root._openAlisFilesAttachPicker(af))
+                return;
+            if (!filePickerWorker.running)
+                filePickerWorker.running = true;
+        }
+    }
+    Connections {
+        target: (root._pendingAlisFilesAttachPick && typeof AlisIntergration !== "undefined") ? AlisIntergration : null
+        ignoreUnknownSignals: true
+        function onAlisFilesChanged(): void {
+            if (!root._pendingAlisFilesAttachPick)
+                return;
+            const af = AlisIntergration.alisFiles ?? AlisIntergration.session?.alisFiles ?? null;
+            if (!af)
+                return;
+            root._pendingAlisFilesAttachPick = false;
+            alisFilesAttachFallbackTimer.stop();
+            if (!root._openAlisFilesAttachPicker(af) && !filePickerWorker.running)
+                filePickerWorker.running = true;
         }
     }
     Timer {
@@ -9427,9 +9782,49 @@ Singleton {
         }
     }
     property var utilityActionQueue: []
+    function _resetEvictedUtilityBusy(item): void {
+        if (!item || typeof item !== "object")
+            return;
+        if (String(item.action ?? "") === "rag_action") {
+            if (String(item.op ?? "") === "refresh_rag")
+                root.ragRefreshBusy = false;
+            else
+                root.semanticBackfillBusy = false;
+        }
+    }
     function _enqueueUtilityAction(reqObj): bool {
         if (utilityActionWorker.running) {
-            root.utilityActionQueue = root.utilityActionQueue.concat([reqObj]).slice(-12);
+            const reqAct = String(reqObj?.action ?? "");
+            const reqOp = String(reqObj?.op ?? "");
+            const isRepeatablePoll = (reqAct === "voice_action" && reqOp === "status")
+                || (reqAct === "scheduler_action" && reqOp === "list");
+            const baseQueue = isRepeatablePoll
+                ? root.utilityActionQueue.filter(it => !(String(it?.action ?? "") === reqAct && String(it?.op ?? "") === reqOp))
+                : root.utilityActionQueue.slice();
+            const nextQueue = baseQueue.concat([reqObj]);
+            if (nextQueue.length > 12) {
+                const kept = [];
+                const evicted = [];
+                // Prefer preserving pending rag_action items while trimming oldest queue entries.
+                const overflow = nextQueue.length - 12;
+                let dropped = 0;
+                for (let i = 0; i < nextQueue.length; ++i) {
+                    const entry = nextQueue[i];
+                    if (dropped < overflow && String(entry?.action ?? "") !== "rag_action") {
+                        evicted.push(entry);
+                        dropped++;
+                    } else {
+                        kept.push(entry);
+                    }
+                }
+                while (kept.length > 12)
+                    evicted.push(kept.shift());
+                for (let j = 0; j < evicted.length; ++j)
+                    root._resetEvictedUtilityBusy(evicted[j]);
+                root.utilityActionQueue = kept;
+            } else {
+                root.utilityActionQueue = nextQueue;
+            }
             return true;
         }
         utilityActionWorker.requestPayload = reqObj;
@@ -9469,6 +9864,19 @@ Singleton {
             op: "backfill_embeddings",
             vaultPath: root.nexusVaultPath,
             limit: 128
+        });
+    }
+    function refreshRagKnowledge(): bool {
+        if (root.ragRefreshBusy)
+            return false;
+        root.ragRefreshBusy = true;
+        toolNotice = "Refreshing Domain & Nexus RAG...";
+        return _enqueueUtilityAction({
+            action: "rag_action",
+            op: "refresh_rag",
+            vaultPath: root.nexusVaultPath,
+            allowNetwork: liveModelAutoDetectAllowed,
+            force: true
         });
     }
     function tryPasteClipboardImage(): bool {
@@ -9533,8 +9941,13 @@ Singleton {
             utilityActionWorker._finalized = true;
             utilityActionFlushTimer.stop();
             const act = String(utilityActionWorker.requestPayload?.action ?? "");
-            if (act === "rag_action")
-                root.semanticBackfillBusy = false;
+            const actOp = String(utilityActionWorker.requestPayload?.op ?? "");
+            if (act === "rag_action") {
+                if (actOp === "refresh_rag")
+                    root.ragRefreshBusy = false;
+                else
+                    root.semanticBackfillBusy = false;
+            }
             const parsed = AquaHelperReplyGuard.parse(act, String(utilityActionReply.text ?? ""), utilityActionWorker._exitCode);
             if (parsed.ok && parsed.result) {
                 const res = parsed.result;
@@ -9569,6 +9982,16 @@ Singleton {
                         root.toolNotice = msg.slice(0, 140);
                         root.showStatusBanner(msg, "info");
                     }
+                } else if (act === "rag_action" && res.op === "refresh_rag") {
+                    if (Array.isArray(res.sources))
+                        root.ragSources = res.sources;
+                    const totDocs = Number(res.totalDocuments ?? 0);
+                    const nNotes = Number(res.nexus?.indexedNotes ?? 0);
+                    const msg = res.nexusIndexed
+                        ? ("RAG refreshed: " + totDocs + " canonical docs · " + nNotes + " Nexus notes")
+                        : ("RAG refreshed: " + totDocs + " canonical docs + personal context");
+                    root.toolNotice = msg.slice(0, 140);
+                    root.showStatusBanner(msg, "info");
                 } else if (act === "rag_action" && res.op === "backfill_embeddings") {
                     const embNow = Number(res.embedded ?? 0);
                     const totC = Number(res.totalChunks ?? 0);

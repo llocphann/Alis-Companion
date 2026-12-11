@@ -25,6 +25,86 @@ Item {
         const s = String(p ?? "").toLowerCase()
         return /\.(png|jpe?g|webp|gif|bmp|svg)$/.test(s)
     }
+    property bool _pendingAlisFilesPick: false
+    property bool _pendingAlisFilesWasEmbedded: false
+    function _openAlisFilesPicker(af, wasEmbedded): bool {
+        if (!af || typeof af.openFilePicker !== "function")
+            return false
+        return Boolean(af.openFilePicker({
+            title: Translation.tr("Choose files for Pocket"),
+            acceptLabel: Translation.tr("Add to Pocket"),
+            multiple: true,
+            directory: false
+        }, (paths, cancelled) => {
+            if (cancelled || !Array.isArray(paths) || paths.length === 0)
+                return
+            if (!AquaPocket.permitted)
+                return
+            if (!wasEmbedded && !AquaPocket.opened)
+                return
+            const urls = paths
+                .map(p => String(p ?? "").trim())
+                .filter(Boolean)
+                .map(p => p.startsWith("file://") ? p : ("file://" + p.split("/").map(seg => encodeURIComponent(seg)).join("/")))
+            if (urls.length === 0)
+                return
+            if (urls.length <= 8)
+                AquaPocket.addFiles(urls, "picker", !wasEmbedded)
+            else
+                AquaPocket.addFilesBatched(urls, "picker", !wasEmbedded)
+        }))
+    }
+    Timer {
+        id: alisFilesPocketFallbackTimer
+        interval: 1200
+        repeat: false
+        onTriggered: {
+            if (!root._pendingAlisFilesPick || root._destroyed)
+                return
+            root._pendingAlisFilesPick = false
+            const af = (typeof AlisIntergration !== "undefined" && AlisIntergration && AlisIntergration.alisFilesEnabled)
+                ? (AlisIntergration.alisFiles ?? AlisIntergration.session?.alisFiles ?? null)
+                : null
+            if (!root._openAlisFilesPicker(af, root._pendingAlisFilesWasEmbedded))
+                picker.open()
+        }
+    }
+    Connections {
+        target: typeof AlisIntergration !== "undefined" ? AlisIntergration : null
+        ignoreUnknownSignals: true
+        function onAlisFilesChanged(): void {
+            if (!root._pendingAlisFilesPick || root._destroyed)
+                return
+            const af = AlisIntergration.alisFiles ?? AlisIntergration.session?.alisFiles ?? null
+            if (!af)
+                return
+            root._pendingAlisFilesPick = false
+            alisFilesPocketFallbackTimer.stop()
+            if (!root._openAlisFilesPicker(af, root._pendingAlisFilesWasEmbedded))
+                picker.open()
+        }
+    }
+    function openPicker(): void {
+        root.confirmClear = false
+        const hasIntegration = typeof AlisIntergration !== "undefined" && AlisIntergration && AlisIntergration.alisFilesEnabled
+        if (hasIntegration) {
+            let af = AlisIntergration.alisFiles ?? AlisIntergration.session?.alisFiles ?? null
+            let canWait = !AlisIntergration.loadFailed
+            if (!af && typeof AlisIntergration.demandAlisFiles === "function") {
+                canWait = Boolean(AlisIntergration.demandAlisFiles())
+                af = AlisIntergration.alisFiles ?? AlisIntergration.session?.alisFiles ?? null
+            }
+            if (root._openAlisFilesPicker(af, root.embeddedMode))
+                return
+            if (!af && canWait && !AlisIntergration.loadFailed) {
+                root._pendingAlisFilesWasEmbedded = root.embeddedMode
+                root._pendingAlisFilesPick = true
+                alisFilesPocketFallbackTimer.restart()
+                return
+            }
+        }
+        picker.open()
+    }
     function isPinned(p): bool {
         return AquaPocket.isPinned(p)
     }
@@ -78,7 +158,10 @@ Item {
     Component.onCompleted: Qt.callLater(() => { if (!root._destroyed && root.visible) root.forceActiveFocus() })
     onVisibleChanged: {
         if (!root.visible) {
-            picker.close()
+            root._pendingAlisFilesPick = false
+            alisFilesPocketFallbackTimer.stop()
+            if (picker.visible)
+                Qt.callLater(() => { if (!root._destroyed && !root.visible && picker.visible) picker.close() })
             root.searchQuery = ""
             if (pocketSearchInput.text.length > 0)
                 pocketSearchInput.text = ""
@@ -166,9 +249,9 @@ Item {
                 Layout.preferredWidth:30;Layout.preferredHeight:30
                 implicitWidth:30;implicitHeight:30
                 buttonRadius:15
-                enabled:AquaPocket.canSelect
+                enabled:AquaPocket.canSelect && !picker.visible && !Boolean(AlisIntergration?.alisFiles?.portalActive)
                 Accessible.name:Translation.tr("Choose files")
-                onClicked: {root.confirmClear=false;picker.open()}
+                onClicked: root.openPicker()
                 StyledToolTip {
                     extraVisibleCondition:chooseBtn.buttonHovered
                     text:Translation.tr("Choose files")
@@ -552,6 +635,14 @@ Item {
                     color:Qt.alpha(AbyssStyle.textColorMuted, 0.7)
                 }
                 StyledText {
+                    visible: AquaPocket.items.length === 0
+                    Layout.alignment: Qt.AlignHCenter
+                    horizontalAlignment: Text.AlignHCenter
+                    text: Translation.tr("Drop files here or click + to add")
+                    font.pixelSize: Appearance.font.pixelSize.smaller
+                    color: AbyssStyle.textColorMuted
+                }
+                StyledText {
                     visible: AquaPocket.items.length > 0 && root.visibleItems.length === 0
                     Layout.alignment: Qt.AlignHCenter
                     horizontalAlignment: Text.AlignHCenter
@@ -606,7 +697,10 @@ Item {
         onAccepted:if(AquaPocket.permitted && (root.embeddedMode || AquaPocket.opened))
             AquaPocket.addFiles(Array.from(selectedFiles,value=>String(value)),"picker",!root.embeddedMode)
     }
-    SettingsNativeDialogGuard {dialog:picker;dialogKey:"companion-pocket-picker"}
+    SettingsNativeDialogGuard {
+        dialog: picker
+        dialogKey: root.embeddedMode ? "companion-pocket-picker-embedded" : "companion-pocket-picker"
+    }
     Connections {
         target:AquaPocket
         function onPermittedChanged():void {if(!AquaPocket.permitted)picker.close()}

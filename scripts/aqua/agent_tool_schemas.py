@@ -385,9 +385,21 @@ AGENT_TOOL_SCHEMAS = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "inspect", "create", "patch", "learn", "write_reference", "reflections"],
+                        "enum": [
+                            "list",
+                            "inspect",
+                            "create",
+                            "patch",
+                            "learn",
+                            "write_reference",
+                            "reflections",
+                            "list_proposals",
+                            "propose_from_reflections",
+                            "dismiss_proposal",
+                        ],
                     },
                     "name": {"type": "string"},
+                    "proposal_id": {"type": "string"},
                     "description": {"type": "string"},
                     "instructions": {"type": "string"},
                     "old_text": {"type": "string"},

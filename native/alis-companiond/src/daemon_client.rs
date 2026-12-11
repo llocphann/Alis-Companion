@@ -18,6 +18,16 @@ pub const CORE_MTIME_FILES: &[&str] = &[
     "companion_daemon.py",
     "local_mind.py",
     "agent_runtime.py",
+    "context_policy.py",
+    "thinking_router.py",
+    "prompt_assembler.py",
+    "permission_store.py",
+    "run_store.py",
+    "knowledge_index.py",
+    "mcp_transport.py",
+    "agent_tool_schemas.py",
+    "domain_rag.py",
+    "skill_store.py",
     "lmstudio_watchdog.py",
     "a2ui_actions.py",
     "a2ui_builder.py",
@@ -43,6 +53,11 @@ pub const CORE_MTIME_FILES: &[&str] = &[
     "wardrobe_catalog.py",
     "process_scope.py",
     "viet_text.py",
+    "agent_intent.py",
+    "agent_clarification.py",
+    "agent_swarm_orchestrator.py",
+    "agent_turn_handlers.py",
+    "user_profile_store.py",
 ];
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -269,8 +284,10 @@ fn rewind_stdin_with_memfd(raw: &[u8]) -> io::Result<()> {
         }
         return Err(err);
     }
-    unsafe {
-        close(fd);
+    if fd != 0 {
+        unsafe {
+            close(fd);
+        }
     }
     Ok(())
 }
@@ -297,12 +314,22 @@ fn is_non_keepalive_request(parsed: &Value) -> bool {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if action == "scheduler_action" && op.eq_ignore_ascii_case("poll_due") {
+    if action == "scheduler_action"
+        && (op.eq_ignore_ascii_case("poll_due") || op.eq_ignore_ascii_case("list"))
+    {
         return true;
     }
     if action == "agent_rules"
-        && (op.eq_ignore_ascii_case("startup_grace") || op.eq_ignore_ascii_case("evaluate"))
+        && (op.eq_ignore_ascii_case("startup_grace")
+            || op.eq_ignore_ascii_case("evaluate")
+            || op.eq_ignore_ascii_case("list"))
     {
+        return true;
+    }
+    if action == "gamification_action" && op.eq_ignore_ascii_case("status") {
+        return true;
+    }
+    if action == "voice_action" && op.eq_ignore_ascii_case("status") {
         return true;
     }
     false
@@ -522,10 +549,37 @@ fn handle_socket_line(
     None
 }
 
+const MAX_RESPONSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn emit_client_error(out: &mut impl Write, code: &str, message: &str) {
+    let payload = json!({
+        "ok": false,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    });
+    if let Ok(serialized) = serde_json::to_string(&payload) {
+        let _ = writeln!(out, "{}", serialized);
+        let _ = out.flush();
+    }
+}
+
 fn try_socket_call(
     sock_path: &Path,
     wire: &[u8],
     req_id: &str,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> SocketAttempt {
+    try_socket_call_with_timeout(sock_path, wire, req_id, Duration::from_secs(240), out, err_out)
+}
+
+fn try_socket_call_with_timeout(
+    sock_path: &Path,
+    wire: &[u8],
+    req_id: &str,
+    total_timeout: Duration,
     out: &mut impl Write,
     err_out: &mut impl Write,
 ) -> SocketAttempt {
@@ -539,11 +593,11 @@ fn try_socket_call(
             return SocketAttempt::Fallback;
         }
     };
-    let total_timeout = Duration::from_secs(240);
-    // Use a 250ms read timeout with an overall 240s deadline so even a signal
+    // Use a 250ms read timeout with an overall deadline so even a signal
     // arriving in the narrow race window right before `read(2)` (or delivered to
     // a sibling thread in tests) is still observed promptly without busy-spinning.
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let read_slice = total_timeout.min(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(Some(read_slice));
     let _ = stream.set_write_timeout(Some(total_timeout));
 
     // Write directly without `write_all` so SIGTERM/SIGINT EINTR is observed promptly.
@@ -555,7 +609,13 @@ fn try_socket_call(
             return SocketAttempt::Done(128 + sig);
         }
         match stream.write(&wire[written..]) {
-            Ok(0) => return SocketAttempt::Fallback,
+            Ok(0) => {
+                if written == 0 {
+                    return SocketAttempt::Fallback;
+                }
+                emit_client_error(out, "daemon_eof", "Companion daemon closed connection during request write");
+                return SocketAttempt::Done(0);
+            }
             Ok(n) => written += n,
             Err(err) if err.kind() == ErrorKind::Interrupted => {
                 let sig = SIGNAL_RECEIVED.load(Ordering::SeqCst);
@@ -564,12 +624,21 @@ fn try_socket_call(
                     return SocketAttempt::Done(128 + sig);
                 }
             }
-            Err(_) => return SocketAttempt::Fallback,
+            Err(_) => {
+                if written == 0 {
+                    return SocketAttempt::Fallback;
+                }
+                emit_client_error(out, "daemon_eof", "Companion daemon write failed mid-request");
+                return SocketAttempt::Done(0);
+            }
         }
     }
     if stream.flush().is_err() {
-        return SocketAttempt::Fallback;
+        emit_client_error(out, "daemon_eof", "Companion daemon flush failed after request write");
+        return SocketAttempt::Done(0);
     }
+    let wrote_request = true;
+    let mut saw_any_output = false;
 
     // Read directly from `UnixStream` (NOT `BufReader::read_line`, whose stdlib
     // `read_until` swallows and retries `EINTR` internally, breaking SIGTERM cancel).
@@ -594,10 +663,23 @@ fn try_socket_call(
             Ok(n) => {
                 last_activity = Instant::now();
                 pending.extend_from_slice(&chunk[..n]);
+                if pending.len() > MAX_RESPONSE_LINE_BYTES {
+                    send_cancel(sock_path, req_id);
+                    emit_client_error(
+                        out,
+                        "response_too_large",
+                        "Companion daemon response line exceeded the 4 MiB limit",
+                    );
+                    return SocketAttempt::Done(0);
+                }
                 let mut start = 0usize;
                 while let Some(rel_nl) = pending[start..].iter().position(|&b| b == b'\n') {
                     let end = start + rel_nl;
-                    if let Some(res) = handle_socket_line(&pending[start..end], out, err_out) {
+                    let line_slice = &pending[start..end];
+                    if !line_slice.iter().all(|b| b.is_ascii_whitespace()) {
+                        saw_any_output = true;
+                    }
+                    if let Some(res) = handle_socket_line(line_slice, out, err_out) {
                         return res;
                     }
                     start = end + 1;
@@ -622,11 +704,44 @@ fn try_socket_call(
                     return SocketAttempt::Done(128 + sig);
                 }
                 if last_activity.elapsed() >= total_timeout {
-                    return SocketAttempt::Fallback;
+                    send_cancel(sock_path, req_id);
+                    emit_client_error(
+                        out,
+                        "daemon_timeout",
+                        "Companion daemon request timed out; cancelled in-flight request",
+                    );
+                    return SocketAttempt::Done(0);
                 }
             }
-            Err(_) => return SocketAttempt::Fallback,
+            Err(_) => {
+                if wrote_request {
+                    send_cancel(sock_path, req_id);
+                    emit_client_error(
+                        out,
+                        if saw_any_output {
+                            "daemon_stream_interrupted"
+                        } else {
+                            "daemon_eof"
+                        },
+                        "Companion daemon disconnected before completing request",
+                    );
+                    return SocketAttempt::Done(0);
+                }
+                return SocketAttempt::Fallback;
+            }
         }
+    }
+    if wrote_request {
+        emit_client_error(
+            out,
+            if saw_any_output {
+                "daemon_stream_interrupted"
+            } else {
+                "daemon_eof"
+            },
+            "Companion daemon closed stream before returning a final result",
+        );
+        return SocketAttempt::Done(0);
     }
     SocketAttempt::Fallback
 }
@@ -996,5 +1111,98 @@ mod tests {
         assert!(!is_non_keepalive_request(&json!({"action": "scheduler_action", "op": "create"})));
         assert!(!is_non_keepalive_request(&json!({"action": "agent_turn", "prompt": "hello"})));
         assert!(!is_non_keepalive_request(&json!({"action": "agent_status"})));
+    }
+
+    #[test]
+    fn test_try_socket_call_timeout_cancels_without_fallback() {
+        let _guard = TEST_SIG_LOCK.lock().unwrap();
+        SIGNAL_RECEIVED.store(0, Ordering::SeqCst);
+        let dir = env::temp_dir().join(format!(
+            "alis-companiond-dc-to-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (conn1, _) = listener.accept().unwrap();
+            let mut br1 = BufReader::new(conn1.try_clone().unwrap());
+            let mut req_line = String::new();
+            br1.read_line(&mut req_line).unwrap();
+            // Do not reply on conn1; wait for cancel_request on conn2.
+            let (conn2, _) = listener.accept().unwrap();
+            let mut br2 = BufReader::new(conn2);
+            let mut cancel_line = String::new();
+            br2.read_line(&mut cancel_line).unwrap();
+            drop(conn1);
+            cancel_line
+        });
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let wire = b"{\"action\":\"agent_file_op\",\"requestId\":\"to-req-1\"}\n";
+        let res = try_socket_call_with_timeout(
+            &sock,
+            wire,
+            "to-req-1",
+            Duration::from_millis(80),
+            &mut out,
+            &mut err,
+        );
+        let cancel_line = server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(matches!(res, SocketAttempt::Done(0)));
+        let parsed: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "daemon_timeout");
+        let cancel_val: Value = serde_json::from_str(cancel_line.trim()).unwrap();
+        assert_eq!(cancel_val["daemonOp"], "cancel_request");
+        assert_eq!(cancel_val["requestId"], "to-req-1");
+    }
+
+    #[test]
+    fn test_try_socket_call_midstream_eof_does_not_fallback() {
+        let _guard = TEST_SIG_LOCK.lock().unwrap();
+        SIGNAL_RECEIVED.store(0, Ordering::SeqCst);
+        let dir = env::temp_dir().join(format!(
+            "alis-companiond-dc-eof-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(conn.try_clone().unwrap());
+            let mut req_line = String::new();
+            br.read_line(&mut req_line).unwrap();
+            writeln!(conn, "{}", json!({"type": "stderr", "line": "partial\n"})).unwrap();
+            conn.flush().unwrap();
+            // Drop without sending final result
+        });
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let wire = b"{\"action\":\"agent_file_op\",\"requestId\":\"eof-req-1\"}\n";
+        let res = try_socket_call(&sock, wire, "eof-req-1", &mut out, &mut err);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(matches!(res, SocketAttempt::Done(0)));
+        assert_eq!(String::from_utf8(err).unwrap(), "partial\n");
+        let parsed: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "daemon_stream_interrupted");
     }
 }

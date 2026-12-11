@@ -12,6 +12,7 @@ net-new Companion card families without duplicating existing Companion panes:
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 import re
 import time
 from typing import Any
@@ -821,7 +822,7 @@ def build_files_ops_surface(file_ops: dict[str, Any], *, lang: str = "en") -> di
             keep = files[0]
             dup_trash_list.extend(files[1:])
             t_id, s_id, c_id, b_id, r_id = f"dt_{idx}", f"ds_{idx}", f"dc_{idx}", f"db_{idx}", f"dr_{idx}"
-            bname = os.path.basename(keep) if "os" in globals() else keep.rsplit("/", 1)[-1]
+            bname = Path(keep).name
             comps.append({"id": t_id, "component": "Text", "variant": "body", "text": f"{_short(bname, 36)} ×{len(files)}", "maxLines": 1})
             comps.append({"id": s_id, "component": "Text", "variant": "caption", "tone": "muted", "text": f"{g.get('size_label', '')} · {_short(keep, 48)}", "maxLines": 1})
             comps.append({"id": c_id, "component": "Column", "gap": 1, "weight": 1.0, "children": [t_id, s_id]})

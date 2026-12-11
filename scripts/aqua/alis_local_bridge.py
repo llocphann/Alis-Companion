@@ -119,13 +119,20 @@ def save_live_snapshot(snapshot: dict) -> None:
     payload = _encode_bounded_snapshot(snapshot, max_bytes=131072)
     fd, tmp_name = tempfile.mkstemp(prefix=".live-snap-", dir=str(path.parent))
     tmp = Path(tmp_name)
+    fd_handed = False
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
+            fd_handed = True
             handle.write(payload)
             handle.flush()
         os.replace(tmp, path)
     except OSError:
+        if not fd_handed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
 
 

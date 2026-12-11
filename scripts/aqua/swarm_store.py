@@ -825,36 +825,41 @@ def add_member_to_state(
     emit: bool = True,
 ) -> tuple[dict, dict]:
     ts = _now_ms(now_ms)
-    state = load_state(ts)
-    if len(state.get("members", [])) >= MAX_MEMBERS:
-        raise SwarmStoreError("swarm_roster_full", f"Swarm roster supports at most {MAX_MEMBERS} members.")
     norm_role = str(role or "researcher").strip().lower()
     if norm_role not in ROLE_META or norm_role == "coordinator":
         norm_role = "researcher"
-    wid = next_worker_id(state, norm_role)
-    clean_brief = str(brief or f"Assist with {state.get('goal') or 'active workspace task'}").strip()[:360]
-    eff_model = str(model or state.get("model") or "local-pinned")[:120]
-    member = _make_member(
-        wid,
-        norm_role,
-        task=clean_brief,
-        status="waiting",
-        model=eff_model,
-        summary="Added to roster; ready on board.",
-    )
-    state.setdefault("members", []).append(member)
-    if state.get("swarmId") == "swarm_idle":
-        state["swarmId"] = f"swarm_{uuid.uuid4().hex[:10]}"
-    _append_board_post(
-        state,
-        sender="coordinator",
-        kind="brief",
-        mentions=[wid],
-        text=f"@{wid} [{member['title']}] Joined swarm. Brief: {clean_brief}",
-        now_ms=ts,
-    )
-    save_state(state, emit=emit, now_ms=ts)
-    return state, member
+    created_holder: list[dict] = []
+
+    def _mutate(cur: dict) -> tuple[dict, bool]:
+        if len(cur.get("members", [])) >= MAX_MEMBERS:
+            raise SwarmStoreError("swarm_roster_full", f"Swarm roster supports at most {MAX_MEMBERS} members.")
+        wid = next_worker_id(cur, norm_role)
+        clean_brief = str(brief or f"Assist with {cur.get('goal') or 'active workspace task'}").strip()[:360]
+        eff_model = str(model or cur.get("model") or "local-pinned")[:120]
+        member = _make_member(
+            wid,
+            norm_role,
+            task=clean_brief,
+            status="waiting",
+            model=eff_model,
+            summary="Added to roster; ready on board.",
+        )
+        cur.setdefault("members", []).append(member)
+        if cur.get("swarmId") == "swarm_idle":
+            cur["swarmId"] = f"swarm_{uuid.uuid4().hex[:10]}"
+        _append_board_post(
+            cur,
+            sender="coordinator",
+            kind="brief",
+            mentions=[wid],
+            text=f"@{wid} [{member['title']}] Joined swarm. Brief: {clean_brief}",
+            now_ms=ts,
+        )
+        created_holder.append(member)
+        return cur, True
+
+    state = _locked_update_state(default_state(ts, model=model), _mutate, emit=emit, now_ms=ts)
+    return state, created_holder[0]
 
 
 def remove_member_from_state(member_id: str, *, now_ms: int | None = None, emit: bool = True) -> dict:
@@ -862,48 +867,58 @@ def remove_member_from_state(member_id: str, *, now_ms: int | None = None, emit:
     target = str(member_id or "").strip()
     if not target or target == "coordinator":
         raise SwarmStoreError("invalid_member", "Coordinator cannot be removed from the swarm.")
-    state = load_state(ts)
-    before = len(state.get("members", []))
-    state["members"] = [m for m in state.get("members", []) if str(m.get("id")) != target]
-    if len(state["members"]) == before:
-        raise SwarmStoreError("member_not_found", f"Worker {target} was not found.")
-    _append_board_post(
-        state,
-        sender="coordinator",
-        kind="status",
-        mentions=[],
-        text=f"Removed `{target}` from the active roster.",
-        now_ms=ts,
-    )
-    return save_state(state, emit=emit, now_ms=ts)
+
+    def _mutate(cur: dict) -> tuple[dict, bool]:
+        before = len(cur.get("members", []))
+        cur["members"] = [m for m in cur.get("members", []) if str(m.get("id")) != target]
+        if len(cur["members"]) == before:
+            raise SwarmStoreError("member_not_found", f"Worker {target} was not found.")
+        _append_board_post(
+            cur,
+            sender="coordinator",
+            kind="status",
+            mentions=[],
+            text=f"Removed `{target}` from the active roster.",
+            now_ms=ts,
+        )
+        return cur, True
+
+    return _locked_update_state(default_state(ts), _mutate, emit=emit, now_ms=ts)
 
 
 def stop_swarm_state(*, now_ms: int | None = None, emit: bool = True) -> dict:
     ts = _now_ms(now_ms)
-    state = load_state(ts)
-    state["status"] = "stopped"
-    for m in state.get("members", []):
-        if m.get("status") == "working":
-            m["status"] = "stopped"
-            m["summary"] = "Stopped by owner."
-        elif m.get("id") == "coordinator":
-            m["status"] = "stopped"
-            m["summary"] = "Swarm stopped by owner."
-    _append_board_post(
-        state,
-        sender="coordinator",
-        kind="status",
-        mentions=["all"],
-        text="@all Swarm execution stopped by owner.",
-        now_ms=ts,
-    )
-    return save_state(state, emit=emit, now_ms=ts)
+
+    def _mutate(cur: dict) -> tuple[dict, bool]:
+        cur["status"] = "stopped"
+        for m in cur.get("members", []):
+            if m.get("status") == "working":
+                m["status"] = "stopped"
+                m["summary"] = "Stopped by owner."
+            elif m.get("id") == "coordinator":
+                m["status"] = "stopped"
+                m["summary"] = "Swarm stopped by owner."
+        _append_board_post(
+            cur,
+            sender="coordinator",
+            kind="status",
+            mentions=["all"],
+            text="@all Swarm execution stopped by owner.",
+            now_ms=ts,
+        )
+        return cur, True
+
+    return _locked_update_state(default_state(ts), _mutate, emit=emit, now_ms=ts)
 
 
 def clear_swarm_state(*, model: str = "", now_ms: int | None = None, emit: bool = True) -> dict:
     ts = _now_ms(now_ms)
-    state = default_state(ts, model=model)
-    return save_state(state, emit=emit, now_ms=ts)
+    return _locked_update_state(
+        default_state(ts, model=model),
+        lambda _cur: (default_state(ts, model=model), True),
+        emit=emit,
+        now_ms=ts,
+    )
 
 
 def format_swarm_markdown(state: dict, lang: str = "en") -> str:

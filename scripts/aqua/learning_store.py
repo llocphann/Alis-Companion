@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import time
 
 import history_store
@@ -57,7 +59,37 @@ def _load_learning_store() -> dict:
 def _save_learning_store(store: dict) -> None:
     p = _learning_file()
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    p.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+    lock_path = p.with_suffix(".lock")
+    payload = json.dumps(store, ensure_ascii=False, indent=2).encode("utf-8")
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        fd = -1
+        tmp_name = None
+        fd_handed = False
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".learning_store_", suffix=".tmp", dir=str(p.parent))
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fd_handed = True
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, p)
+            tmp_name = None
+        except OSError:
+            if fd >= 0 and not fd_handed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name:
+                try:
+                    Path(tmp_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def record_trajectory(

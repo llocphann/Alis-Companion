@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import struct
@@ -563,12 +564,19 @@ def write_last_decision(detail: dict) -> None:
         ).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(prefix=".auto-think-", dir=str(state_file.parent))
         tmp = Path(tmp_name)
+        fd_handed = False
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as handle:
+                fd_handed = True
                 handle.write(payload)
             os.replace(tmp, state_file)
         except OSError:
+            if not fd_handed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             tmp.unlink(missing_ok=True)
     except OSError:
         pass
@@ -994,15 +1002,44 @@ def _run_daemon(parent_pid: int | None = None) -> int:
     if eff_parent_pid is not None and eff_parent_pid > 1:
         os.environ["ALIS_PARENT_PID"] = str(eff_parent_pid)
     shutdown_flag = {"stop": False}
+    wake_r, wake_w = os.pipe()
+    wake_w_ref = [wake_w]
+    for wfd in (wake_r, wake_w):
+        try:
+            wfl = fcntl.fcntl(wfd, fcntl.F_GETFL)
+            fcntl.fcntl(wfd, fcntl.F_SETFL, wfl | os.O_NONBLOCK)
+        except OSError:
+            pass
 
     def _handle_stop(_signum: int, _frame) -> None:
         shutdown_flag["stop"] = True
+        wfd_cur = wake_w_ref[0]
+        if wfd_cur >= 0:
+            try:
+                os.write(wfd_cur, b"\x01")
+            except OSError:
+                pass
 
+    prev_signals: dict[int, object] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            signal.signal(sig, _handle_stop)
+            prev_signals[sig] = signal.signal(sig, _handle_stop)
         except Exception:
             pass
+
+    def _close_wake_pipe() -> None:
+        wake_w_ref[0] = -1
+        for sig_k, prev_h in list(prev_signals.items()):
+            try:
+                signal.signal(sig_k, prev_h)
+            except Exception:
+                pass
+        prev_signals.clear()
+        for wfd in (wake_r, wake_w):
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
 
     p = _paths()
     sock_path = p["socket"]
@@ -1012,6 +1049,7 @@ def _run_daemon(parent_pid: int | None = None) -> int:
     try:
         _load_onnx_runtime()
     except Exception:
+        _close_wake_pipe()
         return 1
 
     try:
@@ -1020,6 +1058,15 @@ def _run_daemon(parent_pid: int | None = None) -> int:
         pass
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     bound_ino: int | None = None
+    pidfd: int | None = None
+    parent_already_gone = False
+    if eff_parent_pid is not None and eff_parent_pid > 1:
+        try:
+            pidfd = os.pidfd_open(eff_parent_pid, 0)
+        except ProcessLookupError:
+            parent_already_gone = True
+        except (AttributeError, OSError):
+            pidfd = None
     try:
         srv.bind(str(sock_path))
         os.chmod(sock_path, 0o600)
@@ -1028,22 +1075,48 @@ def _run_daemon(parent_pid: int | None = None) -> int:
         except OSError:
             bound_ino = None
         srv.listen(16)
-        srv.settimeout(2.0)
+        srv.setblocking(False)
         last_active = time.monotonic()
 
-        while not shutdown_flag["stop"] and _router_parent_alive(eff_parent_pid):
+        while not parent_already_gone and not shutdown_flag["stop"] and _router_parent_alive(eff_parent_pid):
+            remaining_idle = max(0.0, float(idle_sec) - (time.monotonic() - last_active))
+            if remaining_idle <= 0.0:
+                break
+            wait_timeout = remaining_idle
+            if pidfd is None and eff_parent_pid is not None and eff_parent_pid > 1:
+                wait_timeout = min(wait_timeout, 1.0)
+            rlist: list = [srv, wake_r]
+            if pidfd is not None:
+                rlist.append(pidfd)
             try:
-                conn, _ = srv.accept()
-            except TimeoutError:
-                if shutdown_flag["stop"] or not _router_parent_alive(eff_parent_pid):
-                    break
+                readable, _, _ = select.select(rlist, [], [], wait_timeout)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not readable:
                 if time.monotonic() - last_active >= idle_sec:
                     break
+                continue
+            if wake_r in readable:
+                try:
+                    while os.read(wake_r, 256):
+                        pass
+                except (BlockingIOError, OSError):
+                    pass
+                if shutdown_flag["stop"]:
+                    break
+            if pidfd is not None and pidfd in readable:
+                break
+            if srv not in readable:
+                continue
+            try:
+                conn, _ = srv.accept()
+            except BlockingIOError:
                 continue
             except OSError:
                 break
 
-            last_active = time.monotonic()
             with conn:
                 conn.settimeout(2.0)
                 if not _verify_router_peer_uid(conn):
@@ -1065,6 +1138,7 @@ def _run_daemon(parent_pid: int | None = None) -> int:
                         conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
                         break
                     else:
+                        last_active = time.monotonic()
                         prompt_text = str(req.get("prompt") or "")
                         scores = _infer_ml_onnx_in_process(prompt_text)
                         resp = {"ok": True, "scores": scores}
@@ -1075,6 +1149,12 @@ def _run_daemon(parent_pid: int | None = None) -> int:
                 except OSError:
                     pass
     finally:
+        if pidfd is not None:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+        _close_wake_pipe()
         try:
             srv.close()
         except OSError:

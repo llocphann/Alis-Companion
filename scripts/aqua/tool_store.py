@@ -24,7 +24,7 @@ import time
 from urllib.parse import quote as _url_quote
 
 from code_tools import retrieve_rag
-from sandbox_runner import SandboxError, run_sandboxed, run_user_command
+from sandbox_runner import SandboxError, check_dangerous_command, run_sandboxed, run_user_command
 from screen_context import observe_active_window
 from spill_store import SpillError, maybe_spill_tool_output, read_spill as read_spill_store
 
@@ -657,6 +657,10 @@ def _resolve_user_path(raw_path: str, allow_missing: bool = False, last_dir: str
     home = Path.home().resolve()
     resolved = resolve_candidate_path(raw_path, last_dir=last_dir)
     inside_home = (resolved == home) or resolved.is_relative_to(home)
+    if allow_system:
+        from permission_store import is_forbidden_path
+        if is_forbidden_path(raw_path) or is_forbidden_path(str(resolved)):
+            raise ToolError("forbidden_path", "Access to this forbidden system path is permanently blocked.")
     if not inside_home and not allow_system:
         raise ToolError(
             "system_path_requires_sudo",
@@ -682,16 +686,23 @@ def _atomic_write_bytes(target: Path, payload: bytes) -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
     tmp_path = Path(tmp_name)
+    fd_handed = False
     try:
         if target.is_file():
             st_mode = target.stat().st_mode & 0o777
             os.fchmod(fd, st_mode)
         with os.fdopen(fd, "wb") as handle:
+            fd_handed = True
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, target)
     except Exception:
+        if not fd_handed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp_path.unlink(missing_ok=True)
         raise
     after_sha = _file_sha256(target)
@@ -706,26 +717,22 @@ def _atomic_write_text(target: Path, content: str) -> str:
 
 
 def _capture_file_backup(target: Path) -> tuple[str | None, str | None]:
-    """Capture reversible backup as (text, b64) without corrupting binary files."""
+    """Capture reversible backup as (text, b64) without corrupting binary/rich-doc files."""
     if not target.is_file():
         return None, None
     try:
         size = target.stat().st_size
     except OSError:
         return None, None
-    if target.suffix.lower() in (".docx", ".pdf", ".xlsx"):
-        if size <= 262144:
-            try:
-                import code_tools
-                return code_tools.read_file(target).get("text", ""), None
-            except Exception:
-                pass
-    if size > 2 * 1024 * 1024:
+    max_backup_bytes = 4 * 1024 * 1024
+    if size > max_backup_bytes:
         return None, None
     try:
         raw = target.read_bytes()
     except OSError:
         return None, None
+    if target.suffix.lower() in (".docx", ".pdf", ".xlsx"):
+        return None, base64.b64encode(raw).decode("ascii")
     if b"\x00" not in raw and len(raw) <= 262144:
         try:
             return raw.decode("utf-8"), None
@@ -835,7 +842,39 @@ def _record_file_receipt(
         Path(target_path).name or "file",
     )
     safe_backup = backup_text if (backup_text is not None and len(backup_text) <= 262144) else None
-    safe_b64 = backup_b64 if (backup_b64 is not None and len(backup_b64) <= 2_800_000) else None
+    safe_b64 = None
+    backup_blob_path = ""
+    if backup_b64 is not None:
+        if len(backup_b64) <= 2_800_000:
+            safe_b64 = backup_b64
+        elif len(backup_b64) <= 6_000_000:
+            try:
+                raw_blob = base64.b64decode(backup_b64.encode("ascii"))
+                blob_file = _file_receipt_dir() / f"{rid}.bak"
+                fd_b, tmp_b = tempfile.mkstemp(prefix=".rcpt_bak_", dir=str(blob_file.parent))
+                fd_b_handed = False
+                try:
+                    os.fchmod(fd_b, 0o600)
+                    with os.fdopen(fd_b, "wb") as bf:
+                        fd_b_handed = True
+                        bf.write(raw_blob)
+                        bf.flush()
+                        os.fsync(bf.fileno())
+                    os.replace(tmp_b, blob_file)
+                    os.chmod(blob_file, 0o600)
+                    backup_blob_path = str(blob_file)
+                except Exception:
+                    if not fd_b_handed:
+                        try:
+                            os.close(fd_b)
+                        except OSError:
+                            pass
+                    try:
+                        Path(tmp_b).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            except Exception:
+                backup_blob_path = ""
     entry = {
         **core,
         "receiptId": rid,
@@ -845,6 +884,7 @@ def _record_file_receipt(
         "existedBefore": before_existed,
         "backupText": safe_backup,
         "backupB64": safe_b64,
+        "backupBlobPath": backup_blob_path,
         "oldContent": safe_backup,
         "trashPath": str(trash_path or ""),
         "trashInfoPath": str(trash_info_path or ""),
@@ -969,6 +1009,20 @@ def rollback_file_receipt(
     backup = matched.get("backupText") if "backupText" in matched else matched.get("oldContent")
 
     backup_b64 = matched.get("backupB64")
+    backup_blob_raw = str(matched.get("backupBlobPath") or "").strip()
+    backup_raw_bytes: bytes | None = None
+    if backup_b64:
+        try:
+            backup_raw_bytes = base64.b64decode(backup_b64.encode("ascii"))
+        except (ValueError, UnicodeEncodeError):
+            backup_raw_bytes = None
+    elif backup_blob_raw:
+        blob_p = Path(backup_blob_raw)
+        try:
+            if not blob_p.is_symlink() and blob_p.is_file() and blob_p.resolve(strict=False).is_relative_to(rcpt_root):
+                backup_raw_bytes = blob_p.read_bytes()
+        except OSError:
+            backup_raw_bytes = None
     trash_path_raw = str(matched.get("trashPath") or "").strip()
     trash_info_raw = str(matched.get("trashInfoPath") or "").strip()
 
@@ -976,8 +1030,8 @@ def rollback_file_receipt(
         if not existed_before:
             if tpath.is_file() and not tpath.is_symlink():
                 tpath.unlink()
-        elif backup_b64:
-            _atomic_write_bytes(tpath, base64.b64decode(backup_b64.encode("ascii")))
+        elif backup_raw_bytes is not None:
+            _atomic_write_bytes(tpath, backup_raw_bytes)
         elif backup is not None:
             if tpath.suffix.lower() in (".docx", ".pdf", ".xlsx"):
                 import code_tools
@@ -998,8 +1052,8 @@ def rollback_file_receipt(
                     Path(trash_info_raw).unlink(missing_ok=True)
                 except OSError:
                     pass
-        elif backup_b64:
-            _atomic_write_bytes(tpath, base64.b64decode(backup_b64.encode("ascii")))
+        elif backup_raw_bytes is not None:
+            _atomic_write_bytes(tpath, backup_raw_bytes)
         elif backup is not None:
             if tpath.suffix.lower() in (".docx", ".pdf", ".xlsx"):
                 import code_tools
@@ -1011,16 +1065,16 @@ def rollback_file_receipt(
                 raise ToolError("rollback_unavailable", "Deleted directory or binary file cannot be restored.")
             return {"ok": False, "error": "Deleted directory or binary file cannot be restored."}
     elif rop == "copy" and dpath:
-        if existed_before and backup_b64:
-            _atomic_write_bytes(dpath, base64.b64decode(backup_b64.encode("ascii")))
+        if existed_before and backup_raw_bytes is not None:
+            _atomic_write_bytes(dpath, backup_raw_bytes)
         elif existed_before and backup is not None:
             _atomic_write_text(dpath, str(backup))
         elif dpath.is_file() and not dpath.is_symlink():
             dpath.unlink()
     elif rop == "cut" and dpath and dpath.exists() and not tpath.exists():
         shutil.move(str(dpath), str(tpath))
-        if existed_before and backup_b64:
-            _atomic_write_bytes(dpath, base64.b64decode(backup_b64.encode("ascii")))
+        if existed_before and backup_raw_bytes is not None:
+            _atomic_write_bytes(dpath, backup_raw_bytes)
         elif existed_before and backup is not None:
             _atomic_write_text(dpath, str(backup))
 
@@ -1159,15 +1213,60 @@ def _list_directory_entries(target: Path, query: str = "", include_hidden: bool 
 
 
 _SUDO_HELPER_CODE = r"""
-import hashlib, json, os, shutil, subprocess, sys, tempfile
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
-req = json.loads(sys.argv[1])
+req_file = Path(sys.argv[1])
+req = json.loads(req_file.read_text(encoding="utf-8"))
 op = req.get("op", "access")
 target = Path(req["targetPath"])
 dest = Path(req["destPath"]) if req.get("destPath") else None
 include_hidden = bool(req.get("includeHidden", False))
 query = str(req.get("query", "")).lower()
+
+_FORBIDDEN_EXACT = frozenset(("/etc/shadow", "/etc/gshadow", "/etc/sudoers"))
+_PROC_SECRET_RE = re.compile(r"^/proc/(?:\d+|self|thread-self)/(?:environ|mem|maps)$")
+_SENSITIVE_DIRS = frozenset((".ssh", ".gnupg", ".aws", ".kube", ".docker", "keyrings", "kwalletd", ".password-store"))
+_SENSITIVE_FILES = frozenset((
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys",
+    ".netrc", ".bash_history", ".zsh_history", ".git-credentials",
+    "key4.db", "logins.json", "cookies.sqlite", "login data",
+    "mcp_servers.json", "mcp.json", "agent_permissions.json",
+))
+_SAFE_ENV = frozenset((".env.example", ".env.sample", ".env.template", ".env.dist", ".env.test"))
+_SENSITIVE_EXTS = frozenset((".pem", ".key", ".p12", ".pfx", ".kdbx"))
+
+def _helper_is_forbidden(raw_p):
+    if not raw_p:
+        return False
+    s_raw = str(raw_p).strip()
+    if "\x00" in s_raw or "\r" in s_raw or "\n" in s_raw:
+        return True
+    try:
+        p = Path(s_raw).expanduser()
+        cands = (p, p.resolve(strict=False))
+    except OSError:
+        return True
+    for c in cands:
+        cs = str(c)
+        if cs in _FORBIDDEN_EXACT or cs == "/etc/sudoers.d" or cs.startswith("/etc/sudoers.d/"):
+            return True
+        if _PROC_SECRET_RE.match(cs):
+            return True
+        if any(part.lower() in _SENSITIVE_DIRS for part in c.parts):
+            return True
+        fn = c.name.lower()
+        if fn in _SENSITIVE_FILES:
+            return True
+        if (fn == ".env" or fn.startswith(".env.")) and fn not in _SAFE_ENV:
+            return True
+        if c.suffix.lower() in _SENSITIVE_EXTS:
+            return True
+    return False
+
+if _helper_is_forbidden(req.get("targetPath")) or (dest is not None and _helper_is_forbidden(req.get("destPath"))):
+    print(json.dumps({"ok": False, "code": "forbidden_path", "message": "Access to forbidden system path is permanently blocked."}))
+    sys.exit(0)
 
 def fmt_entry(e):
     is_link = e.is_symlink()
@@ -1317,6 +1416,23 @@ elif op == "run":
 
 def execute_system_sudo_op(options: dict, sudo_password: str) -> dict:
     """Execute a user-approved operation on a System path outside $HOME using sudo -S -k."""
+    from permission_store import is_forbidden_path
+
+    op = str(options.get("op", "access")).strip().lower()
+    raw_target = str(options.get("targetPath") or options.get("path") or "").strip()
+    raw_dest = str(options.get("destPath") or options.get("dest") or "").strip()
+    resolved = resolve_candidate_path(raw_target) if raw_target else None
+    resolved_dest = resolve_candidate_path(raw_dest) if raw_dest else None
+    if raw_target and (is_forbidden_path(raw_target) or is_forbidden_path(str(resolved))):
+        raise ToolError("forbidden_path", "Access to this forbidden system path is permanently blocked.")
+    if raw_dest and (is_forbidden_path(raw_dest) or is_forbidden_path(str(resolved_dest))):
+        raise ToolError("forbidden_path", "Destination path is a forbidden system path and is permanently blocked.")
+    if op == "run":
+        cmd_check = str(options.get("content") or raw_target or "").strip()
+        blocked_reason = check_dangerous_command(cmd_check)
+        if blocked_reason:
+            raise ToolError("dangerous_command_blocked", f"Blocked dangerous command ({blocked_reason}).")
+
     pwd = str(sudo_password or "")
     if not pwd:
         raise ToolError("sudo_password_required", "Please enter your sudo password to access system paths outside Home.")
@@ -1328,21 +1444,38 @@ def execute_system_sudo_op(options: dict, sudo_password: str) -> dict:
             raise ToolError("sudo_auth_failed", "Incorrect sudo password or authentication failed.")
         return agent_file_op({**options, "allowSystem": True})
 
-    op = str(options.get("op", "access")).strip().lower()
-    raw_target = str(options.get("targetPath", "")).strip()
-    resolved = resolve_candidate_path(raw_target)
+    if resolved is None:
+        raise ToolError("invalid_path", "A target path is required for system sudo operation.")
+
     req_payload = {
         "op": op,
         "targetPath": str(resolved),
-        "destPath": str(options.get("destPath", "")),
+        "destPath": str(resolved_dest) if resolved_dest else "",
         "content": str(options.get("content", "")),
         "mode": str(options.get("mode", "write")),
         "query": str(options.get("query", "")),
         "includeHidden": bool(options.get("includeHidden", False)),
     }
+    req_tmp_path = None
     try:
+        fd_req, req_tmp_path = tempfile.mkstemp(prefix=".aqua_sudo_req_", suffix=".json")
+        fd_req_handed = False
+        try:
+            os.fchmod(fd_req, 0o600)
+            with os.fdopen(fd_req, "w", encoding="utf-8") as fh:
+                fd_req_handed = True
+                json.dump(req_payload, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            if not fd_req_handed:
+                try:
+                    os.close(fd_req)
+                except OSError:
+                    pass
+            raise
         proc = subprocess.run(
-            ["/usr/bin/sudo", "-S", "-k", "-p", "", "--", "/usr/bin/python3", "-c", _SUDO_HELPER_CODE, json.dumps(req_payload)],
+            ["/usr/bin/sudo", "-S", "-k", "-p", "", "--", "/usr/bin/python3", "-c", _SUDO_HELPER_CODE, req_tmp_path],
             input=(pwd + "\n").encode("utf-8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1353,6 +1486,12 @@ def execute_system_sudo_op(options: dict, sudo_password: str) -> dict:
         raise ToolError("sudo_timed_out", "System sudo operation timed out.") from exc
     except OSError as exc:
         raise ToolError("sudo_unavailable", "sudo is unavailable on this system.") from exc
+    finally:
+        if req_tmp_path:
+            try:
+                Path(req_tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
     stdout_text = proc.stdout.decode("utf-8", errors="replace").strip()
@@ -1557,6 +1696,10 @@ def agent_file_op(options: dict) -> dict:
         cmd_text = str(options.get("content", "")).strip() or raw_target
         if not cmd_text or "\x00" in cmd_text:
             raise ToolError("invalid_script", "Specify a script path or command to run.")
+        if not bool(options.get("allowDangerous", False)):
+            blocked_cmd = check_dangerous_command(cmd_text)
+            if blocked_cmd:
+                raise ToolError("dangerous_command_blocked", f"Blocked dangerous command ({blocked_cmd}).")
         home = Path.home().resolve()
         work_dir = Path(last_dir) if (last_dir and Path(last_dir).is_dir()) else ((home / "Desktop") if (home / "Desktop").is_dir() else home)
         target_label = cmd_text
@@ -1822,6 +1965,7 @@ def agent_file_op(options: dict) -> dict:
         edit_backup_b64 = None
         if is_rich_doc_out and before_existed:
             import code_tools
+            _bt, edit_backup_b64 = _capture_file_backup(target)
             existing = code_tools.read_file(target).get("text", "")
         else:
             existing = target.read_text(encoding="utf-8", errors="replace") if before_existed else ""
@@ -1847,59 +1991,139 @@ def agent_file_op(options: dict) -> dict:
                 repl_text = content + ("\n" if (content and not content.endswith("\n") and keep_trailing_nl) else "")
                 updated = "".join(orig_lines[: s_line - 1]) + repl_text + "".join(orig_lines[e_line:])
             elif "@@" in content or "\n-" in ("\n" + content):
-                # Parse and apply unified diff hunks
+                # Parse and apply unified diff hunks strictly on whole-line boundaries
                 hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
                 patch_lines = content.splitlines()
-                hunks: list[tuple[int, list[str], list[str]]] = []
+                # Tuple: (h_start, h_has_header, h_old, h_new, new_no_nl, old_no_nl)
+                hunks: list[tuple[int, bool, list[str], list[str], bool, bool]] = []
                 cur_start = 1
+                cur_has_header = False
+                cur_exp_old: int | None = None
+                cur_exp_new: int | None = None
                 cur_old: list[str] = []
                 cur_new: list[str] = []
+                cur_last_tag = ""
+                cur_new_no_nl = False
+                cur_old_no_nl = False
                 in_hunk = False
                 for pl in patch_lines:
                     m = hunk_re.match(pl)
                     if m:
                         if in_hunk:
-                            hunks.append((cur_start, cur_old, cur_new))
+                            hunks.append((cur_start, cur_has_header, cur_old, cur_new, cur_new_no_nl, cur_old_no_nl))
                         cur_start = int(m.group(1))
+                        cur_exp_old = int(m.group(2)) if m.group(2) is not None else 1
+                        cur_exp_new = int(m.group(4)) if m.group(4) is not None else 1
+                        cur_has_header = True
                         cur_old, cur_new = [], []
+                        cur_last_tag = ""
+                        cur_new_no_nl = False
+                        cur_old_no_nl = False
                         in_hunk = True
                         continue
-                    if pl.startswith(("--- ", "+++ ", "diff ", "index ")):
+                    hunk_satisfied = (
+                        in_hunk
+                        and cur_exp_old is not None
+                        and cur_exp_new is not None
+                        and len(cur_old) >= cur_exp_old
+                        and len(cur_new) >= cur_exp_new
+                    )
+                    if (not in_hunk or hunk_satisfied) and pl.startswith(("--- ", "+++ ", "diff ", "index ")):
+                        if hunk_satisfied:
+                            hunks.append((cur_start, cur_has_header, cur_old, cur_new, cur_new_no_nl, cur_old_no_nl))
+                            in_hunk = False
                         continue
                     if not in_hunk and pl.startswith(("-", "+", " ")):
                         in_hunk = True
+                        cur_has_header = False
+                        cur_exp_old = None
+                        cur_exp_new = None
+                        cur_last_tag = ""
+                        cur_new_no_nl = False
+                        cur_old_no_nl = False
                     if in_hunk:
                         if pl.startswith("-"):
                             cur_old.append(pl[1:])
+                            cur_last_tag = "-"
                         elif pl.startswith("+"):
                             cur_new.append(pl[1:])
+                            cur_last_tag = "+"
                         elif pl.startswith(" "):
                             cur_old.append(pl[1:])
                             cur_new.append(pl[1:])
+                            cur_last_tag = " "
                         elif pl == "\\ No newline at end of file":
+                            if cur_last_tag == "+":
+                                cur_new_no_nl = True
+                            elif cur_last_tag == "-":
+                                cur_old_no_nl = True
                             continue
                 if in_hunk:
-                    hunks.append((cur_start, cur_old, cur_new))
+                    hunks.append((cur_start, cur_has_header, cur_old, cur_new, cur_new_no_nl, cur_old_no_nl))
                 if not hunks:
                     raise ToolError("invalid_patch", "No valid unified diff hunks found in patch content.")
-                work_text = existing
-                applied_any = False
-                for h_start, h_old, h_new in hunks:
-                    old_block = "\n".join(h_old)
-                    new_block = "\n".join(h_new)
-                    if h_old and old_block in work_text:
-                        work_text = work_text.replace(old_block, new_block, 1)
-                        applied_any = True
+                line_sep = "\r\n" if ("\r\n" in existing and "\n" not in existing.replace("\r\n", "")) else "\n"
+                trailing_nl = existing.endswith("\n") if existing else True
+                w_lines = existing.splitlines()
+                line_delta = 0
+                min_next_pos = 0
+                max_hunk_offset = 50
+                for h_idx, (h_start, h_has_header, h_old, h_new, h_new_no_nl, h_old_no_nl) in enumerate(hunks, start=1):
+                    if not h_old:
+                        # Standard unified diff 0-length old hunk: @@ -0,0 +1,N @@ inserts at 0;
+                        # @@ -K,0 +(K+1),N @@ inserts AFTER 1-based line K (0-based index K).
+                        insert_pos = max(min_next_pos, min(len(w_lines), h_start + line_delta)) if h_has_header else len(w_lines)
+                        at_eof = insert_pos == len(w_lines)
+                        w_lines[insert_pos:insert_pos] = h_new
+                        line_delta += len(h_new)
+                        min_next_pos = insert_pos + len(h_new)
+                        if at_eof:
+                            if h_new_no_nl:
+                                trailing_nl = False
+                            elif h_new:
+                                trailing_nl = True
+                        continue
+                    match_pos = None
+                    old_len = len(h_old)
+                    max_start = len(w_lines) - old_len
+                    if max_start >= min_next_pos:
+                        if h_has_header:
+                            anchor = max(min_next_pos, min(max_start, (h_start - 1) + line_delta))
+                            if w_lines[anchor : anchor + old_len] == h_old:
+                                match_pos = anchor
+                            else:
+                                for off in range(1, max_hunk_offset + 1):
+                                    lo = anchor - off
+                                    if lo >= min_next_pos and w_lines[lo : lo + old_len] == h_old:
+                                        match_pos = lo
+                                        break
+                                    hi = anchor + off
+                                    if hi <= max_start and w_lines[hi : hi + old_len] == h_old:
+                                        match_pos = hi
+                                        break
+                        else:
+                            for pos in range(min_next_pos, max_start + 1):
+                                if w_lines[pos : pos + old_len] == h_old:
+                                    match_pos = pos
+                                    break
+                    if match_pos is None:
+                        raise ToolError(
+                            "patch_hunk_failed",
+                            f"Patch hunk {h_idx}/{len(hunks)} (near line {h_start}) failed to match whole lines; file unchanged.",
+                        )
+                    touched_eof = (match_pos + old_len) == len(w_lines)
+                    w_lines[match_pos : match_pos + old_len] = h_new
+                    if h_has_header:
+                        line_delta = (match_pos - (h_start - 1)) + (len(h_new) - old_len)
                     else:
-                        w_lines = work_text.splitlines()
-                        idx0 = max(0, min(len(w_lines), h_start - 1))
-                        if not h_old or w_lines[idx0 : idx0 + len(h_old)] == h_old:
-                            w_lines[idx0 : idx0 + len(h_old)] = h_new
-                            work_text = "\n".join(w_lines) + ("\n" if existing.endswith("\n") else "")
-                            applied_any = True
-                if not applied_any:
-                    raise ToolError("search_not_found", "Patch hunks did not match target file content.")
-                updated = work_text
+                        line_delta += len(h_new) - old_len
+                    min_next_pos = match_pos + len(h_new)
+                    if touched_eof:
+                        if h_new_no_nl:
+                            trailing_nl = False
+                        elif h_old_no_nl and h_new:
+                            trailing_nl = True
+                updated = (line_sep.join(w_lines) + (line_sep if trailing_nl else "")) if w_lines else ""
             else:
                 raise ToolError("search_not_found", "Target text to replace was not found in file.")
         else:

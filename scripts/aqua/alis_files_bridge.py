@@ -576,6 +576,10 @@ def dispatch(
             "copy": "copy",
             "move": "move",
         }
+        _READ_ONLY_FALLBACK_ACTIONS = frozenset((
+            "list", "find_duplicates", "disk_usage", "bulk_rename_preview",
+            "search", "stat", "info", "get_selection", "ping",
+        ))
         rpc_cmd = cmd_map.get(act)
         if rpc_cmd:
             try:
@@ -583,13 +587,25 @@ def dispatch(
                 out.setdefault("via", "socket")
                 out["ok"] = True
                 return out
-            except OSError as exc:
-                # Transport failure: fall through to local fallback when supported.
+            except (ConnectionRefusedError, FileNotFoundError) as exc:
+                # Daemon offline before request delivery: safe to fall back locally.
                 daemon_err = str(exc)
+            except (TimeoutError, OSError) as exc:
+                daemon_err = str(exc)
+                if act not in _READ_ONLY_FALLBACK_ACTIONS:
+                    return {
+                        "ok": False,
+                        "error": f"Alis Files daemon timed out or disconnected during '{act}' ({daemon_err}); refusing duplicate fallback.",
+                        "via": "socket",
+                    }
             except (RuntimeError, ValueError) as exc:
                 daemon_err = str(exc)
                 low_err = daemon_err.lower()
-                if "unknown command" not in low_err and "empty response" not in low_err:
+                if "unknown command" in low_err:
+                    pass
+                elif "empty response" in low_err and act in _READ_ONLY_FALLBACK_ACTIONS:
+                    pass
+                else:
                     return {"ok": False, "error": daemon_err, "via": "socket"}
         else:
             daemon_err = ""

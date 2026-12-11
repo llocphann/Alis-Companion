@@ -963,9 +963,16 @@ def _post_micro_completion(
 
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    parsed_ep = urllib.parse.urlparse(str(endpoint or ""))
+    ep_host = (parsed_ep.hostname or "").strip().lower()
+    is_local_host = ep_host in ("127.0.0.1", "localhost", "::1")
+    send_body = dict(body)
+    if not is_local_host:
+        for local_only_k in ("chat_template_kwargs", "reasoning_effort", "repeat_penalty", "repetition_penalty"):
+            send_body.pop(local_only_k, None)
     req = urllib.request.Request(
         endpoint,
-        data=json.dumps(body).encode("utf-8"),
+        data=json.dumps(send_body).encode("utf-8"),
         headers=headers,
         method="POST",
     )

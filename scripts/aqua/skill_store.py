@@ -51,6 +51,24 @@ def _workflow_reflections_file() -> Path:
     return _state_dir() / "workflow_reflections.json"
 
 
+def _proposals_file() -> Path:
+    return _state_dir() / "skill_proposals.json"
+
+
+_UNSAFE_OR_SECRET_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9]{16,}"),
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9\-_]{16,}"),
+    re.compile(r"\bAIza[A-Za-z0-9\-_]{20,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)\b(?:password|passwd|api[_-]?key|secret|token)\s*[:=]\s*['\"]?[A-Za-z0-9_\-./+]{8,}"),
+    re.compile(r"(?:^|[\s'\"])(?:~/.ssh/id_|/etc/shadow\b)"),
+    re.compile(r"(?i)(?:rm\s+-rf\s+/(?:\s|$|\*)|\bmkfs\.|\bdd\s+if=|(?:curl|wget)\s+[^\n|]*\|\s*(?:ba)?sh\b|chmod\s+-R\s+777\s+/)"),
+)
+
+_TRIVIAL_WORKFLOW_OPS = frozenset(("llm_synthesize", "status", "agent_status", "list"))
+
+
 def _atomic_write_json(path: Path, data: dict | list) -> None:
     payload = json.dumps(
         data,
@@ -649,17 +667,43 @@ def learn_skill(
         extra_notes = raw[len(path_token):].strip(" :-|")
         ref_docs: dict[str, str] = {}
         if cand_path.is_dir():
+            _skip_dirs = frozenset((
+                ".git", "node_modules", "target", "__pycache__", ".venv", "venv",
+                "dist", "build", ".tox", ".mypy_cache", ".pytest_cache",
+            ))
             files_summary: list[str] = []
             key_files: list[str] = []
-            for item in sorted(cand_path.rglob("*")):
-                if len(files_summary) >= 40:
+            visited_entries = 0
+            for dirpath, dirnames, filenames in os.walk(cand_path, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in _skip_dirs and not d.startswith(".")
+                )
+                for fname in sorted(filenames):
+                    visited_entries += 1
+                    if len(files_summary) >= 40 or visited_entries > 600:
+                        break
+                    if fname.startswith("."):
+                        continue
+                    item = Path(dirpath) / fname
+                    if item.is_symlink():
+                        continue
+                    try:
+                        rel_path = item.relative_to(cand_path)
+                    except ValueError:
+                        continue
+                    if any(part.startswith(".") or part in _skip_dirs for part in rel_path.parts):
+                        continue
+                    try:
+                        st = item.stat()
+                    except OSError:
+                        continue
+                    rel = str(rel_path)
+                    files_summary.append(f"- `{rel}` ({st.st_size} bytes)")
+                    if item.name.lower() in ("readme.md", "agents.md", "makefile", "package.json", "pyproject.toml") or len(key_files) < 5:
+                        key_files.append(rel)
+                if len(files_summary) >= 40 or visited_entries > 600:
                     break
-                if item.is_dir() or any(part.startswith(".") or part == "__pycache__" for part in item.parts):
-                    continue
-                rel = str(item.relative_to(cand_path))
-                files_summary.append(f"- `{rel}` ({item.stat().st_size} bytes)")
-                if item.name.lower() in ("readme.md", "agents.md", "makefile", "package.json", "pyproject.toml") or len(key_files) < 5:
-                    key_files.append(rel)
             ref_docs["source-map.md"] = (
                 f"# Source Map for `{cand_path}`\n\n"
                 + ("\n".join(files_summary) if files_summary else "No regular files indexed.")
@@ -822,6 +866,421 @@ def learn_skill(
     return {"mode": "instruction", "action": "created", "skill": created}
 
 
+def _load_proposals() -> list[dict]:
+    path = _proposals_file()
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        items = raw.get("proposals", []) if isinstance(raw, dict) else []
+        return [dict(x) for x in items if isinstance(x, dict) and x.get("id")]
+    except (OSError, ValueError):
+        return []
+
+
+def _save_proposals(items: list[dict]) -> None:
+    clean = [dict(x) for x in items if isinstance(x, dict) and x.get("id")]
+    pending = [x for x in clean if x.get("status") == "pending"]
+    others = [x for x in clean if x.get("status") != "pending"]
+    trimmed = (pending[-20:] + others[-12:])[-32:]
+    _atomic_write_json(_proposals_file(), {"version": 1, "proposals": trimmed})
+
+
+def _scrub_reflection_text(text: str, max_len: int = 240) -> str:
+    raw = re.sub(r"\s+", " ", str(text or "").strip())
+    for pat in _UNSAFE_OR_SECRET_PATTERNS:
+        if pat.search(raw):
+            raw = pat.sub("[REDACTED]", raw)
+    return raw[:max_len]
+
+
+def _workflow_signature(ops: list[str]) -> tuple[str, list[str], list[str]]:
+    deduped: list[str] = []
+    for raw in ops:
+        op = str(raw or "").strip()
+        if not op:
+            continue
+        if not deduped or deduped[-1] != op:
+            deduped.append(op)
+    workflow_ops = [op for op in deduped if op.lower() not in _TRIVIAL_WORKFLOW_OPS]
+    sig = " -> ".join((workflow_ops or deduped)[:8])
+    return sig, deduped, workflow_ops
+
+
+def verify_skill_draft(markdown: str = "", *, mode: str = "create", patch_note: str = "") -> dict:
+    """Validate draft `SKILL.md` frontmatter, structure, triggers, and safety before user approval."""
+    eff_mode = str(mode or "create").strip().lower()
+    checks: list[str] = []
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    if eff_mode not in ("create", "patch"):
+        errors.append(f"unsupported_mode:{eff_mode}")
+        return {"ok": False, "checks": checks, "warnings": warnings, "errors": errors}
+
+    combined = f"{markdown or ''}\n{patch_note or ''}"
+    for idx, pat in enumerate(_UNSAFE_OR_SECRET_PATTERNS):
+        if pat.search(combined):
+            errors.append(f"unsafe_or_secret_pattern_{idx}")
+    if not errors:
+        checks.append("safety_scan_passed")
+
+    if eff_mode == "patch":
+        note_clean = str(patch_note or "").strip()
+        if len(note_clean) < 10:
+            errors.append("patch_note_too_short")
+        elif len(note_clean) > 1000:
+            errors.append("patch_note_too_long")
+        else:
+            checks.append("patch_note_valid")
+        if str(markdown or "").strip():
+            parsed = parse_skill_markdown(str(markdown), fallback_name="patch-target")
+            if parsed.get("instructions"):
+                checks.append("markdown_parseable")
+        return {"ok": len(errors) == 0, "checks": checks, "warnings": warnings, "errors": errors}
+
+    raw = str(markdown or "").replace("\r\n", "\n").strip()
+    if not raw:
+        errors.append("empty_markdown")
+        return {"ok": False, "checks": checks, "warnings": warnings, "errors": errors}
+
+    if not re.match(r"^---\s*\n.*?\n---\s*(?:\n|$)", raw, re.DOTALL):
+        errors.append("missing_yaml_frontmatter")
+    else:
+        checks.append("frontmatter_present")
+
+    parsed = parse_skill_markdown(raw, fallback_name="")
+    slug = _slugify(parsed.get("name", ""), fallback="")
+    if not slug or not re.match(r"^[a-z0-9][a-z0-9_-]{1,47}$", slug):
+        errors.append("invalid_skill_slug")
+    else:
+        checks.append("slug_valid")
+
+    desc = str(parsed.get("description") or "").strip()
+    if len(desc) < 8 or len(desc) > 300:
+        errors.append("invalid_description")
+    else:
+        checks.append("description_valid")
+
+    triggers = list(parsed.get("triggers") or [])
+    if not triggers:
+        errors.append("missing_triggers")
+    else:
+        checks.append("triggers_present")
+
+    body = str(parsed.get("instructions") or "").strip()
+    if len(body) < 20 or len(body) > 12000:
+        errors.append("invalid_instructions_length")
+    else:
+        checks.append("instructions_non_empty")
+
+    if not (re.search(r"(?m)^##\s+", body) and re.search(r"(?m)^(?:\d+\.\s+|-\s+)", body)):
+        warnings.append("missing_structured_steps")
+    else:
+        checks.append("structured_workflow_present")
+
+    return {"ok": len(errors) == 0, "checks": checks, "warnings": warnings, "errors": errors}
+
+
+def _extract_proposal_keywords(prompts: list[str]) -> list[str]:
+    stop = {
+        "the", "and", "for", "with", "from", "into", "when", "that", "this", "have", "your",
+        "please", "check", "help", "can", "you", "cua", "cho", "toi", "minh", "giup", "hay",
+        "nay", "kia", "lam", "xem", "kiem", "tra", "bang", "sau", "truoc",
+    }
+    counts: dict[str, int] = {}
+    for p in prompts:
+        for w in re.findall(r"[a-zA-Z0-9]{3,}", str(p or "").lower()):
+            if w in stop or w.isdigit():
+                continue
+            counts[w] = counts.get(w, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [w for w, _ in ranked[:6]]
+
+
+def synthesize_proposals_from_reflections(
+    *,
+    companion_root: Path | None = None,
+    now_ms: int | None = None,
+    force: bool = False,
+) -> list[dict]:
+    """Synthesize verified pending SKILL.md create/patch proposals from recurring workflows or recoveries."""
+    import hashlib
+
+    ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    reflections = _load_reflections()
+    completed = [r for r in reflections if isinstance(r, dict) and str(r.get("status") or "") == "completed"]
+    if not completed:
+        return []
+
+    proposals = _load_proposals()
+    by_key: dict[tuple[str, str, str], dict] = {}
+    for prop in proposals:
+        key = (
+            str(prop.get("mode") or "create"),
+            str(prop.get("skillName") or ""),
+            str(prop.get("workflowSignature") or ""),
+        )
+        by_key[key] = prop
+
+    # Group completed reflections by normalized workflowSignature
+    groups: dict[str, list[dict]] = {}
+    recovery_items: list[dict] = []
+    for r in completed[-40:]:
+        ops = [str(op).strip() for op in (r.get("ops") or []) if str(op).strip()]
+        sig, _, wf_ops = _workflow_signature(ops)
+        if not sig:
+            continue
+        r_copy = dict(r)
+        r_copy["_sig"] = sig
+        r_copy["_wfOps"] = wf_ops
+        if len(wf_ops) >= 2:
+            groups.setdefault(sig, []).append(r_copy)
+        rec = str(r.get("recoveryNote") or "").strip()
+        if rec and len(ops) >= 2:
+            recovery_items.append(r_copy)
+
+    candidates: list[tuple[str, list[dict], str]] = []
+    seen_sigs: set[str] = set()
+    for sig, grp in groups.items():
+        if len(grp) >= 2:
+            candidates.append((sig, grp, "recurring_workflow"))
+            seen_sigs.add(sig)
+    for rec_item in recovery_items:
+        sig = rec_item["_sig"]
+        if sig in seen_sigs:
+            continue
+        candidates.append((sig, groups.get(sig, [rec_item]), "error_recovery"))
+        seen_sigs.add(sig)
+
+    existing_skills = {s["name"].lower(): s for s in list_skills(companion_root, include_disabled=True)}
+    touched: list[dict] = []
+
+    for sig, grp, reason in candidates:
+        prompts = [_scrub_reflection_text(g.get("prompt") or "", 140) for g in grp if g.get("prompt")]
+        recoveries = [
+            _scrub_reflection_text(g.get("recoveryNote") or "", 220)
+            for g in grp
+            if str(g.get("recoveryNote") or "").strip()
+        ]
+        latest_rec = recoveries[-1] if recoveries else ""
+        prior_same_sig = [p for p in proposals if str(p.get("workflowSignature") or "") == sig]
+        if any(p.get("status") == "dismissed" and not force for p in prior_same_sig):
+            continue
+        approved_for_sig = [p for p in prior_same_sig if p.get("status") == "approved"]
+        if approved_for_sig and (not latest_rec or all(latest_rec == str(p.get("recoveryNote") or "") for p in approved_for_sig)):
+            continue
+        matched_names: list[str] = []
+        for g in grp:
+            for m in (g.get("matchedSkills") or g.get("skillsUpdated") or []):
+                ms = str(m or "").strip().lower()
+                if ms and ms in existing_skills and ms not in matched_names:
+                    matched_names.append(ms)
+        if not matched_names and approved_for_sig:
+            prev_sk = str(approved_for_sig[-1].get("skillName") or "").strip().lower()
+            if prev_sk in existing_skills:
+                matched_names.append(prev_sk)
+
+        keywords = _extract_proposal_keywords(prompts)
+        wf_ops = grp[-1].get("_wfOps") or grp[-1].get("ops") or []
+
+        if matched_names:
+            mode = "patch"
+            target_skill = matched_names[0]
+            skill_name = target_skill
+            note_bits = [f"Recurring workflow `{sig}` ({len(grp)} runs)."]
+            if recoveries:
+                note_bits.append(f"Recovery insight: {recoveries[-1]}")
+            patch_note = " ".join(note_bits)[:320]
+            verification = verify_skill_draft(mode="patch", patch_note=patch_note)
+            draft_md = ""
+            desc = f"Refine '{target_skill}' with learned workflow/recovery note"
+            triggers = list(existing_skills[target_skill].get("triggers") or [target_skill])
+        else:
+            mode = "create"
+            target_skill = ""
+            patch_note = ""
+            slug_parts = keywords[:2] + [re.sub(r"[^a-z0-9]+", "-", str(op).lower()).strip("-") for op in wf_ops[:2]]
+            base_slug = _slugify("-".join(p for p in slug_parts if p), fallback="learned-workflow")
+            if base_slug in existing_skills:
+                base_slug = _slugify(f"{base_slug}-auto", fallback="learned-workflow-auto")
+            skill_name = base_slug
+            desc = f"Auto-synthesized workflow ({sig[:90]}) from {len(grp)} completed companion run(s)"[:260]
+            triggers = list(dict.fromkeys([skill_name, skill_name.replace("-", " ")] + keywords[:4]))[:8]
+            step_lines = [f"{idx}. Execute `{op}` and verify result before continuing." for idx, op in enumerate(wf_ops[:6], 1)]
+            if not step_lines:
+                step_lines = ["1. Inspect relevant context first.", "2. Execute verified steps cleanly."]
+            rec_section = (
+                "\n\n## Recovery & Pitfalls\n" + "\n".join(f"- {r}" for r in list(dict.fromkeys(recoveries))[:4])
+                if recoveries
+                else "\n\n## Recovery & Pitfalls\n- If a step fails, inspect errors and retry with corrected paths or arguments."
+            )
+            prompt_bullets = "\n".join(f"- {p}" for p in list(dict.fromkeys(prompts))[:3]) or f"- Workflow `{sig}`"
+            instructions = (
+                f"# {skill_name}\n\n"
+                f"## When to Use\n{prompt_bullets}\n\n"
+                f"## Workflow\n" + "\n".join(step_lines)
+                + rec_section
+                + "\n\n## Verification Checklist\n- Verify exit codes, file outputs, and user confirmation before closing.\n"
+            )
+            draft_md = _format_skill_markdown(
+                name=skill_name,
+                description=desc,
+                triggers=triggers,
+                instructions=instructions,
+                category="learned",
+                version="1.0.0",
+            )
+            verification = verify_skill_draft(draft_md, mode="create")
+
+        if not verification.get("ok"):
+            continue
+
+        key = (mode, skill_name, sig)
+        existing = by_key.get(key)
+        if existing is not None:
+            st = str(existing.get("status") or "pending")
+            if st == "dismissed" and not force:
+                continue
+            if st == "approved":
+                prev_rec = str(existing.get("recoveryNote") or "")
+                latest_rec = recoveries[-1] if recoveries else ""
+                if not latest_rec or latest_rec == prev_rec:
+                    continue
+                # New recovery insight warrants updating to pending again with fresh proposal id below
+            else:
+                ev_prompts = list(dict.fromkeys((existing.get("evidencePrompts") or []) + prompts))[:5]
+                existing["occurrences"] = max(int(existing.get("occurrences") or 1), len(grp))
+                existing["evidencePrompts"] = ev_prompts
+                existing["updatedAtMs"] = ts_ms
+                existing["reason"] = reason
+                if recoveries:
+                    existing["recoveryNote"] = recoveries[-1]
+                if mode == "patch":
+                    existing["patchNote"] = patch_note
+                else:
+                    existing["draftMarkdown"] = draft_md
+                existing["verification"] = verification
+                touched.append(dict(existing))
+                continue
+
+        digest = hashlib.sha1(f"{mode}:{skill_name}:{sig}".encode("utf-8")).hexdigest()[:12]
+        prop_id = f"prop_{digest}"
+        if any(p.get("id") == prop_id and p.get("status") == "approved" for p in proposals):
+            prop_id = f"prop_{digest}_{ts_ms % 10000}"
+
+        prop_obj = {
+            "id": prop_id,
+            "status": "pending",
+            "mode": mode,
+            "reason": reason,
+            "skillName": skill_name,
+            "targetSkill": target_skill,
+            "description": desc,
+            "workflowSignature": sig,
+            "occurrences": len(grp),
+            "evidencePrompts": list(dict.fromkeys(prompts))[:5],
+            "recoveryNote": recoveries[-1] if recoveries else "",
+            "triggers": triggers,
+            "patchNote": patch_note,
+            "draftMarkdown": draft_md,
+            "verification": verification,
+            "createdAtMs": ts_ms,
+            "updatedAtMs": ts_ms,
+        }
+        proposals.append(prop_obj)
+        by_key[key] = prop_obj
+        touched.append(dict(prop_obj))
+
+    if touched:
+        _save_proposals(proposals)
+    return touched
+
+
+def list_skill_proposals(*, status: str = "pending", limit: int = 16) -> list[dict]:
+    st_filter = str(status or "pending").strip().lower()
+    items = _load_proposals()
+    if st_filter != "all":
+        items = [p for p in items if str(p.get("status") or "pending").lower() == st_filter]
+    items.sort(key=lambda p: -int(p.get("updatedAtMs") or p.get("createdAtMs") or 0))
+    return items[:max(1, min(64, int(limit)))]
+
+
+def approve_skill_proposal(
+    proposal_id: str,
+    *,
+    companion_root: Path | None = None,
+    now_ms: int | None = None,
+) -> dict:
+    """Verify and install/patch a pending skill proposal only after explicit user approval."""
+    pid = str(proposal_id or "").strip()
+    if not pid:
+        raise SkillError("invalid_proposal_id", "Specify a skill proposal ID to approve.")
+    proposals = _load_proposals()
+    target = next((p for p in proposals if p.get("id") == pid), None)
+    if target is None:
+        raise SkillError("skill_proposal_not_found", f"Skill proposal '{pid}' was not found.")
+    if target.get("status") != "pending":
+        raise SkillError("skill_proposal_not_pending", f"Skill proposal '{pid}' is already {target.get('status')}.")
+
+    mode = str(target.get("mode") or "create").lower()
+    verification = verify_skill_draft(
+        str(target.get("draftMarkdown") or ""),
+        mode=mode,
+        patch_note=str(target.get("patchNote") or ""),
+    )
+    if not verification.get("ok"):
+        raise SkillError(
+            "skill_draft_verification_failed",
+            "Draft skill failed verification: " + ", ".join(verification.get("errors") or ["invalid"]),
+        )
+
+    if mode == "patch":
+        skill = patch_skill(
+            str(target.get("targetSkill") or target.get("skillName") or ""),
+            append_note=str(target.get("patchNote") or ""),
+            companion_root=companion_root,
+        )
+    else:
+        parsed = parse_skill_markdown(str(target.get("draftMarkdown") or ""), fallback_name=str(target.get("skillName") or "learned-skill"))
+        slug = _slugify(parsed.get("name") or str(target.get("skillName") or ""), fallback="learned-skill")
+        skill = create_skill(
+            name=slug,
+            description=parsed.get("description") or str(target.get("description") or ""),
+            instructions=parsed.get("instructions") or "",
+            triggers=parsed.get("triggers") or target.get("triggers") or [slug],
+            category=parsed.get("category") or "learned",
+        )
+
+    ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    target["status"] = "approved"
+    target["updatedAtMs"] = ts_ms
+    target["verification"] = verification
+    _save_proposals(proposals)
+    return {"proposal": dict(target), "skill": skill}
+
+
+def dismiss_skill_proposal(proposal_id: str, *, now_ms: int | None = None) -> dict:
+    pid = str(proposal_id or "").strip()
+    if not pid:
+        raise SkillError("invalid_proposal_id", "Specify a skill proposal ID to dismiss.")
+    proposals = _load_proposals()
+    target = next((p for p in proposals if p.get("id") == pid), None)
+    if target is None:
+        raise SkillError("skill_proposal_not_found", f"Skill proposal '{pid}' was not found.")
+    target["status"] = "dismissed"
+    target["updatedAtMs"] = int(now_ms if now_ms is not None else time.time() * 1000)
+    _save_proposals(proposals)
+    return dict(target)
+
+
+def _load_proposals_or_scan_safe(*, companion_root: Path | None = None, now_ms: int | None = None) -> list[dict]:
+    try:
+        return synthesize_proposals_from_reflections(companion_root=companion_root, now_ms=now_ms)
+    except Exception:
+        return []
+
+
 def auto_reflect_run(
     prompt: str,
     status: str,
@@ -829,50 +1288,61 @@ def auto_reflect_run(
     steps: list[dict],
     matched_skills: list[dict] | None = None,
     companion_root: Path | None = None,
+    *,
+    recovery_note: str = "",
+    now_ms: int | None = None,
 ) -> dict:
-    """Hermes-style post-turn reflection: updates skill telemetry and logs procedural lessons
-    from multi-step runs or error-recovery sequences.
+    """Hermes-style post-turn reflection: updates skill telemetry, logs procedural lessons,
+    and synthesizes verified pending SKILL.md proposals from recurring workflows or recoveries.
     """
     success = status == "completed"
     skills_updated: list[str] = []
     step_list = [s for s in (steps or []) if isinstance(s, dict)]
+    ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
 
     def _step_op_name(s: dict) -> str:
-        return str(s.get("op") or s.get("toolName") or s.get("name") or s.get("id") or "").strip()
+        return str(s.get("op") or s.get("toolName") or s.get("tool") or s.get("name") or s.get("id") or "").strip()
 
     # Detect if the run recovered from an intermediate failed step
     failed_ops = [_step_op_name(s) for s in step_list if str(s.get("status") or "") in ("failed", "error") and _step_op_name(s)]
     succeeded_ops = [_step_op_name(s) for s in step_list if str(s.get("status") or "") == "completed" and _step_op_name(s)]
-    recovery_note = ""
-    if failed_ops and succeeded_ops and success:
-        recovery_note = f"Recovered after {', '.join(failed_ops[:2])} by running {', '.join(succeeded_ops[-2:])}."
+    detected_recovery = _scrub_reflection_text(recovery_note, 220) if str(recovery_note or "").strip() else ""
+    if not detected_recovery and failed_ops and succeeded_ops and success:
+        detected_recovery = f"Recovered after {', '.join(failed_ops[:2])} by running {', '.join(succeeded_ops[-2:])}."
 
+    matched_names: list[str] = []
     for sk in matched_skills or []:
         sname = str(sk.get("name") or "").strip()
         if not sname:
             continue
+        matched_names.append(sname)
         try:
             record_skill_feedback(
                 sname,
                 success=success,
-                note=recovery_note,
+                note=detected_recovery,
                 companion_root=companion_root,
             )
             skills_updated.append(sname)
         except SkillError:
             pass
 
+    all_ops = [_step_op_name(s) for s in step_list[:12] if _step_op_name(s)]
+    sig, _, _ = _workflow_signature(all_ops)
     reflection_saved = False
-    if len(step_list) >= 2 or recovery_note or skills_updated:
+    if len(step_list) >= 2 or detected_recovery or skills_updated:
         reflections = _load_reflections()
         entry = {
-            "id": f"ref_{int(time.time() * 1000)}",
-            "tsMs": int(time.time() * 1000),
-            "prompt": str(prompt or "")[:200],
+            "id": f"ref_{ts_ms}",
+            "tsMs": ts_ms,
+            "prompt": _scrub_reflection_text(prompt, 200),
             "status": str(status or "completed"),
-            "ops": [_step_op_name(s) for s in step_list[:10] if _step_op_name(s)],
-            "summary": str(summary or "")[:240],
-            "lesson": recovery_note or (f"Completed {len(step_list)}-step workflow: " + " -> ".join(succeeded_ops[:5]) if succeeded_ops else ""),
+            "ops": all_ops,
+            "workflowSignature": sig,
+            "recoveryNote": detected_recovery,
+            "lesson": detected_recovery or (f"Completed {len(step_list)}-step workflow: " + " -> ".join(succeeded_ops[:5]) if succeeded_ops else ""),
+            "summary": _scrub_reflection_text(summary, 240),
+            "matchedSkills": matched_names,
             "skillsUpdated": skills_updated,
         }
         reflections.append(entry)
@@ -882,10 +1352,20 @@ def auto_reflect_run(
         except SkillError:
             reflection_saved = False
 
+    proposed = _load_proposals_or_scan_safe(companion_root=companion_root, now_ms=ts_ms)
     return {
         "reflected": reflection_saved,
         "skillsUpdated": skills_updated,
-        "recoveryNote": recovery_note,
+        "recoveryNote": detected_recovery,
+        "proposedSkills": [
+            {
+                "id": p["id"],
+                "mode": p["mode"],
+                "skillName": p["skillName"],
+                "occurrences": p.get("occurrences", 1),
+            }
+            for p in proposed
+        ],
     }
 
 
@@ -1325,6 +1805,44 @@ def execute_skill_action(options: dict, companion_root: Path | None = None) -> d
         return {"op": op, "skill": updated, "skills": _compact_skill_summaries(companion_root)}
     if op == "reflections":
         return {"op": op, "reflections": list_workflow_reflections(int(options.get("limit") or 12))}
+    if op == "list_proposals":
+        st = str(options.get("status") or "pending").strip().lower()
+        return {
+            "op": op,
+            "proposals": list_skill_proposals(status=st, limit=int(options.get("limit") or 16)),
+            "skills": _compact_skill_summaries(companion_root),
+        }
+    if op == "propose_from_reflections":
+        created = synthesize_proposals_from_reflections(
+            companion_root=companion_root,
+            now_ms=options.get("nowMs"),
+            force=bool(options.get("force", False)),
+        )
+        return {
+            "op": op,
+            "created": created,
+            "proposals": list_skill_proposals(status="pending", limit=16),
+            "skills": _compact_skill_summaries(companion_root),
+        }
+    if op == "approve_proposal":
+        pid = str(options.get("proposal_id") or options.get("proposalId") or options.get("id") or options.get("name") or "").strip()
+        approved = approve_skill_proposal(pid, companion_root=companion_root, now_ms=options.get("nowMs"))
+        return {
+            "op": op,
+            "approved": approved["proposal"],
+            "skill": approved["skill"],
+            "proposals": list_skill_proposals(status="pending", limit=16),
+            "skills": _compact_skill_summaries(companion_root),
+        }
+    if op == "dismiss_proposal":
+        pid = str(options.get("proposal_id") or options.get("proposalId") or options.get("id") or options.get("name") or "").strip()
+        dismissed = dismiss_skill_proposal(pid, now_ms=options.get("nowMs"))
+        return {
+            "op": op,
+            "dismissed": dismissed,
+            "proposals": list_skill_proposals(status="pending", limit=16),
+            "skills": _compact_skill_summaries(companion_root),
+        }
     if op in ("enable", "disable"):
         updated = set_skill_enabled(str(options.get("name") or ""), enabled=(op == "enable"), companion_root=companion_root)
         return {"op": op, "skill": updated, "skills": _compact_skill_summaries(companion_root)}

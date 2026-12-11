@@ -204,7 +204,20 @@ def manage_processes(
                 "permission_denied",
                 f"Terminating processes is blocked by permission store: {perm.get('reason')}",
             )
-        protected_names = {"systemd", "init", "niri", "quickshell", "qs", "wayland", "xwayland", "dbus-daemon", "pipewire"}
+        protected_names = {
+            "systemd", "init", "niri", "quickshell", "qs", "wayland",
+            "xwayland", "dbus-daemon", "pipewire",
+            "alis-companiond", "alis-companion-call", "alis-files",
+        }
+        protected_cmdline_markers = (
+            "companion_daemon.py",
+            "alis-companiond",
+            "alis-companion-call",
+            "thinking_router.py",
+            "alis-files",
+            "quickshell",
+            "niri",
+        )
 
         def _is_protected_pid(pid_val: int) -> bool:
             if pid_val in (1, os.getpid(), os.getppid()):
@@ -215,11 +228,21 @@ def manage_processes(
                 comm = ""
             try:
                 raw_cmd = Path(f"/proc/{pid_val}/cmdline").read_bytes()
-                arg0 = raw_cmd.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
-                cmd_base = Path(arg0).name.lower() if arg0 else ""
+                argv_parts = [
+                    p.decode("utf-8", errors="ignore").strip()
+                    for p in raw_cmd.split(b"\x00")
+                    if p
+                ]
+                cmd_base = Path(argv_parts[0]).name.lower() if argv_parts else ""
+                full_cmd = " ".join(argv_parts).lower()
+                arg_bases = {Path(a).name.lower() for a in argv_parts[:6] if a}
             except OSError:
                 cmd_base = ""
-            return (comm in protected_names) or (cmd_base in protected_names)
+                full_cmd = ""
+                arg_bases = set()
+            if comm in protected_names or cmd_base in protected_names or bool(arg_bases & protected_names):
+                return True
+            return any(marker in full_cmd for marker in protected_cmdline_markers)
 
         target_pid = int(pid or 0)
         if target_pid <= 0 and q.isdigit():
@@ -242,11 +265,15 @@ def manage_processes(
 
         if not q:
             raise DesktopControlError("invalid_process", "Specify a process name or PID to stop.")
-        if q in protected_names:
+        if q in protected_names or any(marker in q for marker in protected_cmdline_markers):
             raise DesktopControlError("protected_process", f"Refusing to terminate core session process '{q}'.")
 
-        ran = run_user_command(["/usr/bin/pgrep", "-u", str(os.getuid()), "-f", "--", re.escape(q)], shell=False)
-        raw_pids = [int(x.strip()) for x in ran["lines"] if x.strip().isdigit()]
+        escaped_q = re.escape(q)
+        ran_exact = run_user_command(["/usr/bin/pgrep", "-u", str(os.getuid()), "-x", "--", escaped_q], shell=False)
+        raw_pids = [int(x.strip()) for x in ran_exact["lines"] if x.strip().isdigit()]
+        if not raw_pids and len(q) >= 3:
+            ran = run_user_command(["/usr/bin/pgrep", "-u", str(os.getuid()), "-f", "--", escaped_q], shell=False)
+            raw_pids = [int(x.strip()) for x in ran["lines"] if x.strip().isdigit()]
         pids = [p for p in raw_pids if not _is_protected_pid(p)]
         if raw_pids and not pids:
             raise DesktopControlError("protected_process", f"Refusing to terminate protected session process matching '{query}'.")
@@ -1716,11 +1743,14 @@ def inspect_network_or_service(action: str = "network", target: str = "", user_s
 
 
 def execute_git_task(workspace: str, subaction: str = "status", args: str = "", extra_args: str = "") -> dict:
-    ws = Path(workspace or Path.home()).expanduser().resolve(strict=False)
+    raw_ws = str(workspace or "").strip()
+    if not raw_ws:
+        raise DesktopControlError("invalid_workspace", "Specify a valid workspace directory for git inspection.")
+    ws = Path(raw_ws).expanduser().resolve(strict=False)
     if ws.is_file():
         ws = ws.parent
     if not ws.is_dir():
-        ws = Path.home().resolve(strict=False)
+        raise DesktopControlError("invalid_workspace", f"Workspace directory not found: {raw_ws}")
 
     git_bin = shutil.which("git") or "/usr/bin/git"
     sub = str(subaction or "status").strip().lower()
@@ -3140,12 +3170,42 @@ def _is_vi_text(clean_txt: str) -> bool:
     return (vi_words / len(words)) >= 0.16 or (vi_words >= 1 and len(words) <= 6)
 
 
-def _naturalize_spoken_units(txt: str) -> str:
+def _write_tts_pid_file(payload: dict) -> None:
+    pf = _tts_pid_file()
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    fd = -1
+    tmp_name = None
+    fd_handed = False
+    try:
+        pf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tts_pid_", suffix=".tmp", dir=str(pf.parent))
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd_handed = True
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, pf)
+        tmp_name = None
+    except OSError:
+        if fd >= 0 and not fd_handed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _naturalize_spoken_units(txt: str, *, is_vi: bool | None = None) -> str:
     txt = re.sub(r"(\*\*|__)", "", txt)
-    is_vi = _is_vi_text(txt)
-    deg_word = "độ" if is_vi else "degrees"
-    to_word = "đến" if is_vi else "to"
-    kmh_words = "kilômét trên giờ" if is_vi else "kilometers per hour"
+    vi_flag = _is_vi_text(txt) if is_vi is None else bool(is_vi)
+    deg_word = "độ" if vi_flag else "degrees"
+    to_word = "đến" if vi_flag else "to"
+    kmh_words = "kilômét trên giờ" if vi_flag else "kilometers per hour"
 
     txt = re.sub(r"`?\[[ xX]\]`?", " ", txt)
     txt = re.sub(
@@ -3204,7 +3264,16 @@ def _clean_text_for_tts(raw_text: str, context_prompt: str = "", max_chars: int 
         return inner
 
     txt = re.sub(r"`([^`]+)`", _unwrap_code, txt)
-    txt = _naturalize_spoken_units(txt)
+    _unit_toks = frozenset((
+        "c", "f", "km", "h", "m", "n", "s", "e", "w",
+        "ne", "nw", "se", "sw", "nne", "nnw", "sse", "ssw",
+        "ene", "ese", "wnw", "wsw", "pm", "ug", "aqi", "eaqi",
+    ))
+    _substantive = [w for w in re.findall(r"[^\W\d_]+", txt, re.UNICODE) if w.lower() not in _unit_toks]
+    eff_is_vi = _is_vi_text(txt)
+    if not eff_is_vi and ctx and len(_substantive) <= 4:
+        eff_is_vi = _is_vi_text(ctx)
+    txt = _naturalize_spoken_units(txt, is_vi=eff_is_vi)
     txt = re.sub(r"\s*[·|]\s*", ", ", txt)
     txt = re.sub(r"\s+—\s+", ", ", txt)
 
@@ -3416,8 +3485,11 @@ def voice_tts(
         out_wav = _confine_voice_path(raw_out_path, "tts_output.wav", vdir)
         out_wav.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     else:
-        run_dir = vdir / f"tts_run_{int(time.time() * 1000)}_{os.getpid()}"
-        run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix=f"tts_run_{int(time.time() * 1000)}_{os.getpid()}_", dir=str(vdir)))
+        try:
+            os.chmod(run_dir, 0o700)
+        except OSError:
+            pass
         out_wav = run_dir / "tts_output.wav"
 
     is_mocked = (
@@ -3529,19 +3601,13 @@ def voice_tts(
             except OSError:
                 pass
         if spawned_pid > 0:
-            try:
-                _tts_pid_file().write_text(
-                    json.dumps({
-                        "pid": spawned_pid,
-                        "starttime": _proc_starttime(spawned_pid),
-                        "backend": off_backend,
-                        "voice": off_backend,
-                        "timestamp": int(time.time() * 1000),
-                    }),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            _write_tts_pid_file({
+                "pid": spawned_pid,
+                "starttime": _proc_starttime(spawned_pid),
+                "backend": off_backend,
+                "voice": off_backend,
+                "timestamp": int(time.time() * 1000),
+            })
         if wait and spawned_proc is not None:
             try:
                 spawned_proc.wait(timeout=60.0)
@@ -3726,19 +3792,13 @@ def voice_tts(
         pass
 
     if spawned_pid > 0:
-        try:
-            _tts_pid_file().write_text(
-                json.dumps({
-                    "pid": spawned_pid,
-                    "starttime": _proc_starttime(spawned_pid),
-                    "backend": "edge-tts",
-                    "voice": neural_voice,
-                    "timestamp": int(time.time() * 1000),
-                }),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
+        _write_tts_pid_file({
+            "pid": spawned_pid,
+            "starttime": _proc_starttime(spawned_pid),
+            "backend": "edge-tts",
+            "voice": neural_voice,
+            "timestamp": int(time.time() * 1000),
+        })
     if wait and spawned_proc is not None:
         try:
             spawned_proc.wait(timeout=60.0)
@@ -3864,8 +3924,11 @@ class VoiceTtsStreamSession:
         if not self._started:
             voice_tts_stop()
             vdir = _voice_state_dir()
-            self._run_dir = vdir / f"tts_run_{int(time.time() * 1000)}_{os.getpid()}"
-            self._run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._run_dir = Path(tempfile.mkdtemp(prefix=f"tts_run_{int(time.time() * 1000)}_{os.getpid()}_", dir=str(vdir)))
+            try:
+                os.chmod(self._run_dir, 0o700)
+            except OSError:
+                pass
             self._queue_file = self._run_dir / "stream_queue.jsonl"
             self._queue_file.touch(mode=0o600)
             manifest_path = self._run_dir / "tts_stream_manifest.json"
@@ -3909,19 +3972,13 @@ class VoiceTtsStreamSession:
                 )
                 self._proc = proc
                 self._started = True
-                try:
-                    _tts_pid_file().write_text(
-                        json.dumps({
-                            "pid": proc.pid,
-                            "starttime": _proc_starttime(proc.pid),
-                            "backend": "edge-tts-stream",
-                            "voice": self.neural_voice,
-                            "timestamp": int(time.time() * 1000),
-                        }),
-                        encoding="utf-8",
-                    )
-                except OSError:
-                    pass
+                _write_tts_pid_file({
+                    "pid": proc.pid,
+                    "starttime": _proc_starttime(proc.pid),
+                    "backend": "edge-tts-stream",
+                    "voice": self.neural_voice,
+                    "timestamp": int(time.time() * 1000),
+                })
             except OSError:
                 if self._run_dir is not None:
                     shutil.rmtree(self._run_dir, ignore_errors=True)

@@ -410,7 +410,13 @@ impl SqliteDb {
             let s = unsafe { sqlite3_step(stmt) };
             if s == SQLITE_ROW {
                 let text_ptr = unsafe { sqlite3_column_text(stmt, 0) };
-                let len = unsafe { sqlite3_column_bytes(stmt, 0) } as usize;
+                let raw_len = unsafe { sqlite3_column_bytes(stmt, 0) };
+                let Ok(len) = usize::try_from(raw_len) else {
+                    unsafe {
+                        sqlite3_finalize(stmt);
+                    }
+                    return Err(PocketError("store_unavailable"));
+                };
                 if !text_ptr.is_null() {
                     let slice = unsafe { std::slice::from_raw_parts(text_ptr, len) };
                     tables.insert(String::from_utf8_lossy(slice).into_owned());
@@ -443,7 +449,13 @@ impl SqliteDb {
             let s = unsafe { sqlite3_step(stmt) };
             if s == SQLITE_ROW {
                 let text_ptr = unsafe { sqlite3_column_text(stmt, 1) };
-                let len = unsafe { sqlite3_column_bytes(stmt, 1) } as usize;
+                let raw_len = unsafe { sqlite3_column_bytes(stmt, 1) };
+                let Ok(len) = usize::try_from(raw_len) else {
+                    unsafe {
+                        sqlite3_finalize(stmt);
+                    }
+                    return Err(PocketError("store_unavailable"));
+                };
                 if !text_ptr.is_null() {
                     let slice = unsafe { std::slice::from_raw_parts(text_ptr, len) };
                     cols.push(String::from_utf8_lossy(slice).into_owned());
@@ -470,7 +482,11 @@ impl SqliteDb {
 
 fn connect(create: bool) -> Result<Option<SqliteDb>, PocketError> {
     let target = store_path();
-    let target_lstat = fs::symlink_metadata(&target);
+    connect_at(&target, create)
+}
+
+fn connect_at(target: &Path, create: bool) -> Result<Option<SqliteDb>, PocketError> {
+    let target_lstat = fs::symlink_metadata(target);
     if target_lstat.is_err() && !create {
         return Ok(None);
     }
@@ -486,7 +502,7 @@ fn connect(create: bool) -> Result<Option<SqliteDb>, PocketError> {
         return Err(PocketError("unsafe_store"));
     }
 
-    if fs::symlink_metadata(&target).is_err() {
+    if fs::symlink_metadata(target).is_err() {
         let c_target = CString::new(target.as_os_str().as_bytes())
             .map_err(|_| PocketError("store_unavailable"))?;
         let fd = unsafe {
@@ -497,20 +513,25 @@ fn connect(create: bool) -> Result<Option<SqliteDb>, PocketError> {
             )
         };
         if fd < 0 {
-            return Err(PocketError("store_unavailable"));
-        }
-        unsafe {
-            close(fd);
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(PocketError("store_unavailable"));
+            }
+        } else {
+            unsafe {
+                close(fd);
+            }
         }
     }
 
-    let info = fs::symlink_metadata(&target).map_err(|_| PocketError("store_unavailable"))?;
+    let info = fs::symlink_metadata(target).map_err(|_| PocketError("store_unavailable"))?;
     if (info.mode() & S_IFMT) != S_IFREG || info.uid() != uid || info.nlink() != 1 {
         return Err(PocketError("unsafe_store"));
     }
 
     for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{}", target.to_string_lossy(), suffix));
+        let mut side_os = target.as_os_str().to_os_string();
+        side_os.push(suffix);
+        let sidecar = PathBuf::from(side_os);
         if let Ok(side) = fs::symlink_metadata(&sidecar)
             && ((side.mode() & S_IFMT) != S_IFREG || side.uid() != uid || side.nlink() != 1)
         {
@@ -518,23 +539,31 @@ fn connect(create: bool) -> Result<Option<SqliteDb>, PocketError> {
         }
     }
 
-    let db = SqliteDb::open(&target)?;
-    let version = db.query_user_version()?;
-    let tables = db.query_tables()?;
-    let has_foreign = tables
-        .iter()
-        .any(|t| t != "items" && t != "sqlite_sequence");
-    if (version != 0 && version != 1) || has_foreign {
-        return Err(PocketError("unsupported_store_version"));
-    }
-    if tables.contains("items") {
-        let cols = db.query_item_columns()?;
-        if cols != COLUMNS || version != 1 {
+    let db = SqliteDb::open(target)?;
+    // Inspect inside a read-only DEFERRED snapshot so `user_version` and `sqlite_master`
+    // cannot straddle a concurrent creator's COMMIT while keeping foreign DBs byte-untouched.
+    db.exec("BEGIN DEFERRED")?;
+    let inspect_res = (|| -> Result<BTreeSet<String>, PocketError> {
+        let version = db.query_user_version()?;
+        let tables = db.query_tables()?;
+        let has_foreign = tables
+            .iter()
+            .any(|t| t != "items" && t != "sqlite_sequence");
+        if (version != 0 && version != 1) || has_foreign {
             return Err(PocketError("unsupported_store_version"));
         }
-    } else if !tables.is_empty() || version != 0 {
-        return Err(PocketError("unsupported_store_version"));
-    }
+        if tables.contains("items") {
+            let cols = db.query_item_columns()?;
+            if cols != COLUMNS || version != 1 {
+                return Err(PocketError("unsupported_store_version"));
+            }
+        } else if !tables.is_empty() || version != 0 {
+            return Err(PocketError("unsupported_store_version"));
+        }
+        Ok(tables)
+    })();
+    let _ = db.exec("ROLLBACK");
+    let tables = inspect_res?;
 
     let c_target = CString::new(target.as_os_str().as_bytes())
         .map_err(|_| PocketError("store_unavailable"))?;
@@ -546,19 +575,35 @@ fn connect(create: bool) -> Result<Option<SqliteDb>, PocketError> {
     db.exec("PRAGMA synchronous=FULL")?;
     if tables.is_empty() {
         db.exec("BEGIN IMMEDIATE")?;
-        if let Err(e) = db
-            .exec(
-                "CREATE TABLE items(
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
-                    size INTEGER NOT NULL, modified_ms INTEGER NOT NULL,
-                    created_ms INTEGER NOT NULL,
-                    source TEXT NOT NULL CHECK(source IN ('picker','drop'))
-                )",
-            )
-            .and_then(|()| db.exec("PRAGMA user_version=1"))
-            .and_then(|()| db.exec("COMMIT"))
-        {
+        let init_res = (|| -> Result<(), PocketError> {
+            let cur_tables = db.query_tables()?;
+            if cur_tables.is_empty() {
+                db.exec(
+                    "CREATE TABLE IF NOT EXISTS items(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+                        size INTEGER NOT NULL, modified_ms INTEGER NOT NULL,
+                        created_ms INTEGER NOT NULL,
+                        source TEXT NOT NULL CHECK(source IN ('picker','drop'))
+                    )",
+                )?;
+                db.exec("PRAGMA user_version=1")?;
+            } else {
+                let cur_ver = db.query_user_version()?;
+                let cur_foreign = cur_tables
+                    .iter()
+                    .any(|t| t != "items" && t != "sqlite_sequence");
+                if cur_foreign || !cur_tables.contains("items") || cur_ver != 1 {
+                    return Err(PocketError("unsupported_store_version"));
+                }
+                let cur_cols = db.query_item_columns()?;
+                if cur_cols != COLUMNS {
+                    return Err(PocketError("unsupported_store_version"));
+                }
+            }
+            db.exec("COMMIT")
+        })();
+        if let Err(e) = init_res {
             let _ = db.exec("ROLLBACK");
             return Err(e);
         }
@@ -621,7 +666,10 @@ fn rows(db: Option<&SqliteDb>) -> Result<Vec<Value>, PocketError> {
 
             let read_col_str = |col: c_int| -> Result<String, PocketError> {
                 let ptr = unsafe { sqlite3_column_text(stmt, col) };
-                let len = unsafe { sqlite3_column_bytes(stmt, col) } as usize;
+                let raw_len = unsafe { sqlite3_column_bytes(stmt, col) };
+                let Ok(len) = usize::try_from(raw_len) else {
+                    return Err(PocketError("invalid_stored_metadata"));
+                };
                 if ptr.is_null() {
                     return Err(PocketError("invalid_stored_metadata"));
                 }
@@ -1060,5 +1108,52 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn handles_concurrent_store_creation_and_rejects_symlink_sidecars() {
+        use std::os::unix::fs::symlink;
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!(
+            "alis-pocket-race-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        for round in 0..8 {
+            let db_path = Arc::new(dir.join(format!("pocket-{round}.sqlite3")));
+            let barrier = Arc::new(Barrier::new(8));
+
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let p = Arc::clone(&db_path);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    connect_at(&p, true).map(|opt| opt.is_some())
+                }));
+            }
+            for h in handles {
+                let ok = h.join().unwrap().expect("concurrent connect_at must succeed");
+                assert!(ok);
+            }
+        }
+        let db_path = dir.join("pocket-0.sqlite3");
+
+        // Verify symlinked WAL sidecar is rejected as unsafe_store.
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let dummy = dir.join("dummy");
+        fs::write(&dummy, b"x").unwrap();
+        let _ = fs::remove_file(&wal_path);
+        symlink(&dummy, &wal_path).unwrap();
+        assert_eq!(connect_at(&db_path, true).err(), Some(PocketError("unsafe_store")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

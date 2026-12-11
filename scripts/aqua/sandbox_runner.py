@@ -13,12 +13,18 @@ MAX_CAPTURE_BYTES = 256 * 1024
 _GLOBAL_CANCEL_EVENT = threading.Event()
 
 # High-risk destructive shell patterns blocked from autonomous PTY execution.
-_CMD_PREFIX = (
-    r"(?:^|[;&|(`]\s*)"
-    r"(?:(?:command|builtin|exec|nohup|nice(?:\s+-n\s+-?\d+)?|timeout\s+\S+|"
-    r"env(?:\s+(?:-[a-zA-Z]+|[A-Za-z_][A-Za-z0-9_]*=\S+))*)\s+)*"
-    r"(?:/[\w./-]+/)?"
+_OPT_BIN_DIR = r"(?:/[\w./-]+/)?"
+_WRAPPER_ITEM = (
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S+"
+    rf"|{_OPT_BIN_DIR}(?:command|builtin|exec|nohup|setsid)"
+    rf"|{_OPT_BIN_DIR}nice(?:\s+-n\s+-?\d+|\s+-\d+)?"
+    rf"|{_OPT_BIN_DIR}timeout(?:\s+(?:-[a-zA-Z]+(?:\s+\S+)?|--[a-zA-Z0-9_-]+(?:=\S+)?))*\s+\S+"
+    rf"|{_OPT_BIN_DIR}stdbuf(?:\s+-[ioe]\s*\S+)+"
+    rf"|{_OPT_BIN_DIR}ionice(?:\s+-[cnt]\s*\S+)*"
+    rf"|{_OPT_BIN_DIR}env(?:\s+(?:-[a-zA-Z]+|[A-Za-z_][A-Za-z0-9_]*=\S+))*"
+    r")"
 )
+_CMD_PREFIX = rf"(?:^|[;&|(`]\s*)(?:{_WRAPPER_ITEM}\s+)*{_OPT_BIN_DIR}"
 _RM_FLAG_TOKEN = r"(?:-[a-zA-Z]+|--[a-zA-Z0-9_-]+)\s+"
 _RM_REC_TOKEN = r"(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+"
 _RM_DANGER_TARGET = (
@@ -28,7 +34,7 @@ _RM_DANGER_TARGET = (
     r"|/(?:home|etc|usr|var|boot|sys|proc|dev)(?:/\*?)?(?:\s|$|[;&|)]))"
 )
 _SUBSHELL_C_RE = re.compile(
-    r"(?:^|[;&|(`]\s*)(?:/[\w./-]+/)?(?:ba|z|da|a)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+(['\"])(.*?)\1",
+    rf"{_CMD_PREFIX}(?:ba|z|da|a)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+(['\"])(.*?)\1",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -508,11 +514,140 @@ def run_sandboxed(
     }
 
 
+_ARGV_DANGEROUS_BINARIES = frozenset((
+    "sh", "bash", "zsh", "dash", "ash", "ksh", "fish",
+    "rm", "wipefs", "blkdiscard", "fdisk", "sfdisk", "parted", "gdisk", "shred",
+    "dd", "shutdown", "reboot", "poweroff", "halt", "telinit", "init",
+    "chmod", "chown", "sudo", "pkexec", "doas", "su", "systemctl",
+    "env", "command", "builtin", "exec", "nohup", "nice", "timeout", "setsid",
+    "stdbuf", "ionice", "chrt", "curl", "wget",
+))
+
+_ARGV_WRAPPER_BINARIES = frozenset((
+    "env", "command", "builtin", "exec", "nohup", "nice", "timeout",
+    "setsid", "stdbuf", "ionice", "chrt",
+))
+
+
+def _unwrap_argv_wrappers(argv: list[str]) -> list[str]:
+    """Peel leading wrapper commands (env, timeout, nohup, nice, setsid, etc.) to inspect inner argv."""
+    cur = list(argv)
+    for _ in range(8):
+        if not cur:
+            break
+        exe = Path(str(cur[0])).name.lower()
+        if exe not in _ARGV_WRAPPER_BINARIES:
+            break
+        idx = 1
+        n = len(cur)
+        if exe == "env":
+            while idx < n:
+                tok = str(cur[idx])
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-u", "-C", "--unset", "--chdir", "-S", "--split-string"):
+                    idx += 2
+                    continue
+                if tok.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                    idx += 1
+                    continue
+                break
+        elif exe == "timeout":
+            while idx < n:
+                tok = str(cur[idx])
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-k", "-s", "--kill-after", "--signal"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                # Skip DURATION positional argument
+                idx += 1
+                break
+        elif exe == "nice":
+            while idx < n:
+                tok = str(cur[idx])
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-n", "--adjustment"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+        elif exe in ("stdbuf", "ionice", "chrt"):
+            while idx < n:
+                tok = str(cur[idx])
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-i", "-o", "-e", "-c", "-n", "-p"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                if exe == "chrt" and tok.isdigit():
+                    idx += 1
+                    continue
+                break
+        else:
+            # nohup, setsid, command, builtin, exec
+            while idx < n:
+                tok = str(cur[idx])
+                if tok == "--":
+                    idx += 1
+                    break
+                if exe == "exec" and tok == "-a":
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+        if idx >= n:
+            break
+        cur = cur[idx:]
+    return cur
+
+
+def _check_dangerous_argv(argv: list[str]) -> str | None:
+    if not argv:
+        return None
+    for item in argv:
+        if "\x00" in str(item):
+            return "null_byte_in_command"
+    inner = _unwrap_argv_wrappers([str(x) for x in argv])
+    if not inner:
+        return None
+    exe_name = Path(str(inner[0])).name.lower()
+    if exe_name in ("sh", "bash", "zsh", "dash", "ash", "ksh", "fish"):
+        for idx, tok in enumerate(inner[1:], start=1):
+            if tok == "--":
+                break
+            if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                if idx + 1 < len(inner):
+                    hit = check_dangerous_command(str(inner[idx + 1]))
+                    if hit:
+                        return hit
+        return check_dangerous_command(" ".join(str(x) for x in inner))
+    if exe_name in _ARGV_DANGEROUS_BINARIES or exe_name.startswith("mkfs"):
+        return check_dangerous_command(" ".join(str(x) for x in inner))
+    return None
+
+
 def run_user_command(
     argv_or_script,
     cwd=None,
     timeout_sec=20.0,
     shell=True,
+    allow_dangerous=False,
 ):
     """Run a command with the user's full local session environment and permissions."""
     if os.environ.get("ALIS_AQUA_BWRAP_BIN") == "__MISSING__":
@@ -520,6 +655,16 @@ def run_user_command(
             "sandbox_unavailable",
             "Missing dependency: bubblewrap (bwrap) is required for sandboxed command execution.",
         )
+    if not allow_dangerous:
+        if shell or not isinstance(argv_or_script, (list, tuple)):
+            blocked_reason = check_dangerous_command(str(argv_or_script or ""))
+        else:
+            blocked_reason = _check_dangerous_argv([str(x) for x in argv_or_script])
+        if blocked_reason:
+            raise SandboxError(
+                "dangerous_command_blocked",
+                f"Blocked dangerous command ({blocked_reason}).",
+            )
     home = Path.home().resolve(strict=False)
     work_dir = Path(cwd or home).expanduser().resolve(strict=False)
     if not work_dir.is_dir():

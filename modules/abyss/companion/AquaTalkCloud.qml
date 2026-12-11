@@ -11,6 +11,7 @@ import qs.modules.common
 import qs.modules.common.functions
 import qs.modules.common.widgets
 import qs.modules.abyss.looks
+import qs.modules.settings
 import "CompanionCast.js" as Cast
 import "a2ui"
 import "a2ui/A2uiDataModel.js" as A2ui
@@ -314,7 +315,7 @@ Item {
         }
         root.profileStage = 0;
         Qt.callLater(() => {
-            if (root.editing)
+            if (!root._destroyed && root.editing && message)
                 message.forceActiveFocus();
         });
     }
@@ -819,10 +820,10 @@ Item {
         {
             name: "skills",
             cmd: "/skills",
-            usage: "/skills",
+            usage: "/skills [proposals|approve|dismiss]",
             category: "Hermes",
             icon: "extension",
-            desc: "Manage agent SKILL.md packages",
+            desc: "Manage SKILL.md packages & proposals",
             needsArgs: false
         },
         {
@@ -868,6 +869,15 @@ Item {
             category: "Memory",
             icon: "psychology",
             desc: "View or save memories",
+            needsArgs: false
+        },
+        {
+            name: "profile",
+            cmd: "/profile",
+            usage: "/profile [refresh|confirm|reject|set]",
+            category: "Memory",
+            icon: "person_search",
+            desc: "View or confirm structured user profile",
             needsArgs: false
         },
         {
@@ -3376,6 +3386,7 @@ Item {
                     readonly property bool hasFileDiff: !fromUser && !dedupeUndoChip && (receiptId.length > 0 || addedLines > 0 || removedLines > 0)
                     readonly property bool hasFailedNotice: fromUser && modelData?.failed === true
                     readonly property string failedNoticeText: hasFailedNotice ? String(modelData?.errorText || AquaMind.errorMessage || "Request timed out or failed.") : ""
+                    readonly property bool errorMirroredInToast: hasFailedNotice && failedNoticeText.trim().length > 0 && String(AquaMind.statusBannerMessage ?? "").trim() === failedNoticeText.trim()
                     readonly property real metaChipsOffset: (hasCodeBlock || hasFileDiff || hasFailedNotice) ? 23 : 0
                     width: transcript.width
                     height: activityOffset + bubble.height + metaChipsOffset + 2
@@ -4065,7 +4076,7 @@ Item {
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: Math.min(implicitWidth, bubbleRow.maxBubbleWidth - 32)
                                     elide: Text.ElideRight
-                                    text: bubbleRow.failedNoticeText + " · Retry"
+                                    text: bubbleRow.errorMirroredInToast ? "Retry" : (bubbleRow.failedNoticeText + " · Retry")
                                     font.pixelSize: Appearance.font.pixelSize.smallest - 2
                                     font.weight: Font.DemiBold
                                     color: Appearance.colors.colError
@@ -5388,7 +5399,7 @@ Item {
                                         AquaMind.selectModel(modelData);
                                         root.profileStage = 0;
                                         Qt.callLater(() => {
-                                            if (root.editing)
+                                            if (!root._destroyed && root.editing && message)
                                                 message.forceActiveFocus();
                                         });
                                     }
@@ -5866,7 +5877,7 @@ Item {
                 radius: Math.max(9, Math.min(12, root.edgeRadius - 6))
                 readonly property bool isError: AquaMind.statusBannerKind === "error"
                 readonly property bool isWarning: AquaMind.statusBannerKind === "warning"
-                readonly property bool needsSettingsShortcut: /\b(?:model|provider|stt|whisper|endpoint|local-only|settings)\b/i.test(String(AquaMind.statusBannerMessage ?? ""))
+                readonly property bool needsSettingsShortcut: /\b(?:model|provider|stt|whisper|endpoint|local-only|settings|lm\s*studio|guardrail|memory|quant|http\s*4\d\d|api\s*key|auth|unauthorized)\b/i.test(String(AquaMind.statusBannerMessage ?? ""))
                 color: isError
                     ? Qt.alpha(Appearance.colors.colError, 0.16)
                     : (isWarning ? Qt.alpha(AbyssStyle.accent, 0.15) : root.colBoxLayer)
@@ -5876,7 +5887,7 @@ Item {
                     : (isWarning ? Qt.alpha(AbyssStyle.accent, 0.42) : Qt.alpha(AbyssStyle.accent, 0.25))
                 Timer {
                     id: toastAutoDismissTimer
-                    interval: toastBanner.isError ? 6000 : 4500
+                    interval: toastBanner.isError ? 12000 : 4500
                     repeat: false
                     onTriggered: AquaMind.dismissStatusBanner()
                 }
@@ -5909,7 +5920,7 @@ Item {
                         text: String(AquaMind.statusBannerMessage ?? "")
                         textFormat: Text.PlainText
                         wrapMode: Text.Wrap
-                        maximumLineCount: 2
+                        maximumLineCount: toastBanner.isError ? 3 : 2
                         elide: Text.ElideRight
                         font.pixelSize: Appearance.font.pixelSize.smallest - 1
                         color: AbyssStyle.textColor

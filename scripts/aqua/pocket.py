@@ -101,8 +101,11 @@ def connect(create=False):
         if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid():
             raise PocketError('unsafe_store')
         if not target.exists() and not target.is_symlink():
-            fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
+            try:
+                fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                pass
         info = target.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise PocketError('unsafe_store')
@@ -114,30 +117,56 @@ def connect(create=False):
                     raise PocketError('unsafe_store')
         # Inspect before changing permissions, pragmas or schema. Unknown
         # releases and foreign databases remain byte-for-byte untouched.
+        # Use a read-only DEFERRED transaction snapshot so `PRAGMA user_version`
+        # and `sqlite_master` are read consistently under concurrent creation.
         db = sqlite3.connect(target, timeout=1.5)
-        version = db.execute('PRAGMA user_version').fetchone()[0]
-        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if version not in (0, 1) or tables - {'items', 'sqlite_sequence'}:
-            raise PocketError('unsupported_store_version')
-        if 'items' in tables:
-            columns = [r[1] for r in db.execute('PRAGMA table_info(items)')]
-            if columns != COLUMNS or version != 1:
+        db.execute('BEGIN DEFERRED')
+        try:
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if version not in (0, 1) or tables - {'items', 'sqlite_sequence'}:
                 raise PocketError('unsupported_store_version')
-        elif tables or version != 0:
-            raise PocketError('unsupported_store_version')
+            if 'items' in tables:
+                columns = [r[1] for r in db.execute('PRAGMA table_info(items)')]
+                if columns != COLUMNS or version != 1:
+                    raise PocketError('unsupported_store_version')
+            elif tables or version != 0:
+                raise PocketError('unsupported_store_version')
+        finally:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
         os.chmod(target, 0o600)
         db.execute('PRAGMA busy_timeout=1500')
         db.execute('PRAGMA synchronous=FULL')
         if not tables:
-            with db:
-                db.execute('''CREATE TABLE items(
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
-                    size INTEGER NOT NULL, modified_ms INTEGER NOT NULL,
-                    created_ms INTEGER NOT NULL,
-                    source TEXT NOT NULL CHECK(source IN ('picker','drop'))
-                )''')
-                db.execute('PRAGMA user_version=1')
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                cur_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not cur_tables:
+                    db.execute('''CREATE TABLE IF NOT EXISTS items(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+                        size INTEGER NOT NULL, modified_ms INTEGER NOT NULL,
+                        created_ms INTEGER NOT NULL,
+                        source TEXT NOT NULL CHECK(source IN ('picker','drop'))
+                    )''')
+                    db.execute('PRAGMA user_version=1')
+                else:
+                    cur_ver = db.execute('PRAGMA user_version').fetchone()[0]
+                    if cur_tables - {'items', 'sqlite_sequence'} or 'items' not in cur_tables or cur_ver != 1:
+                        raise PocketError('unsupported_store_version')
+                    cur_cols = [r[1] for r in db.execute('PRAGMA table_info(items)')]
+                    if cur_cols != COLUMNS:
+                        raise PocketError('unsupported_store_version')
+                db.execute('COMMIT')
+            except Exception:
+                try:
+                    db.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
         return db
     except PocketError:
         if db is not None:

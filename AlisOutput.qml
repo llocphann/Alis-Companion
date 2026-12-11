@@ -30,8 +30,13 @@ Item {
     Item { id:emptyInput;width:0;height:0 }
     // Ordinary Abyss surfaces are Aqua's habitat. Actual modal/security
     // owners still preempt it; moving bodies remain scene obstacles.
+    readonly property bool _alisFilesPortalOpen: Boolean(AlisIntergration?.alisFiles?.portalActive)
+    readonly property bool _externalNativeDialogOpen:
+        Object.keys(GlobalStates._settingsNativeDialogs ?? {}).some(k => !String(k).startsWith("companion-pocket-picker"))
+        || Boolean(NiriService.polkitDialogWindowOpen)
+        || Boolean(AlisIntergration.authorizationPending)
     readonly property bool companionOccluded: host.editorOpen
-        || liquid.activeDialog || GlobalStates.settingsNativeDialogOpen
+        || liquid.activeDialog || root._externalNativeDialogOpen
         || PolkitService.active || GlobalStates.regionSelectorOpen
         || GlobalStates.annotationEditorOpen || GlobalStates.widgetEditMode
         || GlobalStates.shellLayoutEditMode || host.overviewDragging
@@ -587,7 +592,7 @@ Item {
             onHoveredChanged: if (!hovered) companionPointerExpiry.restart()
         }
         PointHandler {
-            enabled: root.companionHostActive && session.companionInteractive
+            enabled: root.companionHostActive && session.companionInteractive && !root._alisFilesPortalOpen
             acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
             onActiveChanged: if (active) {
                 if (companionCuriosity.containsPoint(point.scenePosition.x,point.scenePosition.y))
@@ -595,7 +600,7 @@ Item {
                 else companionCuriosity.interrupt()
                 if (!talkCloud.containsScenePoint(point.scenePosition)) {
                     talkCloud.releaseKeyboardFocus()
-                    if (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen)
+                    if (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen)
                         AquaPocket.close()
                     if (AquaMind.contextOpen)
                         AquaMind.dismiss()
@@ -736,7 +741,7 @@ Item {
             if (companionPresence.registerDirectClick()) {
                 root.pendingChatOpen = false
                 talkCloud.releaseKeyboardFocus()
-                if (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen)
+                if (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen)
                     AquaPocket.close()
                 if (AquaMind.conversationOpen || AquaMind.contextOpen || AquaMind.checkInStage.length > 0 || AquaMind.text.length > 0)
                     AquaMind.dismiss()
@@ -829,7 +834,7 @@ Item {
     onCompanionSurfacePreemptedChanged: if (companionSurfacePreempted) {
         root.pendingChatOpen=false
         talkCloud.releaseKeyboardFocus()
-        if (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen)
+        if (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen)
             AquaPocket.close()
         if (AquaMind.conversationOpen || AquaMind.contextOpen || AquaMind.checkInStage.length>0 || AquaMind.text.length>0)
             AquaMind.dismiss()
@@ -1075,10 +1080,12 @@ Item {
             }
         }
     }
-    readonly property bool companionAcceptsInput: AquaHostPolicy.acceptsInput(
-        root.companionHostActive,
-        companion.interactive,
-        companion.visible && companion.inputReady && !companionPresence.portalActive)
+    readonly property bool companionAcceptsInput: !GlobalStates.settingsNativeDialogOpen
+        && !root._alisFilesPortalOpen
+        && AquaHostPolicy.acceptsInput(
+            root.companionHostActive,
+            companion.interactive,
+            companion.visible && companion.inputReady && !companionPresence.portalActive)
     readonly property bool companionPresentingTransition:
         (companion.presentation > 0.001 && companion.presentation < 0.999)
         || companion.relocating || companion.leaving
@@ -1161,7 +1168,7 @@ Item {
         Region { x:root.talkSensorOuterX; y:Math.max(root.talkSensorOuterY, root.talkSensorOuterBottom - 2); width:(root.talkOcclusionSensorActive && root.talkSensorOuterH >= 2) ? root.talkSensorOuterW : 0; height:2 }
         Region { x:root.talkSensorOuterX; y:root.talkSensorOuterY; width:2; height:(root.talkOcclusionSensorActive && root.talkSensorOuterW >= 2) ? root.talkSensorOuterH : 0 }
         Region { x:Math.max(root.talkSensorOuterX, root.talkSensorOuterRight - 2); y:root.talkSensorOuterY; width:2; height:(root.talkOcclusionSensorActive && root.talkSensorOuterW >= 2) ? root.talkSensorOuterH : 0 }
-        Region { x:0; y:0; width:(root.companionRimInputActive && (AquaMind.contextOpen || (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen))) ? host.width : 0; height:(root.companionRimInputActive && (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen || AquaMind.contextOpen)) ? host.height : 0 }
+        Region { x:0; y:0; width:(root.companionRimInputActive && (AquaMind.contextOpen || (AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen))) ? host.width : 0; height:(root.companionRimInputActive && ((AquaPocket.opened && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen) || AquaMind.contextOpen)) ? host.height : 0 }
     }
 
     readonly property bool popupOpen: talkCloud.popupOpen
@@ -1190,13 +1197,13 @@ Item {
     readonly property bool talkInputPassThrough: Boolean(talkCloud.mascotPassThrough)
     readonly property int talkMaskStep: companionMotionQuantize ? 16 : 1
     readonly property int talkMaskPad: companionMotionQuantize ? 12 : 0
-    readonly property int talkMaskX: (talkCloud.visible && !root.talkInputPassThrough)
+    readonly property int talkMaskX: (talkCloud.visible && !root.talkInputPassThrough && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen)
         ? Math.max(0, Math.floor((talkCloud.x - talkMaskPad) / talkMaskStep) * talkMaskStep) : 0
-    readonly property int talkMaskY: (talkCloud.visible && !root.talkInputPassThrough)
+    readonly property int talkMaskY: (talkCloud.visible && !root.talkInputPassThrough && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen)
         ? Math.max(0, Math.floor((talkCloud.y - talkMaskPad) / talkMaskStep) * talkMaskStep) : 0
-    readonly property int talkMaskRight: (talkCloud.visible && !root.talkInputPassThrough)
+    readonly property int talkMaskRight: (talkCloud.visible && !root.talkInputPassThrough && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen)
         ? Math.min(host.width, Math.ceil((talkCloud.x + talkCloud.width + talkMaskPad) / talkMaskStep) * talkMaskStep) : 0
-    readonly property int talkMaskBottom: (talkCloud.visible && !root.talkInputPassThrough)
+    readonly property int talkMaskBottom: (talkCloud.visible && !root.talkInputPassThrough && !GlobalStates.settingsNativeDialogOpen && !root._alisFilesPortalOpen)
         ? Math.min(host.height, Math.ceil((talkCloud.y + talkCloud.height + talkMaskPad) / talkMaskStep) * talkMaskStep) : 0
     readonly property var inputRegions: [companionInputMask,companionRimInputMask,talkRegion,aiRegion]
     Region {

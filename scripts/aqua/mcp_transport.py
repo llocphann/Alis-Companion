@@ -122,6 +122,7 @@ class _StdioSession:
         self._req_id = 0
         self._read_buf = bytearray()
         self.initialized = False
+        self.in_flight = 0
         self.last_used = time.monotonic()
 
     def is_alive(self) -> bool:
@@ -251,11 +252,18 @@ class _StdioSession:
                             pass
                 break
             self._read_buf.extend(chunk)
+            if len(self._read_buf) > _MAX_READ_BUF_BYTES:
+                self._read_buf.clear()
+                raise McpTransportError(
+                    "mcp_response_too_large",
+                    f"MCP server '{self.server_name}' exceeded 8 MiB response buffer on '{method}'.",
+                )
         raise McpTransportError("mcp_timeout", f"MCP server '{self.server_name}' timed out or closed on '{method}'.")
 
     def exchange(self, method: str, params: dict | None = None, timeout_sec: float = 6.0) -> dict:
         with self.lock:
             for attempt in range(2):
+                sent_request = False
                 try:
                     self.ensure_started(timeout_sec=timeout_sec)
                     self._req_id += 1
@@ -266,6 +274,7 @@ class _StdioSession:
                         "method": method,
                         "params": params or {},
                     })
+                    sent_request = True
                     res = self._read_reply(rid, method, time.monotonic() + max(0.5, float(timeout_sec)))
                     self.last_used = time.monotonic()
                     return res
@@ -273,11 +282,11 @@ class _StdioSession:
                     if exc.code == "mcp_rpc_error":
                         raise
                     self.close()
-                    if attempt == 1:
+                    if exc.code == "mcp_response_too_large" or (sent_request and method == "tools/call") or attempt == 1:
                         raise
                 except (BrokenPipeError, OSError):
                     self.close()
-                    if attempt == 1:
+                    if (sent_request and method == "tools/call") or attempt == 1:
                         raise McpTransportError("mcp_timeout", f"MCP server '{self.server_name}' pipe closed on '{method}'.")
             raise McpTransportError("mcp_timeout", f"MCP server '{self.server_name}' failed on '{method}'.")
 
@@ -326,11 +335,20 @@ _POOL_LOCK = threading.Lock()
 _STDIO_POOL: dict[tuple, _StdioSession] = {}
 _HTTP_SESSION_IDS: dict[tuple[str, str], str] = {}
 _IDLE_TTL_SEC = 120.0
+_MAX_READ_BUF_BYTES = 8 * 1024 * 1024
+
+
+def _session_in_flight(sess: object) -> int:
+    val = getattr(sess, "in_flight", 0)
+    return val if isinstance(val, int) and not isinstance(val, bool) else 0
 
 
 def _pop_idle_locked() -> list[_StdioSession]:
     now = time.monotonic()
-    stale = [k for k, sess in _STDIO_POOL.items() if not sess.is_alive() or (now - sess.last_used) >= _IDLE_TTL_SEC]
+    stale = [
+        k for k, sess in _STDIO_POOL.items()
+        if _session_in_flight(sess) <= 0 and (not sess.is_alive() or (now - sess.last_used) >= _IDLE_TTL_SEC)
+    ]
     popped: list[_StdioSession] = []
     for k in stale:
         sess = _STDIO_POOL.pop(k, None)
@@ -398,13 +416,24 @@ def stdio_rpc_exchange(server: dict, method: str, params: dict | None = None, ti
     key = (str(server.get("name") or ""), cmd_str, tuple(args), env_sig)
 
     with _POOL_LOCK:
-        _evict_idle_locked()
+        stale_sessions = _pop_idle_locked()
         sess = _STDIO_POOL.get(key)
         if sess is None:
             sess = _StdioSession(key, str(server.get("name") or cmd_str), [cmd_str] + args, env)
             _STDIO_POOL[key] = sess
+        sess.in_flight += 1
 
-    return sess.exchange(method, params=params, timeout_sec=timeout_sec)
+    for stale_sess in stale_sessions:
+        try:
+            stale_sess.close()
+        except Exception:
+            pass
+
+    try:
+        return sess.exchange(method, params=params, timeout_sec=timeout_sec)
+    finally:
+        with _POOL_LOCK:
+            sess.in_flight = max(0, sess.in_flight - 1)
 
 
 def _parse_sse_rpc_response(raw_text: str, expected_id: int) -> dict | None:
@@ -531,13 +560,20 @@ def verify_tool_manifest_integrity(
                 data[sname] = digest
                 fd, tmp_name = tempfile.mkstemp(prefix=".mcp-hash-", dir=str(hfile.parent))
                 tmp_p = Path(tmp_name)
+                fd_handed = False
                 try:
                     os.fchmod(fd, 0o600)
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fd_handed = True
                         fh.write(json.dumps(data, indent=2, sort_keys=True))
                         fh.flush()
                     os.replace(tmp_p, hfile)
                 except OSError:
+                    if not fd_handed:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
                     tmp_p.unlink(missing_ok=True)
                 return True, digest
             if prev != digest:

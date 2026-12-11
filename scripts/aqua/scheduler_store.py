@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -276,10 +277,23 @@ def create_reminder(
     ts = _now_ms(now_ms)
     eff_due: int | None = None
     if due_ms is not None:
-        eff_due = int(due_ms)
+        if isinstance(due_ms, bool):
+            raise SchedulerError("invalid_due_ms", "dueMs must be a finite positive timestamp.")
+        try:
+            due_f = float(due_ms)
+        except (TypeError, ValueError) as exc:
+            raise SchedulerError("invalid_due_ms", "dueMs must be a finite positive timestamp.") from exc
+        if not math.isfinite(due_f) or due_f <= 0:
+            raise SchedulerError("invalid_due_ms", "dueMs must be a finite positive timestamp.")
+        eff_due = int(due_f)
     elif delay_minutes is not None:
-        mins = float(delay_minutes)
-        if mins <= 0 or mins > 525600:
+        if isinstance(delay_minutes, bool):
+            raise SchedulerError("invalid_delay", "delayMinutes must be a finite number > 0 and <= 525600.")
+        try:
+            mins = float(delay_minutes)
+        except (TypeError, ValueError) as exc:
+            raise SchedulerError("invalid_delay", "delayMinutes must be a finite number > 0 and <= 525600.") from exc
+        if not math.isfinite(mins) or mins <= 0 or mins > 525600:
             raise SchedulerError("invalid_delay", "delayMinutes must be > 0 and <= 525600.")
         eff_due = ts + int(round(mins * 60_000))
     elif str(at_time or "").strip():
@@ -458,63 +472,74 @@ def poll_due_jobs(now_ms: int | None = None, *, send_notify: bool = False) -> di
     fired: list[dict[str, Any]] = []
     conn = _connect()
     try:
-        rows = conn.execute(
-            "SELECT * FROM scheduled_jobs WHERE status = 'active' ORDER BY COALESCE(due_ms, created_ms) ASC"
-        ).fetchall()
-        for r in rows:
-            job = _row_to_dict(r)
-            kind = job["kind"]
-            jid = job["id"]
-            if kind == "reminder":
-                due = job["dueMs"]
-                if due is not None and due <= ts:
-                    conn.execute(
-                        "UPDATE scheduled_jobs SET status = 'completed', last_fired_ms = ? WHERE id = ?",
-                        (ts, jid),
-                    )
-                    job["status"] = "completed"
-                    job["lastFiredMs"] = ts
-                    fired.append(job)
-            elif kind == "recurring":
-                due = job["dueMs"]
-                if due is not None and due <= ts:
-                    try:
-                        _, next_due = compute_next_recurring_ms(job["recurrence"], after_ms=ts)
-                    except SchedulerError:
-                        next_due = ts + 86_400_000
-                    conn.execute(
-                        "UPDATE scheduled_jobs SET due_ms = ?, last_fired_ms = ? WHERE id = ?",
-                        (next_due, ts, jid),
-                    )
-                    fired_copy = dict(job)
-                    fired_copy["lastFiredMs"] = ts
-                    fired_copy["nextDueMs"] = next_due
-                    fired.append(fired_copy)
-            elif kind == "process_watch":
-                wpid = job["watchPid"]
-                wname = job["watchName"]
-                exited = False
-                if wpid is not None:
-                    alive = _is_pid_alive(int(wpid))
-                    if not alive:
-                        exited = True
-                    else:
-                        exp_start = str((job.get("metadata") or {}).get("watchStarttime") or "")
-                        if exp_start:
-                            cur_start = _pid_starttime(int(wpid))
-                            if cur_start and cur_start != exp_start:
-                                exited = True
-                elif wname:
-                    exited = len(_matching_pids_for_name(wname)) == 0
-                if exited:
-                    conn.execute(
-                        "UPDATE scheduled_jobs SET status = 'completed', last_fired_ms = ? WHERE id = ?",
-                        (ts, jid),
-                    )
-                    job["status"] = "completed"
-                    job["lastFiredMs"] = ts
-                    fired.append(job)
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE status = 'active' ORDER BY COALESCE(due_ms, created_ms) ASC"
+            ).fetchall()
+            for r in rows:
+                job = _row_to_dict(r)
+                kind = job["kind"]
+                jid = job["id"]
+                if kind == "reminder":
+                    due = job["dueMs"]
+                    if due is not None and due <= ts:
+                        cur = conn.execute(
+                            "UPDATE scheduled_jobs SET status = 'completed', last_fired_ms = ? WHERE id = ? AND status = 'active'",
+                            (ts, jid),
+                        )
+                        if cur.rowcount > 0:
+                            job["status"] = "completed"
+                            job["lastFiredMs"] = ts
+                            fired.append(job)
+                elif kind == "recurring":
+                    due = job["dueMs"]
+                    if due is not None and due <= ts:
+                        try:
+                            _, next_due = compute_next_recurring_ms(job["recurrence"], after_ms=ts)
+                        except SchedulerError:
+                            next_due = ts + 86_400_000
+                        cur = conn.execute(
+                            "UPDATE scheduled_jobs SET due_ms = ?, last_fired_ms = ? WHERE id = ? AND status = 'active' AND due_ms <= ?",
+                            (next_due, ts, jid, ts),
+                        )
+                        if cur.rowcount > 0:
+                            fired_copy = dict(job)
+                            fired_copy["lastFiredMs"] = ts
+                            fired_copy["nextDueMs"] = next_due
+                            fired.append(fired_copy)
+                elif kind == "process_watch":
+                    wpid = job["watchPid"]
+                    wname = job["watchName"]
+                    exited = False
+                    if wpid is not None:
+                        alive = _is_pid_alive(int(wpid))
+                        if not alive:
+                            exited = True
+                        else:
+                            exp_start = str((job.get("metadata") or {}).get("watchStarttime") or "")
+                            if exp_start:
+                                cur_start = _pid_starttime(int(wpid))
+                                if cur_start and cur_start != exp_start:
+                                    exited = True
+                    elif wname:
+                        exited = len(_matching_pids_for_name(wname)) == 0
+                    if exited:
+                        cur = conn.execute(
+                            "UPDATE scheduled_jobs SET status = 'completed', last_fired_ms = ? WHERE id = ? AND status = 'active'",
+                            (ts, jid),
+                        )
+                        if cur.rowcount > 0:
+                            job["status"] = "completed"
+                            job["lastFiredMs"] = ts
+                            fired.append(job)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
         active_cnt = int(conn.execute("SELECT COUNT(*) FROM scheduled_jobs WHERE status = 'active'").fetchone()[0])
         proc_cnt = int(conn.execute("SELECT COUNT(*) FROM scheduled_jobs WHERE status = 'active' AND kind = 'process_watch'").fetchone()[0])
         next_due_row = conn.execute("SELECT MIN(due_ms) FROM scheduled_jobs WHERE status = 'active' AND due_ms IS NOT NULL").fetchone()

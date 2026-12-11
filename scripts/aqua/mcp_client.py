@@ -68,6 +68,7 @@ CURATED_SERVERS = [
     {
         "name": "computer-use-linux",
         "transport": "stdio",
+        "ecosystem": "npm",
         "package": "@agent-sh/computer-use-linux",
         "command": "npx",
         "args": ["-y", "@agent-sh/computer-use-linux"],
@@ -77,8 +78,8 @@ CURATED_SERVERS = [
         "curated": True,
         "category": "eyes-hands",
         "role": "Desktop Eyes & Hands",
-        "version": "1.2.0",
-        "latestVersion": "1.2.0",
+        "version": "0.7.64",
+        "latestVersion": "0.7.64",
         "hasUpdate": False,
         "repoUrl": "https://github.com/agent-sh/computer-use-linux",
         "description": "Linux/Wayland/Niri desktop Eyes & Hands: screenshots, AT-SPI2 UI tree, mouse/keyboard & window control",
@@ -86,6 +87,7 @@ CURATED_SERVERS = [
     {
         "name": "playwright-mcp",
         "transport": "stdio",
+        "ecosystem": "npm",
         "package": "@playwright/mcp",
         "command": "npx",
         "args": ["-y", "@playwright/mcp@latest"],
@@ -95,8 +97,8 @@ CURATED_SERVERS = [
         "curated": True,
         "category": "eyes-hands",
         "role": "Browser Eyes & Hands",
-        "version": "0.0.28",
-        "latestVersion": "0.0.28",
+        "version": "0.0.86",
+        "latestVersion": "0.0.86",
         "hasUpdate": False,
         "repoUrl": "https://github.com/microsoft/playwright-mcp",
         "description": "Official Playwright browser Eyes & Hands: accessibility snapshots, DOM navigation, click, type & screenshots",
@@ -104,6 +106,7 @@ CURATED_SERVERS = [
     {
         "name": "chrome-devtools-mcp",
         "transport": "stdio",
+        "ecosystem": "npm",
         "package": "chrome-devtools-mcp",
         "command": "npx",
         "args": ["-y", "chrome-devtools-mcp@latest"],
@@ -113,8 +116,8 @@ CURATED_SERVERS = [
         "curated": True,
         "category": "eyes-hands",
         "role": "DevTools Eyes & Hands",
-        "version": "0.4.2",
-        "latestVersion": "0.4.2",
+        "version": "1.16.0",
+        "latestVersion": "1.16.0",
         "hasUpdate": False,
         "repoUrl": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
         "description": "Chrome DevTools protocol MCP: live DOM inspection, network requests, console logs & JS evaluation",
@@ -122,17 +125,18 @@ CURATED_SERVERS = [
     {
         "name": "web-search-mcp",
         "transport": "stdio",
-        "package": "@nickclyde/duckduckgo-mcp-server",
-        "command": "npx",
-        "args": ["-y", "@nickclyde/duckduckgo-mcp-server"],
+        "ecosystem": "pypi",
+        "package": "duckduckgo-mcp-server",
+        "command": "uvx",
+        "args": ["duckduckgo-mcp-server"],
         "url": "",
         "enabled": True,
         "builtin": False,
         "curated": True,
         "category": "eyes",
         "role": "Web Search Eyes",
-        "version": "1.1.0",
-        "latestVersion": "1.1.0",
+        "version": "0.7.0",
+        "latestVersion": "0.7.0",
         "hasUpdate": False,
         "repoUrl": "https://github.com/nickclyde/duckduckgo-mcp-server",
         "description": "Live Web Search & Research Eyes: DuckDuckGo, Wikipedia, GitHub & SearXNG search without API keys",
@@ -140,7 +144,8 @@ CURATED_SERVERS = [
     {
         "name": "fetch-mcp",
         "transport": "stdio",
-        "package": "@modelcontextprotocol/server-fetch",
+        "ecosystem": "pypi",
+        "package": "mcp-server-fetch",
         "command": "uvx",
         "args": ["mcp-server-fetch"],
         "url": "",
@@ -149,8 +154,8 @@ CURATED_SERVERS = [
         "curated": True,
         "category": "eyes",
         "role": "Web Reader Eyes",
-        "version": "0.6.2",
-        "latestVersion": "0.6.2",
+        "version": "2026.12.5",
+        "latestVersion": "2026.12.5",
         "hasUpdate": False,
         "repoUrl": "https://github.com/modelcontextprotocol/servers",
         "description": "Official MCP Web Reader Eyes: fetch any URL, strip ads/boilerplate, and extract clean Markdown & links",
@@ -158,6 +163,7 @@ CURATED_SERVERS = [
     {
         "name": "graphify-mcp",
         "transport": "stdio",
+        "ecosystem": "pypi",
         "package": "graphifyy",
         "command": "graphify-mcp",
         "args": ["graphify-out/graph.json"],
@@ -167,8 +173,8 @@ CURATED_SERVERS = [
         "curated": True,
         "category": "eyes",
         "role": "Knowledge Graph Eyes",
-        "version": "0.9.97",
-        "latestVersion": "0.9.97",
+        "version": "0.9.129",
+        "latestVersion": "0.9.129",
         "hasUpdate": False,
         "repoUrl": "https://github.com/safishamsi/graphify",
         "description": "Graphify Knowledge Graph MCP: AST & semantic codebase graph, god nodes, community detection, shortest path & PR impact",
@@ -176,6 +182,7 @@ CURATED_SERVERS = [
     {
         "name": "desktop-commander",
         "transport": "stdio",
+        "ecosystem": "npm",
         "package": "@wonderwhy-er/desktop-commander",
         "command": "npx",
         "args": ["-y", "@wonderwhy-er/desktop-commander@latest"],
@@ -185,8 +192,8 @@ CURATED_SERVERS = [
         "curated": True,
         "category": "hands",
         "role": "Terminal & Files Hands",
-        "version": "0.2.14",
-        "latestVersion": "0.2.14",
+        "version": "0.3.5",
+        "latestVersion": "0.3.5",
         "hasUpdate": False,
         "repoUrl": "https://github.com/wonderwhy-er/DesktopCommanderMCP",
         "description": "System & terminal Hands: background process management, surgical file block edits & command execution",
@@ -194,7 +201,8 @@ CURATED_SERVERS = [
     {
         "name": "git-mcp",
         "transport": "stdio",
-        "package": "@modelcontextprotocol/server-git",
+        "ecosystem": "pypi",
+        "package": "mcp-server-git",
         "command": "uvx",
         "args": ["mcp-server-git"],
         "url": "",
@@ -203,8 +211,8 @@ CURATED_SERVERS = [
         "curated": True,
         "category": "hands",
         "role": "Git Repo Hands",
-        "version": "0.6.2",
-        "latestVersion": "0.6.2",
+        "version": "2026.12.5",
+        "latestVersion": "2026.12.5",
         "hasUpdate": False,
         "repoUrl": "https://github.com/modelcontextprotocol/servers",
         "description": "Official Git MCP Hands: inspect status, diffs, commit history, branches & staging across local repositories",
@@ -212,7 +220,8 @@ CURATED_SERVERS = [
     {
         "name": "sqlite-mcp",
         "transport": "stdio",
-        "package": "@modelcontextprotocol/server-sqlite",
+        "ecosystem": "pypi",
+        "package": "mcp-server-sqlite",
         "command": "uvx",
         "args": ["mcp-server-sqlite"],
         "url": "",
@@ -221,8 +230,8 @@ CURATED_SERVERS = [
         "curated": True,
         "category": "eyes",
         "role": "SQLite Data Eyes",
-        "version": "0.6.2",
-        "latestVersion": "0.6.2",
+        "version": "2025.4.25",
+        "latestVersion": "2025.4.25",
         "hasUpdate": False,
         "repoUrl": "https://github.com/modelcontextprotocol/servers",
         "description": "Local SQLite Data Eyes: inspect database schemas, list tables, and run safe read-only SQL queries on local DBs",
@@ -230,6 +239,7 @@ CURATED_SERVERS = [
     {
         "name": "pipewire-mpris-mcp",
         "transport": "builtin",
+        "ecosystem": "builtin",
         "package": "alis-companion/pipewire-mpris",
         "command": "",
         "args": [],
@@ -248,6 +258,7 @@ CURATED_SERVERS = [
     {
         "name": "companion-system",
         "transport": "builtin",
+        "ecosystem": "builtin",
         "package": "alis-companion/system",
         "command": "",
         "args": [],
@@ -266,6 +277,21 @@ CURATED_SERVERS = [
 ]
 
 CURATED_SERVER_MAP = {s["name"]: s for s in CURATED_SERVERS}
+_RETIRED_CURATED_PACKAGES = {
+    "@nickclyde/duckduckgo-mcp-server",
+    "@modelcontextprotocol/server-fetch",
+    "@modelcontextprotocol/server-git",
+    "@modelcontextprotocol/server-sqlite",
+}
+_VERIFIED_UPDATE_MODES = {
+    "npm_install",
+    "uv_tool",
+    "pip_uv_venv",
+    "pip_venv",
+    "builtin",
+    "remote_endpoint",
+    "offline_manifest",
+}
 BUILTIN_SERVER = CURATED_SERVER_MAP["companion-system"]
 
 BUILTIN_TOOLS = [
@@ -2768,6 +2794,63 @@ def _newer_version(a: str, b: str) -> str:
     return a if _version_tuple(a) >= _version_tuple(b) else b
 
 
+def _is_offline_mode(allow_network: bool | None = None) -> bool:
+    if os.environ.get("ALIS_MCP_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if allow_network is not None:
+        return not bool(allow_network)
+    if os.environ.get("ALIS_TEST_ISOLATED", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("AQUA_TEST_ENDPOINT", "").strip():
+        return True
+    return False
+
+
+def _infer_ecosystem(entry: dict, curated_default: dict | None = None) -> str:
+    base = curated_default or {}
+    explicit = str(entry.get("ecosystem") or base.get("ecosystem") or "").strip().lower()
+    if explicit in ("npm", "pypi", "builtin", "http", "custom"):
+        return explicit
+    if entry.get("builtin") or base.get("builtin"):
+        return "builtin"
+    cmd = str(entry.get("command") or base.get("command") or "").strip().lower()
+    cmd_name = Path(cmd).name if cmd else ""
+    pkg = str(entry.get("package") or base.get("package") or "").strip()
+    if cmd_name in ("npx", "npm", "node", "bunx", "pnpm") or pkg.startswith("@"):
+        return "npm"
+    if cmd_name in ("uvx", "uv", "pip", "pip3", "graphify-mcp"):
+        return "pypi"
+    if str(entry.get("transport") or base.get("transport") or "").lower() == "http":
+        return "http"
+    return "custom"
+
+
+def _find_tool_bin(tool_name: str) -> str:
+    found = shutil.which(tool_name)
+    if found:
+        return found
+    cand_dirs: list[Path] = []
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        try:
+            node_bins = [p / "bin" for p in nvm_dir.iterdir() if (p / "bin").is_dir()]
+            node_bins.sort(key=lambda p: _version_tuple(p.parent.name), reverse=True)
+            cand_dirs.extend(node_bins)
+        except OSError:
+            pass
+    cand_dirs.extend([
+        Path.home() / ".local" / "bin",
+        Path.home() / ".cargo" / "bin",
+        Path("/usr/local/bin"),
+        Path("/usr/bin"),
+    ])
+    for d in cand_dirs:
+        cand = d / tool_name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return ""
+
+
 def _enrich_server_entry(entry: dict, curated_default: dict | None = None) -> dict:
     base = dict(curated_default) if isinstance(curated_default, dict) else {}
     sname = str(entry.get("name") or base.get("name") or "").strip()[:64]
@@ -2776,15 +2859,17 @@ def _enrich_server_entry(entry: dict, curated_default: dict | None = None) -> di
         transport = "builtin"
     elif transport not in ("stdio", "http", "builtin"):
         transport = "stdio"
+    ecosystem = _infer_ecosystem(entry, base)
     version = str(entry.get("version") or base.get("version") or "1.0.0").strip()[:32]
     catalog_latest = str(base.get("latestVersion") or version).strip()[:32]
     entry_latest = str(entry.get("latestVersion") or "").strip()[:32]
     latest_version = _newer_version(entry_latest, _newer_version(catalog_latest, version))
-    has_update = bool(version != latest_version)
+    has_update = bool(_version_tuple(version) < _version_tuple(latest_version))
     folder = str(_mcp_server_folder(sname))
-    return {
+    out = {
         "name": sname,
         "transport": transport,
+        "ecosystem": ecosystem,
         "package": str(entry.get("package") or base.get("package") or sname)[:120],
         "command": str(entry.get("command") if "command" in entry else base.get("command", ""))[:1024],
         "args": [str(a)[:512] for a in (entry.get("args") if isinstance(entry.get("args"), list) else base.get("args", []))[:32]],
@@ -2802,28 +2887,126 @@ def _enrich_server_entry(entry: dict, curated_default: dict | None = None) -> di
         "folder": folder,
         "description": str(entry.get("description") or base.get("description") or f"MCP server ({transport})")[:200],
     }
+    if entry.get("updateMode"):
+        out["updateMode"] = str(entry["updateMode"])[:40]
+    if entry.get("checkSource"):
+        out["checkSource"] = str(entry["checkSource"])[:32]
+    if entry.get("checkedAtMs"):
+        out["checkedAtMs"] = int(entry["checkedAtMs"])
+    if entry.get("updatedAtMs"):
+        out["updatedAtMs"] = int(entry["updatedAtMs"])
+    return out
 
 
-def _installed_server_version(sname: str) -> str:
+def _detect_npm_installed_version(folder: Path, package: str) -> str:
+    pkg = str(package or "").strip()
+    if not pkg or not folder.is_dir():
+        return ""
+    pkg_json = folder / "node_modules" / Path(*pkg.split("/")) / "package.json"
+    if not pkg_json.is_file():
+        return ""
+    try:
+        meta = json.loads(pkg_json.read_text(encoding="utf-8"))
+        return str(meta.get("version") or "").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def _read_dist_info_version(dist_dir: Path) -> str:
+    meta_file = dist_dir / "METADATA"
+    if meta_file.is_file():
+        try:
+            for line in meta_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("Version:"):
+                    ver = line.split(":", 1)[1].strip()
+                    if ver:
+                        return ver
+        except OSError:
+            pass
+    m = re.match(r"^.+-([0-9A-Za-z._+]+)\.dist-info$", dist_dir.name)
+    return m.group(1) if m else ""
+
+
+def _find_uv_tool_dir(package: str) -> Path | None:
+    tools_root = Path.home() / ".local" / "share" / "uv" / "tools"
+    if not tools_root.is_dir():
+        return None
+    norm = re.sub(r"[-_.]+", "-", package).lower()
+    for cand_name in (package, package.lower(), norm, norm.replace("-", "_")):
+        cand = tools_root / cand_name
+        if cand.is_dir():
+            return cand
+    try:
+        for entry in tools_root.iterdir():
+            if entry.is_dir() and re.sub(r"[-_.]+", "-", entry.name).lower() == norm:
+                return entry
+    except OSError:
+        pass
+    return None
+
+
+def _detect_pypi_installed_version(folder: Path, package: str) -> str:
+    pkg = str(package or "").strip()
+    if not pkg:
+        return ""
+    norm = re.sub(r"[-_.]+", "_", pkg).lower()
+    site_roots: list[Path] = []
+    if (folder / "venv").is_dir():
+        site_roots.extend(sorted((folder / "venv").glob("lib/python*/site-packages"), reverse=True))
+    uv_dir = _find_uv_tool_dir(pkg)
+    if uv_dir is not None:
+        site_roots.extend(sorted(uv_dir.glob("lib/python*/site-packages"), reverse=True))
+    if (folder / "pypkg").is_dir():
+        site_roots.append(folder / "pypkg")
+
+    for site_dir in site_roots:
+        if not site_dir.is_dir():
+            continue
+        try:
+            for dist in sorted(site_dir.glob("*.dist-info"), reverse=True):
+                dist_pkg = dist.stem.rsplit("-", 1)[0] if "-" in dist.stem else ""
+                if re.sub(r"[-_.]+", "_", dist_pkg).lower() == norm:
+                    ver = _read_dist_info_version(dist)
+                    if ver:
+                        return ver
+        except OSError:
+            continue
+    return ""
+
+
+def _installed_server_version(sname: str, server_spec: dict | None = None) -> str:
     if not sname:
         return ""
-    inst_file = _mcp_server_folder(sname) / "installed.json"
+    folder = _mcp_server_folder(sname)
+    spec = server_spec if isinstance(server_spec, dict) else CURATED_SERVER_MAP.get(sname) or {}
+    c_def = CURATED_SERVER_MAP.get(sname) or {}
+    eco = _infer_ecosystem(spec, c_def)
+    pkg = str(spec.get("package") or c_def.get("package") or "").strip()
+
+    if eco == "npm" and pkg:
+        ver = _detect_npm_installed_version(folder, pkg)
+        if ver:
+            return ver
+    elif eco == "pypi" and pkg:
+        ver = _detect_pypi_installed_version(folder, pkg)
+        if ver:
+            return ver
+
+    inst_file = folder / "installed.json"
     if inst_file.is_file():
         try:
             inst = json.loads(inst_file.read_text(encoding="utf-8"))
-            if isinstance(inst, dict) and inst.get("version"):
+            if isinstance(inst, dict) and inst.get("version") and str(inst.get("source") or "") in (
+                "npm",
+                "pypi",
+                "uv",
+                "pip",
+                "builtin",
+                "remote_endpoint",
+                "offline_manifest",
+            ):
                 return str(inst["version"]).strip()
         except (OSError, ValueError):
-            pass
-    if sname == "graphify-mcp":
-        try:
-            uv_site = Path.home() / ".local/share/uv/tools/graphifyy/lib"
-            if uv_site.is_dir():
-                for dist in sorted(uv_site.glob("python*/site-packages/graphifyy-*.dist-info"), reverse=True):
-                    m = re.match(r"^graphifyy-([0-9A-Za-z._\-]+)\.dist-info$", dist.name)
-                    if m:
-                        return m.group(1)
-        except OSError:
             pass
     return ""
 
@@ -2835,7 +3018,8 @@ def load_mcp_registry() -> dict:
         merged_default = dict(c_srv)
         inst_ver = _installed_server_version(sname)
         if inst_ver:
-            merged_default["version"] = _newer_version(inst_ver, str(c_srv.get("version") or "1.0.0"))
+            merged_default["version"] = inst_ver
+            merged_default["latestVersion"] = _newer_version(inst_ver, str(c_srv.get("latestVersion") or inst_ver))
         servers[sname] = _enrich_server_entry(merged_default, c_srv)
 
     # Load optional ~/.config/alis-companion/mcp.json (Claude/Cursor mcpServers format)
@@ -2856,12 +3040,13 @@ def load_mcp_registry() -> dict:
                     merged.update(spec)
                     merged["name"] = sname
                     inst_ver = _installed_server_version(sname)
-                    best_ver = _newer_version(
-                        inst_ver,
-                        _newer_version(str(spec.get("version") or ""), str(base_srv.get("version") or "1.0.0")),
-                    )
-                    if best_ver:
-                        merged["version"] = best_ver
+                    if inst_ver:
+                        merged["version"] = inst_ver
+                        merged["latestVersion"] = _newer_version(inst_ver, str(base_srv.get("latestVersion") or inst_ver))
+                    else:
+                        best_ver = _newer_version(str(spec.get("version") or ""), str(base_srv.get("version") or "1.0.0"))
+                        if best_ver:
+                            merged["version"] = best_ver
                     servers[sname] = _enrich_server_entry(merged, CURATED_SERVER_MAP.get(sname) or base_srv)
         except (OSError, ValueError):
             pass
@@ -2884,21 +3069,40 @@ def load_mcp_registry() -> dict:
                     merged = dict(existing_srv) if isinstance(existing_srv, dict) else dict(c_default)
                     for k_def, v_def in c_default.items():
                         merged.setdefault(k_def, v_def)
+                    if str(entry.get("package") or "") in _RETIRED_CURATED_PACKAGES:
+                        for k_ref in ("ecosystem", "package", "command", "args", "repoUrl", "description"):
+                            merged[k_ref] = c_default.get(k_ref, "")
                     merged["enabled"] = entry.get("enabled") is not False
-                    best_ver = _newer_version(
-                        inst_ver,
-                        _newer_version(
-                            str(entry.get("version") or ""),
-                            _newer_version(existing_ver, str(c_default.get("version") or "1.0.0")),
-                        ),
-                    )
-                    if best_ver:
-                        merged["version"] = best_ver
-                    if entry.get("latestVersion"):
-                        merged["latestVersion"] = _newer_version(
-                            str(entry["latestVersion"]),
-                            str(c_default.get("latestVersion") or ""),
-                        )
+                    if entry.get("updateMode"):
+                        merged["updateMode"] = entry["updateMode"]
+                    if entry.get("checkSource"):
+                        merged["checkSource"] = entry["checkSource"]
+                    if entry.get("checkedAtMs"):
+                        merged["checkedAtMs"] = entry["checkedAtMs"]
+                    if entry.get("updatedAtMs"):
+                        merged["updatedAtMs"] = entry["updatedAtMs"]
+                    c_latest = str(c_default.get("latestVersion") or c_default.get("version") or "1.0.0")
+                    entry_ver = str(entry.get("version") or "").strip()
+                    entry_upd_mode = str(entry.get("updateMode") or "").strip()
+                    if inst_ver:
+                        merged["version"] = inst_ver
+                    elif entry_ver and (
+                        entry_upd_mode in _VERIFIED_UPDATE_MODES
+                        or _version_tuple(entry_ver) <= _version_tuple(c_latest)
+                    ):
+                        merged["version"] = entry_ver
+                    else:
+                        merged["version"] = str(c_default.get("version") or c_latest)
+                    entry_latest = str(entry.get("latestVersion") or "").strip()
+                    check_src = str(entry.get("checkSource") or "").strip()
+                    if entry_latest and (
+                        entry_upd_mode in _VERIFIED_UPDATE_MODES
+                        or check_src == "live_registry"
+                        or _version_tuple(entry_latest) <= _version_tuple(c_latest)
+                    ):
+                        merged["latestVersion"] = _newer_version(entry_latest, c_latest)
+                    else:
+                        merged["latestVersion"] = c_latest
                     servers[sname] = _enrich_server_entry(merged, c_default)
                     continue
                 custom_entry = dict(entry)
@@ -2921,14 +3125,21 @@ def save_mcp_registry(servers: list[dict]) -> None:
     ).encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".mcp-servers-", dir=str(path.parent))
     tmp = Path(tmp_name)
+    fd_handed = False
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
+            fd_handed = True
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
     except OSError as exc:
+        if not fd_handed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
         raise McpError("mcp_store_unavailable", "Could not save MCP server registry.") from exc
 
@@ -2958,14 +3169,21 @@ def save_mcp_registry(servers: list[dict]) -> None:
         cfg_payload = json.dumps({"mcpServers": mcp_servers_map}, ensure_ascii=False, indent=2).encode("utf-8")
         cfd, ctmp_name = tempfile.mkstemp(prefix=".mcp-cfg-", dir=str(cfg_path.parent))
         ctmp = Path(ctmp_name)
+        cfd_handed = False
         try:
             os.fchmod(cfd, 0o600)
             with os.fdopen(cfd, "wb") as chandle:
+                cfd_handed = True
                 chandle.write(cfg_payload)
                 chandle.flush()
                 os.fsync(chandle.fileno())
             os.replace(ctmp, cfg_path)
         except OSError:
+            if not cfd_handed:
+                try:
+                    os.close(cfd)
+                except OSError:
+                    pass
             ctmp.unlink(missing_ok=True)
     except OSError:
         pass
@@ -3047,68 +3265,308 @@ def set_server_enabled(name: str, enabled: bool) -> dict:
     return target
 
 
-def check_updates(server_name: str = "") -> list[dict]:
+def _fetch_npm_latest_version(package: str, timeout_sec: float = 3.5) -> str:
+    pkg = str(package or "").strip()
+    if not pkg or ("/" in pkg and not pkg.startswith("@")):
+        return ""
+    encoded = urllib.parse.quote(pkg, safe="@")
+    url = f"https://registry.npmjs.org/-/package/{encoded}/dist-tags"
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Alis-Companion-MCP/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read(131072).decode("utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                return ""
+            return str(data.get("latest") or data.get("version") or "").strip()[:32]
+    except Exception:
+        return ""
+
+
+def _fetch_pypi_latest_version(package: str, timeout_sec: float = 3.5) -> str:
+    pkg = str(package or "").strip()
+    if not pkg:
+        return ""
+    encoded = urllib.parse.quote(pkg, safe="")
+    url = f"https://pypi.org/pypi/{encoded}/json"
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Alis-Companion-MCP/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+            info = data.get("info") if isinstance(data, dict) else None
+            return str((info or {}).get("version") or "").strip()[:32]
+    except Exception:
+        return ""
+
+
+def _query_registry_latest(server: dict) -> tuple[str, str]:
+    eco = _infer_ecosystem(server, CURATED_SERVER_MAP.get(server.get("name", "")))
+    pkg = str(server.get("package") or "").strip()
+    if eco == "npm" and pkg:
+        return server["name"], _fetch_npm_latest_version(pkg)
+    if eco == "pypi" and pkg:
+        return server["name"], _fetch_pypi_latest_version(pkg)
+    return server.get("name", ""), ""
+
+
+def check_updates(server_name: str = "", allow_network: bool | None = None) -> list[dict]:
     sname = str(server_name or "").strip()
     current = list_servers()
-    found = False
-    for s in current:
-        if sname and s["name"] != sname:
-            continue
-        found = True
-        c_def = CURATED_SERVER_MAP.get(s["name"])
-        inst_ver = _installed_server_version(s["name"])
-        if inst_ver:
-            s["version"] = _newer_version(inst_ver, str(s.get("version") or "1.0.0"))
-        if c_def and c_def.get("latestVersion"):
-            s["latestVersion"] = _newer_version(
-                str(s.get("version") or ""),
-                _newer_version(str(s.get("latestVersion") or ""), str(c_def["latestVersion"])),
-            )
-        else:
-            s["latestVersion"] = str(s.get("latestVersion") or s.get("version") or "1.0.0")
-        s["hasUpdate"] = bool(s.get("version") != s.get("latestVersion"))
-    if sname and not found:
+    targets = [s for s in current if not sname or s["name"] == sname]
+    if sname and not targets:
         raise McpError("server_not_found", f"MCP server '{sname}' is not registered.")
+
+    offline = _is_offline_mode(allow_network)
+    live_versions: dict[str, str] = {}
+    if not offline:
+        queryable = [
+            s for s in targets
+            if _infer_ecosystem(s, CURATED_SERVER_MAP.get(s["name"])) in ("npm", "pypi") and s.get("package")
+        ]
+        if queryable:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(6, len(queryable))) as pool:
+                for srv_name, live_ver in pool.map(_query_registry_latest, queryable):
+                    if srv_name and live_ver:
+                        live_versions[srv_name] = live_ver
+
+    now_ms = int(time.time() * 1000)
+    for s in targets:
+        c_def = CURATED_SERVER_MAP.get(s["name"])
+        inst_ver = _installed_server_version(s["name"], s)
+        if inst_ver:
+            s["version"] = inst_ver
+        live_ver = live_versions.get(s["name"], "")
+        if live_ver:
+            s["latestVersion"] = live_ver
+            s["checkSource"] = "live_registry"
+            s["checkedAtMs"] = now_ms
+            if not inst_ver and _version_tuple(str(s.get("version") or "")) > _version_tuple(live_ver):
+                s["version"] = live_ver
+        else:
+            s["checkSource"] = "offline_catalog" if offline else "catalog_fallback"
+            s["checkedAtMs"] = now_ms
+            if c_def and c_def.get("latestVersion"):
+                s["latestVersion"] = _newer_version(
+                    str(s.get("version") or ""),
+                    _newer_version(str(s.get("latestVersion") or ""), str(c_def["latestVersion"])),
+                )
+            else:
+                s["latestVersion"] = str(s.get("latestVersion") or s.get("version") or "1.0.0")
+        s["hasUpdate"] = bool(_version_tuple(str(s.get("version") or "0")) < _version_tuple(str(s.get("latestVersion") or "0")))
     save_mcp_registry(current)
     return current
 
 
-def update_server(name: str, target_version: str = "") -> dict:
+def _write_installed_manifest(folder: Path, s: dict, previous_version: str, new_version: str, source: str, updated_at_ms: int) -> None:
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    manifest = {
+        "name": s["name"],
+        "package": s.get("package", s["name"]),
+        "previousVersion": previous_version,
+        "version": new_version,
+        "source": source,
+        "updatedAtMs": updated_at_ms,
+    }
+    try:
+        (folder / "installed.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _validate_package_arg(value: str, label: str, allow_empty: bool = False) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise McpError("invalid_package", f"Missing {label}.")
+    if cleaned.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise McpError("invalid_package", f"Invalid {label}: '{cleaned[:64]}'.")
+    return cleaned
+
+
+def _ensure_npm_prefix_manifest(folder: Path, package: str) -> None:
+    """Keep prefix package.json distinct from the installed package name so npm never hits ENOSELF."""
+    pkg_json_path = folder / "package.json"
+    safe_slug = re.sub(r"[^a-z0-9._-]+", "-", folder.name.lower()).strip(".-") or "pkg"
+    safe_name = f"alis-mcp-prefix-{safe_slug}"
+    data: dict = {}
+    needs_write = not pkg_json_path.exists()
+    if not needs_write:
+        try:
+            loaded = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+                if str(data.get("name") or "").strip() == package or not data.get("name"):
+                    needs_write = True
+            else:
+                needs_write = True
+        except (OSError, ValueError):
+            needs_write = True
+    if needs_write:
+        data["name"] = safe_name
+        data["private"] = True
+        data.setdefault("version", "1.0.0")
+        try:
+            pkg_json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _update_npm_package(folder: Path, package: str, target_version: str = "") -> tuple[str, str]:
+    pkg = _validate_package_arg(package, "npm package name")
+    ver = _validate_package_arg(target_version, "npm target version", allow_empty=True)
+    npm_bin = _find_tool_bin("npm")
+    if not npm_bin:
+        raise McpError("mcp_tool_missing", f"Cannot update '{pkg}': npm executable not found in PATH or ~/.nvm.")
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_npm_prefix_manifest(folder, pkg)
+    spec = f"{pkg}@{ver}" if ver else f"{pkg}@latest"
+    env = os.environ.copy()
+    npm_dir = str(Path(npm_bin).parent)
+    env["PATH"] = f"{npm_dir}:{env.get('PATH', '')}"
+    try:
+        proc = subprocess.run(
+            [npm_bin, "install", "--prefix", str(folder), "--no-audit", "--no-fund", "--", spec],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise McpError("mcp_update_failed", f"Failed to run npm install for {pkg}: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().replace("\n", " ")[:220]
+        raise McpError("mcp_update_failed", f"npm install failed for {pkg}: {detail}")
+    installed_ver = _detect_npm_installed_version(folder, pkg) or str(ver or _fetch_npm_latest_version(pkg))
+    if not installed_ver:
+        raise McpError("mcp_update_failed", f"Installed {pkg} via npm, but could not verify its installed version.")
+    return installed_ver, "npm_install"
+
+
+def _update_pypi_package(folder: Path, package: str, target_version: str = "") -> tuple[str, str, str]:
+    pkg = _validate_package_arg(package, "PyPI package name")
+    ver = _validate_package_arg(target_version, "PyPI target version", allow_empty=True)
+    spec = f"{pkg}=={ver}" if ver else pkg
+    uv_bin = _find_tool_bin("uv")
+    uv_error_detail = ""
+    if uv_bin:
+        try:
+            proc = subprocess.run(
+                [uv_bin, "tool", "install", "--upgrade", "--", spec],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if proc.returncode == 0:
+                installed_ver = _detect_pypi_installed_version(folder, pkg) or str(ver or _fetch_pypi_latest_version(pkg))
+                if installed_ver:
+                    return installed_ver, "uv_tool", "uv"
+                uv_error_detail = "installed via uv, but version could not be verified"
+            else:
+                uv_error_detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().replace("\n", " ")[:220]
+        except (OSError, subprocess.SubprocessError) as exc:
+            uv_error_detail = str(exc).strip().replace("\n", " ")[:220]
+
+    py_bin = _find_tool_bin("python3") or sys.executable
+    if not py_bin:
+        if uv_error_detail:
+            raise McpError("mcp_update_failed", f"uv tool install failed for {pkg}: {uv_error_detail}")
+        raise McpError("mcp_tool_missing", f"Cannot update PyPI package '{pkg}': neither uv nor python3 is available.")
+    try:
+        pip_check = subprocess.run([py_bin, "-m", "pip", "--version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if uv_error_detail:
+            raise McpError("mcp_update_failed", f"uv tool install failed for {pkg}: {uv_error_detail} (pip check error: {exc})") from exc
+        raise McpError("mcp_update_failed", f"Failed to probe pip for {pkg}: {exc}") from exc
+    if pip_check.returncode != 0:
+        if uv_error_detail:
+            raise McpError("mcp_update_failed", f"uv tool install failed for {pkg}: {uv_error_detail} (pip fallback unavailable)")
+        raise McpError("mcp_tool_missing", f"Cannot update PyPI package '{pkg}': python3 pip module is not installed.")
+
+    uv_dir = _find_uv_tool_dir(pkg)
+    uv_py = (uv_dir / "bin" / "python3") if uv_dir is not None else None
+    if uv_py is not None and uv_py.exists():
+        target_py = uv_py
+        mode = "pip_uv_venv"
+    else:
+        venv_dir = folder / "venv"
+        venv_py = venv_dir / "bin" / "python3"
+        if not venv_py.exists():
+            try:
+                venv_proc = subprocess.run([py_bin, "-m", "venv", "--without-pip", str(venv_dir)], capture_output=True, text=True, timeout=30)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise McpError("mcp_update_failed", f"Could not create isolated venv for {pkg}: {exc}") from exc
+            if venv_proc.returncode != 0:
+                detail = (venv_proc.stderr or venv_proc.stdout or "venv failed").strip()[:180]
+                raise McpError("mcp_update_failed", f"Could not create isolated venv for {pkg}: {detail}")
+        target_py = venv_py
+        mode = "pip_venv"
+
+    try:
+        pip_proc = subprocess.run(
+            [py_bin, "-m", "pip", "--python", str(target_py), "install", "--no-input", "--upgrade", "--", spec],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise McpError("mcp_update_failed", f"Failed to run pip install for {pkg}: {exc}") from exc
+    if pip_proc.returncode != 0:
+        detail = (pip_proc.stderr or pip_proc.stdout or f"exit {pip_proc.returncode}").strip().replace("\n", " ")[:220]
+        raise McpError("mcp_update_failed", f"pip install failed for {pkg}: {detail}")
+
+    installed_ver = _detect_pypi_installed_version(folder, pkg) or str(ver or _fetch_pypi_latest_version(pkg))
+    if not installed_ver:
+        raise McpError("mcp_update_failed", f"Installed {pkg} via pip, but could not verify its installed version.")
+    return installed_ver, mode, "pip"
+
+
+def update_server(name: str, target_version: str = "", allow_network: bool | None = None) -> dict:
     sname = str(name or "").strip()
     if not sname:
         raise McpError("invalid_server_name", "Specify an MCP server name to update.")
     current = list_servers()
     target = None
+    offline = _is_offline_mode(allow_network)
     for s in current:
-        if s["name"] == sname:
-            previous_version = str(s.get("version") or "1.0.0")
-            new_version = str(target_version or s.get("latestVersion") or previous_version).strip()
-            s["previousVersion"] = previous_version
-            s["version"] = new_version
-            s["latestVersion"] = new_version
-            s["hasUpdate"] = False
-            s["updatedAtMs"] = int(time.time() * 1000)
-            s["updateMode"] = "manifest_metadata_only"
-            folder = _mcp_server_folder(sname)
-            manifest = {
-                "name": sname,
-                "package": s.get("package", sname),
-                "previousVersion": previous_version,
-                "version": new_version,
-                "updatedAtMs": s["updatedAtMs"],
-            }
-            try:
-                (folder / "installed.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-                pkg_meta = {
-                    "name": s.get("package", sname),
-                    "version": new_version,
-                    "description": s.get("description", ""),
-                }
-                (folder / "package.json").write_text(json.dumps(pkg_meta, indent=2), encoding="utf-8")
-            except OSError:
-                pass
-            target = s
-            break
+        if s["name"] != sname:
+            continue
+        c_def = CURATED_SERVER_MAP.get(sname)
+        eco = _infer_ecosystem(s, c_def)
+        pkg = str(s.get("package") or (c_def or {}).get("package") or "").strip()
+        previous_version = str(s.get("version") or "1.0.0")
+        folder = _mcp_server_folder(sname)
+        now_ms = int(time.time() * 1000)
+        req_ver = str(target_version or "").strip()
+
+        if offline:
+            new_version = str(req_ver or s.get("latestVersion") or previous_version).strip()
+            source = "offline_manifest"
+            mode = "offline_manifest"
+        elif eco == "builtin" or s.get("builtin"):
+            new_version = str(req_ver or (c_def or {}).get("latestVersion") or s.get("latestVersion") or previous_version).strip()
+            source = "builtin"
+            mode = "builtin"
+        elif eco == "npm" and pkg:
+            new_version, mode = _update_npm_package(folder, pkg, req_ver)
+            source = "npm"
+        elif eco == "pypi" and pkg:
+            new_version, mode, source = _update_pypi_package(folder, pkg, req_ver)
+        else:
+            new_version = str(req_ver or s.get("latestVersion") or previous_version).strip()
+            source = "remote_endpoint"
+            mode = "remote_endpoint"
+
+        s["previousVersion"] = previous_version
+        s["version"] = new_version
+        s["latestVersion"] = new_version
+        s["hasUpdate"] = False
+        s["updatedAtMs"] = now_ms
+        s["updateMode"] = mode
+        _write_installed_manifest(folder, s, previous_version, new_version, source, now_ms)
+        target = s
+        break
     if not target:
         raise McpError("server_not_found", f"MCP server '{sname}' is not registered.")
     save_mcp_registry(current)
@@ -3368,13 +3826,24 @@ def execute_mcp_action(options: dict, companion_root: Path | None = None) -> dic
         updated = set_server_enabled(options.get("name", ""), enabled=(op == "enable_server"))
         return {"op": op, "server": updated, "servers": list_servers()}
     if op == "check_updates":
-        servers = check_updates(str(options.get("name") or options.get("server") or ""))
+        allow_net = options.get("allowNetwork")
+        servers = check_updates(
+            str(options.get("name") or options.get("server") or ""),
+            allow_network=(bool(allow_net) if isinstance(allow_net, bool) else None),
+        )
         updates_count = sum(1 for s in servers if s.get("hasUpdate"))
-        return {"op": op, "updatesAvailable": updates_count, "servers": servers}
+        return {
+            "op": op,
+            "updatesAvailable": updates_count,
+            "offlineMode": _is_offline_mode(bool(allow_net) if isinstance(allow_net, bool) else None),
+            "servers": servers,
+        }
     if op == "update_server":
+        allow_net = options.get("allowNetwork")
         updated = update_server(
             name=str(options.get("name") or options.get("server") or ""),
             target_version=str(options.get("targetVersion") or ""),
+            allow_network=(bool(allow_net) if isinstance(allow_net, bool) else None),
         )
         return {"op": op, "server": updated, "updated": updated, "servers": list_servers()}
     if op in ("list_tools", "tools"):

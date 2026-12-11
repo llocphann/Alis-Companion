@@ -24,6 +24,20 @@ import "optional/alis-companion/services"
 import "optional/alis-companion/modules/abyss/companion"
 FloatingWindow {
  id:root;visible:true;implicitWidth:800;implicitHeight:600;color:"#081419"
+ property bool reentrantClearArmed:false
+ readonly property bool externalNativeDialogOpen:
+  Object.keys(GlobalStates._settingsNativeDialogs ?? {}).some(k=>!String(k).startsWith("companion-pocket-picker"))
+  || Boolean(NiriService.polkitDialogWindowOpen)
+  || Boolean(AlisIntergration.authorizationPending)
+ Connections {
+  target:GlobalStates
+  function onSettingsNativeDialogOpenChanged():void {
+   if(root.reentrantClearArmed && GlobalStates.settingsNativeDialogOpen) {
+    root.reentrantClearArmed=false
+    GlobalStates.setSettingsNativeDialogVisible("reentrant-test-dialog",false)
+   }
+  }
+ }
  function named(item,name) {
   if(item.objectName===name)return item
   for(const child of item.data ?? item.children ?? []) {const match=named(child,name);if(match)return match}
@@ -31,7 +45,7 @@ FloatingWindow {
  }
  AbyssCompanion {id:actor;x:350;y:490;motionEnabled:false;effectsEnabled:false;renderQuality:"performance";reveal:1}
  AquaPocketDrop {id:drop;parent:actor;actor:actor;allowed:true}
- AquaTalkCloud {id:cloud;actor:actor;outputWidth:root.width;outputHeight:root.height;allowed:true}
+ AquaTalkCloud {id:cloud;actor:actor;outputWidth:root.width;outputHeight:root.height;allowed:!root.externalNativeDialogOpen}
  TestCase {
   id:test;when:false;optional:true
   function runChecks() {
@@ -54,8 +68,28 @@ FloatingWindow {
     verify(!drop.accepts({hasUrls:false,supportedActions:Qt.CopyAction,urls:[]}))
     const choose=root.named(cloud,"aquaPocketChoose")
     verify(choose && choose.visible)
+    if(AlisIntergration.alisFilesEnabled) {
+     tryVerify(()=>Boolean(AlisIntergration.alisFiles && typeof AlisIntergration.alisFiles.openFilePicker==="function"),4000)
+     mouseClick(choose)
+     tryVerify(()=>Boolean(AlisIntergration.alisFiles.portalActive && AlisIntergration.alisFiles.isOpen),3000)
+     verify(!GlobalStates.settingsNativeDialogOpen && !root.externalNativeDialogOpen && cloud.allowed && cloud.visible)
+     compare(AlisIntergration.alisFiles.portalRequest.title,"Choose files for Pocket")
+     compare(AlisIntergration.alisFiles.portalRequest.accept_label,"Add to Pocket")
+     AlisIntergration.alisFiles.submitPortalSelection([Quickshell.env("POCKET_FILE_ONE_PATH")])
+     tryVerify(()=>!AlisIntergration.alisFiles.portalActive && !AlisIntergration.alisFiles.isOpen,3000)
+     tryCompare(AquaPocket,"busy",false,3000)
+     compare(AquaPocket.items.length,1)
+     mouseClick(choose)
+     tryVerify(()=>Boolean(AlisIntergration.alisFiles.portalActive && AlisIntergration.alisFiles.isOpen),3000)
+     AlisIntergration.alisFiles.cancelPortalPicker()
+     tryVerify(()=>!AlisIntergration.alisFiles.portalActive && !AlisIntergration.alisFiles.isOpen,3000)
+     compare(AquaPocket.items.length,1)
+     Config.setNestedValue("integrations.alisIntergration.alis_files",false)
+     tryCompare(AlisIntergration,"alisFilesEnabled",false,3000)
+    }
     mouseClick(choose)
     tryCompare(GlobalStates,"settingsNativeDialogOpen",true,3000)
+    verify(!root.externalNativeDialogOpen && cloud.allowed && cloud.visible)
     const picker=root.named(cloud,"aquaPocketFileDialog")
     verify(picker && picker.visible)
     // Controlled selection signal exercises the production acceptance handler.
@@ -64,6 +98,7 @@ FloatingWindow {
     picker.accepted();picker.close()
     tryCompare(AquaPocket,"busy",false,3000)
     tryCompare(GlobalStates,"settingsNativeDialogOpen",false,3000)
+    verify(!root.externalNativeDialogOpen)
     compare(AquaPocket.items.length,1)
     const oldId=AquaPocket.items[0].id,oldCreated=AquaPocket.items[0].created_ms
     AquaPocket.close();verify(AquaPocket.show());tryCompare(AquaPocket,"busy",false,3000)
@@ -113,6 +148,17 @@ FloatingWindow {
     verify(AquaMind.busy===true)
     AquaMind.busy=false
     AquaMind.dismiss()
+    // External native dialogs still preempt Companion, whereas re-entrant clears stay loop-free.
+    GlobalStates.setSettingsNativeDialogVisible("quick-capture-folder",true)
+    tryCompare(root,"externalNativeDialogOpen",true,3000)
+    tryCompare(GlobalStates,"settingsNativeDialogOpen",true,3000)
+    GlobalStates.setSettingsNativeDialogVisible("quick-capture-folder",false)
+    tryCompare(root,"externalNativeDialogOpen",false,3000)
+    tryCompare(GlobalStates,"settingsNativeDialogOpen",false,3000)
+    root.reentrantClearArmed=true
+    GlobalStates.setSettingsNativeDialogVisible("reentrant-test-dialog",true)
+    tryCompare(GlobalStates,"settingsNativeDialogOpen",false,3000)
+    verify(!root.reentrantClearArmed && !root.externalNativeDialogOpen)
     AquaPocket.hostAvailable=false
     console.log("COMPANION_POCKET_UI_PASS cast2 edge4 defaultOff pickerCallback typedHelper stableIds clearConfirmation revoke noModel")
    } catch(e) {console.error("COMPANION_POCKET_UI_FAIL",String(e))}
@@ -144,7 +190,7 @@ with tempfile.TemporaryDirectory(prefix='companion-pocket-ui-') as temporary:
                XDG_RUNTIME_DIR=os.environ['XDG_RUNTIME_DIR'],QT_QUICK_BACKEND='software',
                QT_QUICK_CONTROLS_STYLE='Basic',QT_QPA_PLATFORMTHEME='generic',QT_NO_XDG_DESKTOP_PORTAL='1',
                ALIS_GGUF_ROOTS='[]',ALIS_AQUA_HISTORY_DB=str(protected[0]),ALIS_AQUA_MEMORY_DB=str(protected[1]),
-               POCKET_FILE_ONE=files[0].as_uri(),POCKET_FILE_TWO=files[1].as_uri())
+               POCKET_FILE_ONE=files[0].as_uri(),POCKET_FILE_ONE_PATH=str(files[0]),POCKET_FILE_TWO=files[1].as_uri())
     with (private/'run.log').open('w') as log:
         process=subprocess.Popen(['dbus-run-session','--','qs','--path',str(shell/'shell.qml')],
             cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)

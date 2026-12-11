@@ -12,7 +12,11 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
+
+_INITIALIZED_DBS: set[tuple[str, int]] = set()
+_INIT_LOCK = threading.Lock()
 
 
 SCHEMA_VERSION = 1
@@ -53,16 +57,28 @@ def _db_path():
 
 
 def _connect():
-    path = _db_path()
+    path = _db_path().resolve(strict=False)
     conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        st = path.stat()
+        st_ino = st.st_ino
+        st_size = st.st_size
+    except OSError:
+        st_ino = 0
+        st_size = 0
+    cache_key = (str(path), st_ino)
+    with _INIT_LOCK:
+        already_init = st_size > 0 and st_ino != 0 and cache_key in _INITIALIZED_DBS
+    if already_init:
+        return conn
     try:
         os.chmod(path, 0o600)
     except OSError:
         pass
-    conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS meta (
@@ -124,6 +140,15 @@ def _connect():
         (str(SCHEMA_VERSION),),
     )
     conn.commit()
+    try:
+        st_ino_after = path.stat().st_ino
+    except OSError:
+        st_ino_after = st_ino
+    if st_ino_after != 0:
+        with _INIT_LOCK:
+            if len(_INITIALIZED_DBS) > 64:
+                _INITIALIZED_DBS.clear()
+            _INITIALIZED_DBS.add((str(path), st_ino_after))
     return conn
 
 
@@ -226,37 +251,48 @@ def start_run(
     duration_sec = max(5, min(600, int(max_duration_sec or defaults["maxDurationSec"])))
 
     with closing(_connect()) as db:
-        active = db.execute("SELECT run_id FROM agent_runs WHERE status = 'running'").fetchone()
-        if active:
-            raise RunStoreError("single_active_run_busy", f"Run {active['run_id']} is already active.")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            active = db.execute("SELECT run_id FROM agent_runs WHERE status = 'running'").fetchone()
+            if active:
+                db.rollback()
+                raise RunStoreError("single_active_run_busy", f"Run {active['run_id']} is already active.")
 
-        seed = f"{goal}:{source}:{ts}:{os.urandom(4).hex()}"
-        run_id = "run_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
-        cp_data = checkpoint if isinstance(checkpoint, dict) else {"remainingSteps": [], "completedSteps": []}
-        usage_data = {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}
-        db.execute(
-            """
-            INSERT INTO agent_runs(
-                run_id, source, status, goal, language, turn_count, max_turns,
-                started_ms, updated_ms, deadline_ms, repeated_error_count,
-                last_error_sig, pid, checkpoint_json, token_usage_json
-            ) VALUES (?, ?, 'running', ?, ?, 0, ?, ?, ?, ?, 0, '', ?, ?, ?)
-            """,
-            (
-                run_id,
-                str(source),
-                str(goal)[:600],
-                str(language or "vi"),
-                turns,
-                ts,
-                ts,
-                ts + duration_sec * 1000,
-                os.getpid(),
-                json.dumps(cp_data),
-                json.dumps(usage_data),
-            ),
-        )
-        db.commit()
+            seed = f"{goal}:{source}:{ts}:{os.urandom(4).hex()}"
+            run_id = "run_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+            cp_data = checkpoint if isinstance(checkpoint, dict) else {"remainingSteps": [], "completedSteps": []}
+            usage_data = {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}
+            db.execute(
+                """
+                INSERT INTO agent_runs(
+                    run_id, source, status, goal, language, turn_count, max_turns,
+                    started_ms, updated_ms, deadline_ms, repeated_error_count,
+                    last_error_sig, pid, checkpoint_json, token_usage_json
+                ) VALUES (?, ?, 'running', ?, ?, 0, ?, ?, ?, ?, 0, '', ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    str(source),
+                    str(goal)[:600],
+                    str(language or "vi"),
+                    turns,
+                    ts,
+                    ts,
+                    ts + duration_sec * 1000,
+                    os.getpid(),
+                    json.dumps(cp_data),
+                    json.dumps(usage_data),
+                ),
+            )
+            db.commit()
+        except RunStoreError:
+            raise
+        except Exception:
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                pass
+            raise
     return get_run(run_id)
 
 
@@ -458,58 +494,68 @@ def cancel_active_runs(
     return cancelled_ids
 
 
+def _format_run_row(row, steps):
+    return {
+        "runId": row["run_id"],
+        "source": row["source"],
+        "status": row["status"],
+        "goal": row["goal"],
+        "language": row["language"],
+        "turnCount": int(row["turn_count"]),
+        "maxTurns": int(row["max_turns"]),
+        "startedMs": int(row["started_ms"]),
+        "updatedMs": int(row["updated_ms"]),
+        "deadlineMs": int(row["deadline_ms"]),
+        "repeatedErrorCount": int(row["repeated_error_count"]),
+        "lastErrorSig": row["last_error_sig"],
+        "checkpoint": json.loads(row["checkpoint_json"] or "{}"),
+        "tokenUsage": json.loads(row["token_usage_json"] or "{}"),
+        "steps": [
+            {
+                "stepId": s["step_id"],
+                "seq": int(s["seq"]),
+                "toolName": s["tool_name"],
+                "sideEffect": bool(s["side_effect"]),
+                "targetPath": s["target_path"],
+                "status": s["status"],
+                "beforeSha256": s["before_sha256"],
+                "afterSha256": s["after_sha256"],
+                "receiptId": s["receipt_id"],
+                "detail": json.loads(s["detail_json"] or "{}"),
+            }
+            for s in steps
+        ],
+    }
+
+
 def get_run(run_id):
     with closing(_connect()) as db:
         row = db.execute("SELECT * FROM agent_runs WHERE run_id = ?", (str(run_id),)).fetchone()
         if not row:
             return None
         steps = db.execute("SELECT * FROM agent_steps WHERE run_id = ? ORDER BY seq ASC", (str(run_id),)).fetchall()
-        return {
-            "runId": row["run_id"],
-            "source": row["source"],
-            "status": row["status"],
-            "goal": row["goal"],
-            "language": row["language"],
-            "turnCount": int(row["turn_count"]),
-            "maxTurns": int(row["max_turns"]),
-            "startedMs": int(row["started_ms"]),
-            "updatedMs": int(row["updated_ms"]),
-            "deadlineMs": int(row["deadline_ms"]),
-            "repeatedErrorCount": int(row["repeated_error_count"]),
-            "lastErrorSig": row["last_error_sig"],
-            "checkpoint": json.loads(row["checkpoint_json"] or "{}"),
-            "tokenUsage": json.loads(row["token_usage_json"] or "{}"),
-            "steps": [
-                {
-                    "stepId": s["step_id"],
-                    "seq": int(s["seq"]),
-                    "toolName": s["tool_name"],
-                    "sideEffect": bool(s["side_effect"]),
-                    "targetPath": s["target_path"],
-                    "status": s["status"],
-                    "beforeSha256": s["before_sha256"],
-                    "afterSha256": s["after_sha256"],
-                    "receiptId": s["receipt_id"],
-                    "detail": json.loads(s["detail_json"] or "{}"),
-                }
-                for s in steps
-            ],
-        }
+        return _format_run_row(row, steps)
 
 
 def list_recent_runs(limit=10):
     cap = max(1, min(50, int(limit or 10)))
     with closing(_connect()) as db:
         rows = db.execute(
-            "SELECT run_id FROM agent_runs ORDER BY updated_ms DESC LIMIT ?",
+            "SELECT * FROM agent_runs ORDER BY updated_ms DESC LIMIT ?",
             (cap,),
         ).fetchall()
-        out = []
-        for r in rows:
-            run_obj = get_run(r["run_id"])
-            if run_obj:
-                out.append(run_obj)
-        return out
+        if not rows:
+            return []
+        run_ids = [r["run_id"] for r in rows]
+        placeholders = ",".join("?" for _ in run_ids)
+        step_rows = db.execute(
+            f"SELECT * FROM agent_steps WHERE run_id IN ({placeholders}) ORDER BY run_id ASC, seq ASC",
+            run_ids,
+        ).fetchall()
+        steps_by_run: dict[str, list] = {}
+        for s in step_rows:
+            steps_by_run.setdefault(s["run_id"], []).append(s)
+        return [_format_run_row(r, steps_by_run.get(r["run_id"], [])) for r in rows]
 
 
 def latest_resumable_run():

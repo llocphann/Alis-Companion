@@ -812,7 +812,11 @@ def storage_info() -> dict:
     }
 
 
+import threading
+
+_FTS_LOCK = threading.RLock()
 _LAST_INDEX_SIGNATURE: tuple[str, str] | None = None
+_LAST_CORPUS_SIGNATURES: dict[tuple[str, str], str] = {}
 
 
 def _fold_vi(text: str) -> str:
@@ -820,76 +824,102 @@ def _fold_vi(text: str) -> str:
     return knowledge_index.fold_text(text)
 
 
-def sync_fts5_chunks(chunks: list[dict]) -> bool:
-    """Synchronize parsed RAG document chunks into a local SQLite FTS5 index."""
+def _fts_table_for_corpus(corpus_key: str) -> str:
+    """Return a deterministic, SQL-safe per-corpus FTS5 table name so BM25 IDF stays corpus-local."""
+    ckey = str(corpus_key or "default").strip() or "default"
+    digest = hashlib.sha256(ckey.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"rag_fts_{digest}"
+
+
+def sync_fts5_chunks(chunks: list[dict], *, corpus_key: str = "default") -> bool:
+    """Synchronize parsed RAG document chunks into a per-corpus local SQLite FTS5 index."""
     global _LAST_INDEX_SIGNATURE
     import sqlite3
 
+    ckey = str(corpus_key or "default").strip() or "default"
+    fts_table = _fts_table_for_corpus(ckey)
     sig = hashlib.sha256(
-        ("v2:" + "\x00".join(
+        (f"v4:{ckey}:" + "\x00".join(
             f"{c.get('source', '')}\x01{c.get('heading', '')}\x01{c.get('text', '')}"
             for c in chunks
         )).encode("utf-8", errors="replace")
     ).hexdigest()
     db_path = _rag_db_path()
-    cache_key = (str(db_path), sig)
-    if _LAST_INDEX_SIGNATURE == cache_key and db_path.is_file():
-        return True
-
-    try:
-        db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
-        try:
-            try:
-                os.chmod(db_path, 0o600)
-            except OSError:
-                pass
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS rag_fts_meta(key TEXT PRIMARY KEY, val TEXT NOT NULL)"
-            )
-            conn.execute(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5(source, heading, body, tokenize='unicode61')"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS rag_embeddings("
-                "chunk_sha TEXT NOT NULL, model_id TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL, "
-                "PRIMARY KEY(chunk_sha, model_id))"
-            )
-            prev_row = conn.execute("SELECT val FROM rag_fts_meta WHERE key='chunks_sha256'").fetchone()
-            fts_cnt_row = conn.execute("SELECT COUNT(*) FROM rag_fts").fetchone()
-            fts_cnt = int(fts_cnt_row[0] or 0) if fts_cnt_row else 0
-            if prev_row and str(prev_row[0] or "") == sig and fts_cnt == len(chunks):
-                _LAST_INDEX_SIGNATURE = cache_key
-                return True
-            import knowledge_index
-
-            conn.execute("DELETE FROM rag_fts")
-            conn.executemany(
-                "INSERT INTO rag_fts(rowid, source, heading, body) VALUES (?, ?, ?, ?)",
-                [
-                    (
-                        idx + 1,
-                        str(c.get("source") or ""),
-                        knowledge_index.fold_text(str(c.get("heading") or ""), include_cjk_bigrams=True),
-                        knowledge_index.fold_text(str(c.get("text") or ""), include_cjk_bigrams=True),
-                    )
-                    for idx, c in enumerate(chunks)
-                ],
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO rag_fts_meta(key, val) VALUES ('chunks_sha256', ?)",
-                (sig,),
-            )
-            conn.commit()
-            _LAST_INDEX_SIGNATURE = cache_key
+    mem_key = (str(db_path), ckey)
+    with _FTS_LOCK:
+        if _LAST_INDEX_SIGNATURE is None:
+            _LAST_CORPUS_SIGNATURES.clear()
+        elif _LAST_CORPUS_SIGNATURES.get(mem_key) == sig and db_path.is_file():
+            _LAST_INDEX_SIGNATURE = (str(db_path), sig)
             return True
-        finally:
-            conn.close()
-    except Exception:
-        return False
+
+        try:
+            db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            try:
+                try:
+                    os.chmod(db_path, 0o600)
+                except OSError:
+                    pass
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS rag_fts_meta(key TEXT PRIMARY KEY, val TEXT NOT NULL)"
+                )
+                conn.execute(
+                    f"CREATE VIRTUAL TABLE IF NOT EXISTS {fts_table} "
+                    "USING fts5(chunk_idx UNINDEXED, source, heading, body, tokenize='unicode61')"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS rag_embeddings("
+                    "chunk_sha TEXT NOT NULL, model_id TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL, "
+                    "PRIMARY KEY(chunk_sha, model_id))"
+                )
+                meta_key = f"chunks_sha256:{ckey}"
+                prev_row = conn.execute("SELECT val FROM rag_fts_meta WHERE key=?", (meta_key,)).fetchone()
+                fts_cnt_row = conn.execute(f"SELECT COUNT(*) FROM {fts_table}").fetchone()
+                fts_cnt = int(fts_cnt_row[0] or 0) if fts_cnt_row else 0
+                if prev_row and str(prev_row[0] or "") == sig and fts_cnt == len(chunks):
+                    _LAST_CORPUS_SIGNATURES[mem_key] = sig
+                    _LAST_INDEX_SIGNATURE = (str(db_path), sig)
+                    return True
+                import knowledge_index
+
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(f"DELETE FROM {fts_table}")
+                    conn.executemany(
+                        f"INSERT INTO {fts_table}(chunk_idx, source, heading, body) "
+                        "VALUES (?, ?, ?, ?)",
+                        [
+                            (
+                                idx,
+                                str(c.get("source") or ""),
+                                knowledge_index.fold_text(str(c.get("heading") or ""), include_cjk_bigrams=True),
+                                knowledge_index.fold_text(str(c.get("text") or ""), include_cjk_bigrams=True),
+                            )
+                            for idx, c in enumerate(chunks)
+                        ],
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO rag_fts_meta(key, val) VALUES (?, ?)",
+                        (meta_key, sig),
+                    )
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    raise
+                _LAST_CORPUS_SIGNATURES[mem_key] = sig
+                _LAST_INDEX_SIGNATURE = (str(db_path), sig)
+                return True
+            finally:
+                conn.close()
+        except Exception:
+            return False
 
 
 def _char_trigrams(text: str) -> set[str]:
@@ -904,6 +934,7 @@ def query_hybrid_rag(
     chunks: list[dict],
     stop_words: set[str] | None = None,
     min_score: float = 1.0,
+    corpus_key: str = "default",
 ) -> list[tuple[float, dict]]:
     """Run hybrid SQLite FTS5 BM25 + semantic token/n-gram similarity + IDF ranking over chunks."""
     import math
@@ -936,30 +967,36 @@ def query_hybrid_rag(
     if not q_words:
         return []
 
-    # 1. Synchronize and query SQLite FTS5 BM25 keyed by chunk index (rowid - 1)
+    # 1. Synchronize and query corpus-local SQLite FTS5 BM25 keyed by chunk_idx
+    ckey = str(corpus_key or "default").strip() or "default"
+    fts_table = _fts_table_for_corpus(ckey)
     fts_scores: dict[int, float] = {}
-    if q_words and sync_fts5_chunks(chunks):
-        db_path = _rag_db_path()
-        try:
-            conn = sqlite3.connect(str(db_path), timeout=5.0)
-            try:
-                conn.execute("PRAGMA busy_timeout=5000")
-                fts_query = knowledge_index.build_fts5_match(q_words[:10], operator="OR")
-                if fts_query:
-                    rows = conn.execute(
-                        "SELECT rowid, bm25(rag_fts, 1.8, 2.5, 1.0) AS rank "
-                        "FROM rag_fts WHERE rag_fts MATCH ? ORDER BY rank LIMIT 60",
-                        (fts_query,),
-                    ).fetchall()
-                    for rid, rank in rows:
-                        idx = int(rid) - 1
-                        sc = max(0.5, -float(rank or 0.0) * 2.2)
-                        if idx not in fts_scores or sc > fts_scores[idx]:
-                            fts_scores[idx] = sc
-            finally:
-                conn.close()
-        except Exception:
-            pass
+    if q_words:
+        with _FTS_LOCK:
+            if sync_fts5_chunks(chunks, corpus_key=ckey):
+                db_path = _rag_db_path()
+                try:
+                    conn = sqlite3.connect(str(db_path), timeout=5.0)
+                    try:
+                        conn.execute("PRAGMA busy_timeout=5000")
+                        fts_query = knowledge_index.build_fts5_match(q_words[:10], operator="OR")
+                        if fts_query:
+                            rows = conn.execute(
+                                f"SELECT chunk_idx, bm25({fts_table}, 0.0, 1.8, 2.5, 1.0) AS rank "
+                                f"FROM {fts_table} WHERE {fts_table} MATCH ? "
+                                "ORDER BY rank LIMIT 60",
+                                (fts_query,),
+                            ).fetchall()
+                            for raw_idx, rank in rows:
+                                idx = int(raw_idx)
+                                if 0 <= idx < len(chunks):
+                                    sc = max(0.5, -float(rank or 0.0) * 2.2)
+                                    if idx not in fts_scores or sc > fts_scores[idx]:
+                                        fts_scores[idx] = sc
+                    finally:
+                        conn.close()
+                except Exception:
+                    pass
 
     # 2. Compute IDF + semantic character trigram / subword similarity
     n_chunks = max(1, len(chunks))

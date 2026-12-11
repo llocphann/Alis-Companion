@@ -24,6 +24,16 @@ _CORE_MTIME_FILES = (
     "companion_daemon.py",
     "local_mind.py",
     "agent_runtime.py",
+    "context_policy.py",
+    "thinking_router.py",
+    "prompt_assembler.py",
+    "permission_store.py",
+    "run_store.py",
+    "knowledge_index.py",
+    "mcp_transport.py",
+    "agent_tool_schemas.py",
+    "domain_rag.py",
+    "skill_store.py",
     "lmstudio_watchdog.py",
     "a2ui_actions.py",
     "a2ui_builder.py",
@@ -49,6 +59,11 @@ _CORE_MTIME_FILES = (
     "wardrobe_catalog.py",
     "process_scope.py",
     "viet_text.py",
+    "agent_intent.py",
+    "agent_clarification.py",
+    "agent_swarm_orchestrator.py",
+    "agent_turn_handlers.py",
+    "user_profile_store.py",
 )
 
 
@@ -116,9 +131,13 @@ def _is_non_keepalive_request(parsed: dict) -> bool:
     if action == "ambient_commentary":
         return True
     op = str(parsed.get("op") or "").strip().lower()
-    if action == "scheduler_action" and op == "poll_due":
+    if action == "scheduler_action" and op in ("poll_due", "list"):
         return True
-    if action == "agent_rules" and op in ("startup_grace", "evaluate"):
+    if action == "agent_rules" and op in ("startup_grace", "evaluate", "list"):
+        return True
+    if action == "gamification_action" and op == "status":
+        return True
+    if action == "voice_action" and op == "status":
         return True
     return False
 
@@ -258,43 +277,74 @@ def main(argv: list[str] | None = None) -> int:
         prev_term = None
         prev_int = None
 
+    sent_request = False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(240.0)
             s.connect(str(sock_path))
             s.sendall(wire)
-            reader = s.makefile("r", encoding="utf-8", errors="replace")
-            for line in reader:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                msg = json.loads(stripped)
-                if not isinstance(msg, dict):
-                    continue
-                mtype = msg.get("type")
-                if mtype == "stderr":
-                    sys.stderr.write(str(msg.get("line") or ""))
-                    sys.stderr.flush()
-                elif mtype == "stdout":
-                    sys.stdout.write(str(msg.get("line") or ""))
-                    sys.stdout.flush()
-                elif mtype == "result" and isinstance(msg.get("payload"), dict):
-                    payload = msg["payload"]
-                    err_code = str(((payload.get("error") or {}).get("code") or ""))
-                    if err_code == "daemon_version_mismatch":
-                        return _fallback()
-                    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-                    sys.stdout.flush()
-                    return 0
-                elif "ok" in msg:
-                    err_code = str(((msg.get("error") or {}).get("code") or ""))
-                    if err_code == "daemon_version_mismatch":
-                        return _fallback()
-                    sys.stdout.write(json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
-                    sys.stdout.flush()
-                    return 0
-    except OSError:
+            sent_request = True
+            with s.makefile("r", encoding="utf-8", errors="replace") as reader:
+                for line in reader:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        msg = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    mtype = msg.get("type")
+                    if mtype == "stderr":
+                        sys.stderr.write(str(msg.get("line") or ""))
+                        sys.stderr.flush()
+                    elif mtype == "stdout":
+                        sys.stdout.write(str(msg.get("line") or ""))
+                        sys.stdout.flush()
+                    elif mtype == "result" and isinstance(msg.get("payload"), dict):
+                        payload = msg["payload"]
+                        err_code = str(((payload.get("error") or {}).get("code") or ""))
+                        if err_code == "daemon_version_mismatch":
+                            return _fallback()
+                        sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+                        sys.stdout.flush()
+                        return 0
+                    elif "ok" in msg:
+                        err_code = str(((msg.get("error") or {}).get("code") or ""))
+                        if err_code == "daemon_version_mismatch":
+                            return _fallback()
+                        sys.stdout.write(json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
+                        sys.stdout.flush()
+                        return 0
+    except (ConnectionRefusedError, FileNotFoundError):
         return _fallback()
+    except TimeoutError:
+        if not sent_request:
+            return _fallback()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cs:
+                cs.settimeout(0.5)
+                cs.connect(str(sock_path))
+                cancel_wire = json.dumps({"daemonOp": "cancel_request", "requestId": req_id, "reason": "client_timeout"}) + "\n"
+                cs.sendall(cancel_wire.encode("utf-8"))
+        except Exception:
+            pass
+        sys.stdout.write(json.dumps({
+            "ok": False,
+            "error": {"code": "daemon_timeout", "message": "Companion daemon request timed out"},
+        }, ensure_ascii=False, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        return 0
+    except OSError:
+        if not sent_request:
+            return _fallback()
+        sys.stdout.write(json.dumps({
+            "ok": False,
+            "error": {"code": "daemon_eof", "message": "Companion daemon disconnected after request dispatch"},
+        }, ensure_ascii=False, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        return 0
     finally:
         try:
             if prev_term is not None:
@@ -303,6 +353,13 @@ def main(argv: list[str] | None = None) -> int:
                 signal.signal(signal.SIGINT, prev_int)
         except Exception:
             pass
+    if sent_request:
+        sys.stdout.write(json.dumps({
+            "ok": False,
+            "error": {"code": "daemon_eof", "message": "Companion daemon closed connection before returning a final result"},
+        }, ensure_ascii=False, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        return 0
     return _fallback()
 
 

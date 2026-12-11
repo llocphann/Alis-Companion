@@ -145,7 +145,7 @@ Item {
     onCharacterChanged: resetCharacter()
     onHostContextChanged: if (!_syncingContext) step()
     onDirectorStateChanged: if (!_syncingContext) step()
-    onQuietSettledChanged: if (active) step()
+    onQuietSettledChanged: if (active) Qt.callLater(() => { if (active) step() })
     onUserIdleChanged: if (active) step()
     Timer {
         id: tick

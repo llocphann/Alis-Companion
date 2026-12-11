@@ -317,6 +317,91 @@ def _assert_tts_stream_player_cleanup(tmp_dir: Path) -> None:
     assert stream_res.returncode == 0, f"tts_stream_player failed: rc={stream_res.returncode} err={stream_res.stderr}"
     assert not manifest_file.exists() and not chunk_wav.exists(), "tts_stream_player must unlink temp manifest & wav"
 
+    # SIGTERM mid-synthesis must reap active background synth child processes without orphans
+    import signal, time
+    sig_dir = tmp_dir / "sigterm_case"
+    sig_dir.mkdir(parents=True, exist_ok=True)
+    child_pid_file = sig_dir / "synth_child.pid"
+    fake_edge = sig_dir / "fake-edge-tts"
+    fake_edge.write_text(f"#!/usr/bin/env bash\necho $$ > '{child_pid_file}'\nsleep 30\n", encoding="utf-8")
+    fake_edge.chmod(0o755)
+    fake_play = sig_dir / "fake-play"
+    fake_play.write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
+    fake_play.chmod(0o755)
+    first_wav2 = sig_dir / "first.wav"
+    first_wav2.write_bytes(desktop_control._EMPTY_WAV_HEADER)
+    sig_manifest = sig_dir / "manifest.json"
+    sig_manifest.write_text(
+        json.dumps(
+            {
+                "firstAudioPath": str(first_wav2),
+                "remainingChunks": ["Background synthesis sentence to cancel on SIGTERM."],
+                "chunkDir": str(sig_dir),
+                "playBin": str(fake_play),
+                "edgeCli": str(fake_edge),
+                "ffmpegBin": "",
+                "ffplayBin": "",
+                "mpvBin": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    stub_dir = sig_dir / "stubs"
+    stub_dir.mkdir(exist_ok=True)
+    (stub_dir / "edge_tts.py").write_text("raise ImportError('force cli child for test')\n", encoding="utf-8")
+    sig_env = os.environ.copy()
+    sig_env["PYTHONPATH"] = str(stub_dir)
+    proc = subprocess.Popen(
+        [desktop_control.sys.executable, str(AQUA_DIR / "tts_stream_player.py"), str(sig_manifest)],
+        env=sig_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    child_pid = 0
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if child_pid_file.is_file() and child_pid_file.read_text(encoding="utf-8").strip():
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            break
+        time.sleep(0.05)
+    assert child_pid > 0, "fake edge-tts synth child did not start"
+    proc.send_signal(signal.SIGTERM)
+    rc = proc.wait(timeout=5.0)
+    assert rc == 0, f"expected clean exit 0 on SIGTERM, got {rc}"
+    time.sleep(0.15)
+    child_alive = True
+    try:
+        os.kill(child_pid, 0)
+    except ProcessLookupError:
+        child_alive = False
+    if child_alive:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except OSError:
+            pass
+    assert not child_alive, f"background synth child {child_pid} survived SIGTERM"
+
+    # SIGTERM arriving while main thread holds _CHILDREN_LOCK must never deadlock
+    lock_probe = sig_dir / "lock_probe.py"
+    lock_probe.write_text(
+        f"import os, signal, sys, threading, time\n"
+        f"sys.path.insert(0, {str(AQUA_DIR)!r})\n"
+        f"import tts_stream_player as t\n"
+        f"signal.signal(signal.SIGTERM, t._handle_signal)\n"
+        f"threading.Thread(target=lambda: (time.sleep(0.08), os.kill(os.getpid(), signal.SIGTERM)), daemon=True).start()\n"
+        f"with t._CHILDREN_LOCK:\n"
+        f"    time.sleep(0.5)\n",
+        encoding="utf-8",
+    )
+    lock_res = subprocess.run(
+        [desktop_control.sys.executable, str(lock_probe)],
+        capture_output=True,
+        text=True,
+        timeout=3.0,
+        check=False,
+    )
+    assert lock_res.returncode == 0, f"signal-lock probe failed/deadlocked: rc={lock_res.returncode} err={lock_res.stderr}"
+
 
 with tempfile.TemporaryDirectory(prefix="alis-companion-tts-") as tmp:
     tmp_dir = Path(tmp)

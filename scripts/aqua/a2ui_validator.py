@@ -333,15 +333,15 @@ def _validate_function_call(
             return None, "empty_copy_text"
         return {"call": "copyText", "args": {"text": txt}}, ""
 
-    if call_name == "openFile":
+    if call_name in ("openFile", "revealFile"):
         raw_fp = raw_args.get("path")
         fp_ptr = _extract_pointer(raw_fp)
         if fp_ptr:
-            return {"call": "openFile", "args": {"path": {"path": fp_ptr}}}, ""
+            return {"call": call_name, "args": {"path": {"path": fp_ptr}}}, ""
         fpath = _clean_str(raw_fp, 1024).strip()
         if not _is_safe_file_path(fpath):
             return None, "invalid_file_path"
-        return {"call": "openFile", "args": {"path": fpath}}, ""
+        return {"call": call_name, "args": {"path": fpath}}, ""
 
     return None, "unknown_function_call"
 

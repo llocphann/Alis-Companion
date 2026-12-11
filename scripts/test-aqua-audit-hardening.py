@@ -676,6 +676,26 @@ console.log('JS_A2UI_EDGE_PASS');
         self.assertFalse(res.get("isError"))
         self.assertEqual((res.get("structured") or {}).get("prNumber"), 0)
 
+    def test_pocket_and_chat_attach_route_to_alis_files_picker(self) -> None:
+        pocket_pane = (ROOT / "modules" / "abyss" / "companion" / "AquaPocketPane.qml").read_text(encoding="utf-8")
+        self.assertIn("function openPicker()", pocket_pane)
+        self.assertIn("AlisIntergration.alisFilesEnabled", pocket_pane)
+        self.assertIn("af.openFilePicker(", pocket_pane)
+        self.assertIn("encodeURIComponent(seg)", pocket_pane)
+        self.assertIn("AquaPocket.addFilesBatched(", pocket_pane)
+        self.assertIn("picker.open()", pocket_pane)
+        self.assertIn("onClicked: root.openPicker()", pocket_pane)
+
+        aqua_mind = (ROOT / "services" / "AquaMind.qml").read_text(encoding="utf-8")
+        self.assertIn("AlisIntergration.alisFilesEnabled", aqua_mind)
+        self.assertIn("af.openFilePicker(", aqua_mind)
+
+        alis_output = (ROOT / "AlisOutput.qml").read_text(encoding="utf-8")
+        self.assertIn("readonly property bool _alisFilesPortalOpen: Boolean(AlisIntergration?.alisFiles?.portalActive)", alis_output)
+        self.assertIn("&& !root._alisFilesPortalOpen", alis_output)
+        occluded_block = alis_output.split("readonly property bool companionOccluded:", 1)[1].split("readonly property bool companionPermission:", 1)[0]
+        self.assertNotIn("_alisFilesPortalOpen", occluded_block)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

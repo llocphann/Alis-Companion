@@ -2,7 +2,7 @@
 name: graphify
 description: "Use for any question about a codebase, its architecture, file relationships, or project content — especially when graphify-out/ exists, where the question should be treated as a graphify query first. Turns any input (code, docs, papers, images, videos) into a persistent knowledge graph with god nodes, community detection, and query/path/explain tools."
 category: development
-version: 0.9.97
+version: 0.9.129
 triggers: ["/graphify", "graphify", "knowledge graph", "god nodes", "graphify-out"]
 ---
 

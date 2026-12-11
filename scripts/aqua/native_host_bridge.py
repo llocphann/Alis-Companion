@@ -1353,25 +1353,31 @@ def mpris_media_control(action: str = "play-pause", timeout: float = 2.5) -> tup
         gdbus = shutil.which("gdbus")
         called = False
         if busctl:
-            proc = subprocess.run(
-                [busctl, "--user", "call", chosen, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", method],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            called = proc.returncode == 0
+            try:
+                proc = subprocess.run(
+                    [busctl, "--user", "call", chosen, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", method],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                called = proc.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                called = False
         elif gdbus:
-            proc = subprocess.run(
-                [gdbus, "call", "--session", "--dest", chosen, "--object-path", "/org/mpris/MediaPlayer2", "--method", f"org.mpris.MediaPlayer2.Player.{method}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            called = proc.returncode == 0
+            try:
+                proc = subprocess.run(
+                    [gdbus, "call", "--session", "--dest", chosen, "--object-path", "/org/mpris/MediaPlayer2", "--method", f"org.mpris.MediaPlayer2.Player.{method}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                called = proc.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                called = False
         if not called:
             return False, f"Failed to send MPRIS '{method}' to {chosen_meta['player']}.", chosen_meta
         chosen_meta = _read_mpris_status(chosen, timeout=timeout)

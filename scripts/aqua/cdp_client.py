@@ -7,6 +7,7 @@ Playwright/Chrome DevTools browser automation without external Python packages.
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import itertools
@@ -42,6 +43,9 @@ def close_cdp_pool() -> None:
             sock.close()
         except Exception:
             pass
+
+
+atexit.register(close_cdp_pool)
 
 
 class CdpError(Exception):
@@ -221,13 +225,18 @@ def _recv_ws_frame(
     return fin, opcode, payload
 
 
+_MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
+
+
 def _recv_ws_message(
     sock: socket.socket,
     buf: bytearray,
     deadline: float | None = None,
     context: str = "CDP read",
+    max_message_bytes: int = _MAX_WS_MESSAGE_BYTES,
 ) -> tuple[int, bytes]:
     chunks: list[bytes] = []
+    total_bytes = 0
     msg_opcode = -1
     while True:
         _apply_deadline(sock, deadline, context)
@@ -242,10 +251,22 @@ def _recv_ws_message(
             continue
         if opcode in (0x1, 0x2):
             msg_opcode = opcode
+            total_bytes += len(payload)
+            if total_bytes > max_message_bytes:
+                raise CdpError(
+                    "cdp_message_too_large",
+                    f"Refusing CDP message exceeding {max_message_bytes} bytes.",
+                )
             chunks.append(payload)
             if fin:
                 return msg_opcode, b"".join(chunks)
         elif opcode == 0x0:  # Continuation
+            total_bytes += len(payload)
+            if total_bytes > max_message_bytes:
+                raise CdpError(
+                    "cdp_message_too_large",
+                    f"Refusing fragmented CDP message exceeding {max_message_bytes} bytes.",
+                )
             chunks.append(payload)
             if fin:
                 return (msg_opcode if msg_opcode != -1 else 0x1), b"".join(chunks)

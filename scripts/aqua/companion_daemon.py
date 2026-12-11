@@ -78,6 +78,10 @@ _TIER_A_MODULES = (
     "prompt_assembler",
     "permission_store",
     "run_store",
+    "agent_intent",
+    "agent_clarification",
+    "agent_swarm_orchestrator",
+    "agent_turn_handlers",
     "agent_runtime",
 )
 
@@ -92,12 +96,23 @@ _TIER_B_MODULES = (
     "agent_tool_schemas",
     "scheduler_store",
     "cdp_client",
+    "user_profile_store",
 )
 
 _CORE_MTIME_FILES = (
     "companion_daemon.py",
     "local_mind.py",
     "agent_runtime.py",
+    "context_policy.py",
+    "thinking_router.py",
+    "prompt_assembler.py",
+    "permission_store.py",
+    "run_store.py",
+    "knowledge_index.py",
+    "mcp_transport.py",
+    "agent_tool_schemas.py",
+    "domain_rag.py",
+    "skill_store.py",
     "lmstudio_watchdog.py",
     "a2ui_actions.py",
     "a2ui_builder.py",
@@ -123,6 +138,11 @@ _CORE_MTIME_FILES = (
     "wardrobe_catalog.py",
     "process_scope.py",
     "viet_text.py",
+    "agent_intent.py",
+    "agent_clarification.py",
+    "agent_swarm_orchestrator.py",
+    "agent_turn_handlers.py",
+    "user_profile_store.py",
 )
 _DAEMON_SCRIPT_PATH = str(Path(__file__).resolve())
 
@@ -455,9 +475,13 @@ def _is_non_keepalive_request(parsed: dict) -> bool:
     if action == "ambient_commentary":
         return True
     op = str(parsed.get("op") or "").strip().lower()
-    if action == "scheduler_action" and op == "poll_due":
+    if action == "scheduler_action" and op in ("poll_due", "list"):
         return True
-    if action == "agent_rules" and op in ("startup_grace", "evaluate"):
+    if action == "agent_rules" and op in ("startup_grace", "evaluate", "list"):
+        return True
+    if action == "gamification_action" and op == "status":
+        return True
+    if action == "voice_action" and op == "status":
         return True
     return False
 
@@ -504,7 +528,7 @@ def _serve_client(conn: socket.socket, sock_path: Path, prewarmed: list[str], to
         keepalive = not _is_non_keepalive_request(parsed)
         daemon_op = str(parsed.get("daemonOp") or "").strip().lower()
         if daemon_op:
-            if daemon_op not in ("shutdown",):
+            if daemon_op not in ("shutdown", "status", "ping"):
                 touch_fn()
             _send_obj(_handle_daemon_op(daemon_op, parsed, sock_path, prewarmed))
             return
@@ -800,6 +824,13 @@ def run_daemon(
                     raise
                 workers.append(t)
     finally:
+        with _ACTIVE_REQUESTS_LOCK:
+            active_cancel_evs = list(_ACTIVE_REQUESTS.values())
+        for cancel_ev in active_cancel_evs:
+            try:
+                cancel_ev.set()
+            except Exception:
+                pass
         for w in workers:
             if w.is_alive():
                 w.join(timeout=1.5)
@@ -980,37 +1011,53 @@ def _exchange_daemon_request(
     on_stderr: Callable[[str], None] | None,
     on_stdout: Callable[[str], None] | None,
 ) -> dict:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(timeout)
-        s.connect(str(target))
-        s.sendall(raw)
-        with s.makefile("r", encoding="utf-8", errors="replace") as reader:
-            for line in reader:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                msg = json.loads(stripped)
-                if not isinstance(msg, dict):
-                    continue
-                mtype = msg.get("type")
-                if mtype == "stderr":
-                    err_line = str(msg.get("line") or "")
-                    if on_stderr is not None:
-                        on_stderr(err_line)
-                    else:
-                        sys.stderr.write(err_line)
-                        sys.stderr.flush()
-                elif mtype == "stdout":
-                    out_line = str(msg.get("line") or "")
-                    if on_stdout is not None:
-                        on_stdout(out_line)
-                    else:
-                        sys.stdout.write(out_line)
-                        sys.stdout.flush()
-                elif mtype == "result" and isinstance(msg.get("payload"), dict):
-                    return msg["payload"]
-                elif "ok" in msg:
-                    return msg
+    sent_request = False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(target))
+            s.sendall(raw)
+            sent_request = True
+            with s.makefile("r", encoding="utf-8", errors="replace") as reader:
+                for line in reader:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        msg = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    mtype = msg.get("type")
+                    if mtype == "stderr":
+                        err_line = str(msg.get("line") or "")
+                        if on_stderr is not None:
+                            on_stderr(err_line)
+                        else:
+                            sys.stderr.write(err_line)
+                            sys.stderr.flush()
+                    elif mtype == "stdout":
+                        out_line = str(msg.get("line") or "")
+                        if on_stdout is not None:
+                            on_stdout(out_line)
+                        else:
+                            sys.stdout.write(out_line)
+                            sys.stdout.flush()
+                    elif mtype == "result" and isinstance(msg.get("payload"), dict):
+                        return msg["payload"]
+                    elif "ok" in msg:
+                        return msg
+    except TimeoutError as exc:
+        if sent_request:
+            raise RuntimeError("daemon_timeout") from exc
+        raise
+    except (ConnectionRefusedError, FileNotFoundError):
+        raise
+    except OSError as exc:
+        if sent_request:
+            raise RuntimeError("daemon_eof") from exc
+        raise
     raise RuntimeError("daemon_eof")
 
 
@@ -1043,12 +1090,8 @@ def call_via_daemon(
                     continue
             return resp
         except RuntimeError as exc:
-            if str(exc) == "daemon_eof":
-                if auto_start and attempt == 0:
-                    shutdown_daemon(target, timeout=1.0)
-                    if ensure_daemon_running(target, host_root=host_arg):
-                        continue
-                raise RuntimeError("daemon_unavailable") from exc
+            if str(exc) in ("daemon_eof", "daemon_timeout"):
+                raise RuntimeError(str(exc)) from exc
             raise
         except (ConnectionRefusedError, FileNotFoundError):
             if auto_start and attempt == 0:
@@ -1056,9 +1099,6 @@ def call_via_daemon(
                     continue
             raise
         except OSError as exc:
-            if auto_start and attempt == 0:
-                if ensure_daemon_running(target, host_root=host_arg):
-                    continue
             raise RuntimeError("daemon_unavailable") from exc
     raise RuntimeError("daemon_unavailable")
 

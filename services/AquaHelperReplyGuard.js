@@ -182,7 +182,7 @@ function validResult(action, result) {
     if (action === "desktop_action") return result.op === "clipboard_paste_image"
         && typeof result.ok === "boolean" && path(result.path, true)
     if (action === "mcp_action") return ["list_servers", "add_server", "remove_server", "enable_server", "disable_server", "check_updates", "update_server", "list_tools", "call_tool", "list_resources", "read_resource", "list_prompts"].includes(result.op)
-    if (action === "skill_action") return ["list", "inspect", "view", "reference", "match", "run", "create", "patch", "learn", "write_reference", "feedback", "reflections", "enable", "disable", "delete"].includes(result.op)
+    if (action === "skill_action") return ["list", "inspect", "view", "reference", "match", "run", "create", "patch", "learn", "write_reference", "feedback", "reflections", "list_proposals", "propose_from_reflections", "approve_proposal", "dismiss_proposal", "enable", "disable", "delete"].includes(result.op)
     if (action === "swarm_action") return ["get", "run", "post", "add_member", "remove_member", "stop", "clear"].includes(result.op)
         && object(result.swarm) && Array.isArray(result.swarm.members) && Array.isArray(result.swarm.board) && object(result.swarm.graph)
     if (action === "chat_threads") return ["list", "create_thread", "select_thread", "rename_thread", "pin_thread", "move_thread", "delete_thread", "clear_thread", "duplicate_thread", "search_threads", "create_project", "rename_project", "pin_project", "toggle_project_collapsed", "move_project", "delete_project"].includes(result.op)
@@ -242,13 +242,17 @@ function validResult(action, result) {
         && integer(result.state.totalXp, 0, Number.MAX_SAFE_INTEGER)
         && integer(result.state.level, 1, 999)
         && integer(result.state.pearls, 0, Number.MAX_SAFE_INTEGER)
+    if (action === "profile_action") return ["status", "refresh_candidates", "confirm", "reject", "save", "delete", "reset"].includes(result.op)
+        && object(result.profile)
+        && Array.isArray(result.profile.confirmed)
+        && Array.isArray(result.profile.pending)
     return false
 }
 
 function invalid() { return {ok:false, malformed:true, error:{message:invalidMessage}} }
 
 function parse(action, raw, exitCode) {
-    if (typeof raw !== "string" || raw.length > (["memory_list", "agent_file_op", "file_receipt_rollback", "read_spill", "context_enqueue", "context_drain", "primary_selection_get", "export_finetune", "pocket_save_item", "agent_turn", "a2ui_action", "scheduler_action", "rag_action", "mcp_action", "skill_action", "swarm_action", "agent_status", "chat_threads", "history", "history_append", "history_append_cancelled", "history_clear", "gamification_action"].includes(action) ? 786432 : 32768) || exitCode !== 0) return invalid()
+    if (typeof raw !== "string" || raw.length > (["memory_list", "agent_file_op", "file_receipt_rollback", "read_spill", "context_enqueue", "context_drain", "primary_selection_get", "export_finetune", "pocket_save_item", "agent_turn", "a2ui_action", "scheduler_action", "rag_action", "mcp_action", "skill_action", "profile_action", "swarm_action", "agent_status", "chat_threads", "history", "history_append", "history_append_cancelled", "history_clear", "gamification_action"].includes(action) ? 786432 : 32768) || exitCode !== 0) return invalid()
     const cleaned = raw.indexOf("__AQUA_") !== -1
         ? raw.split("\n").filter(ln => !ln.startsWith("__AQUA_CURSOR__:") && !ln.startsWith("__AQUA_STEP__:") && !ln.startsWith("__AQUA_SWARM__:") && !ln.startsWith("__AQUA_PROGRESS__:")).join("\n")
         : raw
@@ -256,7 +260,7 @@ function parse(action, raw, exitCode) {
     try { envelope = JSON.parse(cleaned) } catch (e) { return invalid() }
     if (!object(envelope) || typeof envelope.ok !== "boolean") return invalid()
     if (envelope.ok === false) {
-        if (!object(envelope.error) || !string(envelope.error.message, 160, false)) return invalid()
+        if (!object(envelope.error) || !string(envelope.error.message, 400, false)) return invalid()
         return {ok:false, error:envelope.error}
     }
     return validResult(action, envelope.result) ? {ok:true, result:envelope.result} : invalid()

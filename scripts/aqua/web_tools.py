@@ -487,8 +487,16 @@ def validate_external_url(url: str, allow_local: bool = False, *, allow_loopback
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
+    allow_local_loopback: bool = False
+
     def connect(self):
         bare_host = str(self.host or "").strip("[]")
+        low_host = bare_host.lower()
+        if self.allow_local_loopback and low_host in ("127.0.0.1", "localhost", "::1"):
+            self.sock = socket.create_connection((bare_host, int(self.port or 80)), self.timeout, self.source_address)
+            if getattr(self, "_tunnel_host", None):
+                self._tunnel()
+            return
         ok, reason, ips = _resolve_and_validate_host(bare_host, int(self.port or 80), allow_local=False)
         if not ok or not ips:
             raise WebToolError("ssrf_blocked", f"Blocked connection to unsafe target ({reason}): {self.host}")
@@ -506,9 +514,33 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         raise WebToolError("ssrf_blocked", f"Failed to connect to validated IPs for {self.host}")
 
 
+class _PinnedLocalHTTPConnection(_PinnedHTTPConnection):
+    allow_local_loopback: bool = True
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    allow_local_loopback: bool = False
+
     def connect(self):
         bare_host = str(self.host or "").strip("[]")
+        low_host = bare_host.lower()
+        if self.allow_local_loopback and low_host in ("127.0.0.1", "localhost", "::1"):
+            raw_sock = socket.create_connection((bare_host, int(self.port or 443)), self.timeout, self.source_address)
+            try:
+                if getattr(self, "_tunnel_host", None):
+                    self.sock = raw_sock
+                    self._tunnel()
+                    server_hostname = self._tunnel_host
+                else:
+                    server_hostname = bare_host
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+                return
+            except OSError:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+                raise
         ok, reason, ips = _resolve_and_validate_host(bare_host, int(self.port or 443), allow_local=False)
         if not ok or not ips:
             raise WebToolError("ssrf_blocked", f"Blocked TLS connection to unsafe target ({reason}): {self.host}")
@@ -537,14 +569,26 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         raise WebToolError("ssrf_blocked", f"Failed to connect to validated TLS IPs for {self.host}")
 
 
+class _PinnedLocalHTTPSConnection(_PinnedHTTPSConnection):
+    allow_local_loopback: bool = True
+
+
 class _PinnedSafeHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, allow_local: bool = False):
+        super().__init__()
+        self._conn_cls = _PinnedLocalHTTPConnection if allow_local else _PinnedHTTPConnection
+
     def http_open(self, req):
-        return self.do_open(_PinnedHTTPConnection, req)
+        return self.do_open(self._conn_cls, req)
 
 
 class _PinnedSafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, allow_local: bool = False):
+        super().__init__()
+        self._conn_cls = _PinnedLocalHTTPSConnection if allow_local else _PinnedHTTPSConnection
+
     def https_open(self, req):
-        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+        return self.do_open(self._conn_cls, req, context=self._context)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -569,13 +613,10 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def build_safe_opener(allow_local: bool = False) -> urllib.request.OpenerDirector:
     redirect_handler = _SafeRedirectHandler(allow_local=allow_local, max_hops=3)
-    if allow_local:
-        # Bypass system/VPN HTTP_PROXY for explicit localhost / loopback probes
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}), redirect_handler)
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
-        _PinnedSafeHTTPHandler(),
-        _PinnedSafeHTTPSHandler(),
+        _PinnedSafeHTTPHandler(allow_local=allow_local),
+        _PinnedSafeHTTPSHandler(allow_local=allow_local),
         redirect_handler,
     )
 
@@ -2014,11 +2055,33 @@ def _load_browser_dom_state() -> dict:
 
 
 def _save_browser_dom_state(state: dict) -> None:
+    import tempfile
+    tmp_path = None
+    fd = -1
+    fd_handed = False
     try:
         sf = _browser_dom_state_file()
-        sf.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")
+        fd, tmp_path = tempfile.mkstemp(prefix=".browser_dom_", suffix=".tmp", dir=str(sf.parent))
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd_handed = True
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, sf)
+        tmp_path = None
     except Exception:
-        pass
+        if fd >= 0 and not fd_handed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def capture_dom_snapshot(url_or_html: str = "", *, max_elements: int = 45) -> dict:

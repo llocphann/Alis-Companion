@@ -62,6 +62,7 @@ CANONICAL_DOMAINS: dict[str, dict] = {
             "arch", "archlinux", "pacman", "makepkg", "pkgbuild", "aur",
             "paru", "yay", "paccache", "pactree", "systemctl", "journalctl",
             "systemd", "mkinitcpio", "xdg-desktop-portal", "pipewire", "wireplumber",
+            "lm studio", "rocm", "gguf", "vram",
         ),
     },
 }
@@ -333,6 +334,17 @@ org.freedesktop.impl.portal.Secret=gnome-keyring;
 Common Wayland utilities on Arch: `grim` (screenshots), `slurp` (region selection), `wl-clipboard` (`wl-copy` / `wl-paste`), `wev` (Wayland event viewer).
 """,
         },
+        "local-llm-rocm-lmstudio": {
+            "title": "Arch Linux Local LLM, LM Studio Memory Guardrails & AMD ROCm/Vulkan",
+            "url": "https://wiki.archlinux.org/title/GPGPU",
+            "content": """# [Arch Wiki > GPGPU > Local LLM, LM Studio & Memory Guardrails]
+On Arch Linux systems running LM Studio or llama.cpp locally (especially unified-memory AMD APU/iGPU setups):
+- Estimate real model footprint before loading with `lms load <model> --estimate-only` (accounts for weights + `mmproj` vision projector + KV cache + context window).
+- LM Studio triggers an HTTP 400 guardrail (`Model loading was stopped due to insufficient system resources`) whenever estimated memory exceeds system RAM/guardrail thresholds (for example, a 35B UD-Q4_K_XL split GGUF ~38 GB on 29 GiB physical RAM estimates ~57 GB under medium guardrails).
+- Safe fit levers before adjusting guardrails: select a smaller quant (`Q3_K_M` / `IQ3_M`), reduce context length (`-c 4096` or `8192`), enable KV-cache quantization (`Q8_0` / `Q4_0`), or drop unused vision `mmproj` if text-only.
+- Prefer GPU offload via Vulkan or ROCm (`ROCR_VISIBLE_DEVICES`, `HSA_OVERRIDE_GFX_VERSION`) only within unified GTT/VRAM bounds so the desktop compositor stays responsive.
+""",
+        },
     },
 }
 
@@ -464,14 +476,21 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=str(path.parent))
     tmp = Path(tmp_name)
+    fd_handed = False
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
+            fd_handed = True
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
     except OSError:
+        if not fd_handed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
 
 
@@ -480,14 +499,21 @@ def _atomic_write_text(path: Path, text: str) -> None:
     payload = str(text or "").encode("utf-8", errors="replace")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=str(path.parent))
     tmp = Path(tmp_name)
+    fd_handed = False
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
+            fd_handed = True
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
     except OSError:
+        if not fd_handed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
 
 
@@ -570,7 +596,14 @@ def sync_canonical_docs(
             default_body = info["content"].strip() + "\n"
             default_sha = _sha256_text(default_body)
 
-            if not local_file.is_file() or (force and not allow_network and not custom_sync_urls):
+            file_missing_or_empty = not local_file.is_file()
+            if not file_missing_or_empty:
+                try:
+                    file_missing_or_empty = local_file.stat().st_size == 0
+                except OSError:
+                    file_missing_or_empty = True
+            is_builtin_source = existing_entry.get("source") in ("", "builtin_seed", None)
+            if file_missing_or_empty or (force and is_builtin_source and (doc_key in docs_meta)):
                 _atomic_write_text(local_file, default_body)
                 docs_meta[doc_key] = {
                     "domain": domain,
@@ -587,18 +620,21 @@ def sync_canonical_docs(
                 seeded_count += 1
             elif doc_key not in docs_meta:
                 current_text = local_file.read_text(encoding="utf-8", errors="replace")
+                cur_sha = _sha256_text(current_text)
                 docs_meta[doc_key] = {
                     "domain": domain,
                     "slug": slug,
                     "title": info["title"],
                     "url": info["url"],
                     "localPath": str(local_file),
-                    "sha256": _sha256_text(current_text),
+                    "sha256": cur_sha,
                     "etag": "",
                     "lastModified": "",
                     "updatedAtMs": now_ms,
-                    "source": "builtin_seed",
+                    "source": "builtin_seed" if cur_sha == default_sha else "custom",
                 }
+            elif docs_meta[doc_key].get("localPath") != str(local_file):
+                docs_meta[doc_key]["localPath"] = str(local_file)
 
             override_url = (custom_sync_urls or {}).get(doc_key) or (custom_sync_urls or {}).get(domain)
             fetch_url = str(override_url or info["url"]).strip()
@@ -632,7 +668,7 @@ def sync_canonical_docs(
                         new_sha = _sha256_text(md_body)
                         new_etag = str(resp.headers.get("ETag") or "").strip()
                         new_last_mod = str(resp.headers.get("Last-Modified") or "").strip()
-                        if new_sha != entry.get("sha256") or force:
+                        if new_sha != entry.get("sha256") or force or not local_file.is_file():
                             _atomic_write_text(local_file, md_body)
                             updated_count += 1
                         else:
@@ -652,6 +688,7 @@ def sync_canonical_docs(
                 except urllib.error.HTTPError as exc:
                     if exc.code == 304:
                         not_modified_count += 1
+                        docs_meta[doc_key]["localPath"] = str(local_file)
                         docs_meta[doc_key]["checkedAtMs"] = now_ms
                     else:
                         errors.append(f"{doc_key}: HTTP {exc.code}")
@@ -1082,6 +1119,35 @@ def sync_personal_context(
     }
 
 
+def sync_all(
+    allow_network: bool = False,
+    force: bool = False,
+    explicit_vault: str = "",
+) -> dict:
+    """Refresh Stage 1 canonical docs, Stage 2 personal context, and Nexus vault FTS index."""
+    canon = sync_canonical_docs(allow_network=allow_network, force=force)
+    pers = sync_personal_context(force=force)
+    nexus_sync: dict = {}
+    migration: dict = {}
+    try:
+        import nexus_rag
+
+        vault_path = nexus_rag.resolve_nexus_vault_path(explicit_vault)
+        if vault_path is not None and vault_path.is_dir():
+            migration = nexus_rag.migrate_legacy_rag_to_nexus(explicit_vault)
+            nexus_sync = nexus_rag.sync_nexus_vault_index(explicit_vault, force=True)
+    except Exception:
+        pass
+    return {
+        "canonical": canon,
+        "personal": pers,
+        "nexus": nexus_sync,
+        "migration": migration,
+        "totalDocuments": int(canon.get("totalDocuments") or 0),
+        "nexusIndexed": bool(nexus_sync),
+    }
+
+
 def detect_domains(prompt: str) -> list[str]:
     """Detect whether a user prompt touches `niri`, `quickshell`, and/or `archlinux`."""
     raw = str(prompt or "").strip().lower()
@@ -1302,12 +1368,23 @@ def query_domain_rag(
         include_personal=True,
     )
 
-    scored_canonical = rag_store.query_hybrid_rag(prompt, canonical_pool, min_score=0.5)
+    dom_tag = ",".join(sorted(detected))
+    scored_canonical = rag_store.query_hybrid_rag(
+        prompt,
+        canonical_pool,
+        min_score=0.5,
+        corpus_key=f"domain_canonical:{dom_tag}",
+    )
     if not scored_canonical and canonical_pool:
         scored_canonical = [(1.0, ch) for ch in canonical_pool[:top_k_canonical]]
     selected_canonical = [item[1] for item in scored_canonical[: max(1, int(top_k_canonical))]]
 
-    scored_personal = rag_store.query_hybrid_rag(prompt, personal_pool, min_score=0.5)
+    scored_personal = rag_store.query_hybrid_rag(
+        prompt,
+        personal_pool,
+        min_score=0.5,
+        corpus_key=f"domain_personal:{dom_tag}",
+    )
     if not scored_personal and personal_pool:
         scored_personal = [(1.0, ch) for ch in personal_pool[:top_k_personal]]
     selected_personal = [item[1] for item in scored_personal[: max(1, int(top_k_personal))]]

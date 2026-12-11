@@ -213,9 +213,16 @@ def run_routine(
     for r in routines:
         rid = str(r.get("id") or "").lower()
         rname = str(r.get("name") or "").lower()
-        if rid == raw or rname == raw or (raw and (raw in rid or raw in rname)):
+        if rid == raw or rname == raw:
             matched = r
             break
+    if matched is None and raw:
+        for r in routines:
+            rid = str(r.get("id") or "").lower()
+            rname = str(r.get("name") or "").lower()
+            if raw in rid or raw in rname:
+                matched = r
+                break
     if matched is None:
         return {"ok": False, "error": f"Routine '{query_or_id}' not found", "available": [r.get("id") for r in routines]}
 
@@ -223,6 +230,7 @@ def run_routine(
     client_actions: list[dict] = []
     step_logs: list[str] = []
     blocked_steps: list[dict] = []
+    failed_steps: list[dict] = []
     for idx, step in enumerate(matched.get("steps") or [], start=1):
         if not isinstance(step, dict):
             continue
@@ -248,13 +256,17 @@ def run_routine(
                 blocked_steps.append({"step": idx, "kind": "desktop", "action": dc_act, "reason": reason})
                 step_logs.append(f"{idx}. desktop:{dc_act} (blocked:{reason})")
                 continue
-            res = desktop_mod.manage_desktop(
-                action=dc_act,
-                target=dc_tgt,
-                value=dc_val,
-            )
-            ok_flag = res.get("ok") if "ok" in res else (res.get("status") != "failed")
-            step_logs.append(f"{idx}. desktop:{dc_act} ({'ok' if ok_flag else 'err'})")
+            try:
+                res = desktop_mod.manage_desktop(
+                    action=dc_act,
+                    target=dc_tgt,
+                    value=dc_val,
+                )
+                ok_flag = res.get("ok") if "ok" in res else (res.get("status") != "failed")
+                step_logs.append(f"{idx}. desktop:{dc_act} ({'ok' if ok_flag else 'err'})")
+            except Exception as exc:
+                failed_steps.append({"step": idx, "kind": "desktop", "action": dc_act, "error": str(exc)})
+                step_logs.append(f"{idx}. desktop:{dc_act} (error:{exc})")
         elif kind == "alis_files" and files_mod is not None:
             af_act = str(step.get("action") or "list").strip()
             af_params = step.get("params") if isinstance(step.get("params"), dict) else {}
@@ -278,21 +290,32 @@ def run_routine(
                 blocked_steps.append({"step": idx, "kind": "alis_files", "action": af_act, "reason": reason})
                 step_logs.append(f"{idx}. alis_files:{af_act} (blocked:{reason})")
                 continue
-            res = files_mod.dispatch(af_act, af_params)
-            step_logs.append(f"{idx}. alis_files:{af_act} ({'ok' if res.get('ok') else 'err'})")
+            try:
+                res = files_mod.dispatch(af_act, af_params)
+                step_logs.append(f"{idx}. alis_files:{af_act} ({'ok' if res.get('ok') else 'err'})")
+            except Exception as exc:
+                failed_steps.append({"step": idx, "kind": "alis_files", "action": af_act, "error": str(exc)})
+                step_logs.append(f"{idx}. alis_files:{af_act} (error:{exc})")
     out = {
-        "ok": len(blocked_steps) == 0,
+        "ok": len(blocked_steps) == 0 and len(failed_steps) == 0,
         "zeroTokens": True,
         "routine": matched,
         "clientActions": client_actions,
         "steps": step_logs,
         "blockedSteps": blocked_steps,
+        "failedSteps": failed_steps,
         "summary": (
             f"Executed routine `{matched.get('name')}` ({len(step_logs)} step(s), 0 LLM tokens)."
-            if not blocked_steps
-            else f"Routine `{matched.get('name')}` blocked {len(blocked_steps)} step(s) due to permissions."
+            if (not blocked_steps and not failed_steps)
+            else (
+                f"Routine `{matched.get('name')}` blocked {len(blocked_steps)} step(s) due to permissions."
+                if blocked_steps
+                else f"Routine `{matched.get('name')}` encountered {len(failed_steps)} step error(s)."
+            )
         ),
     }
     if blocked_steps:
         out["error"] = f"permission_denied:{blocked_steps[0]['reason']}"
+    elif failed_steps:
+        out["error"] = f"step_failed:{failed_steps[0]['error']}"
     return out

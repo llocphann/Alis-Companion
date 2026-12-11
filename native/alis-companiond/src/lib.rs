@@ -640,7 +640,36 @@ impl Engine {
             }
             ScheduledAction::EndIntent => {
                 self.restore_intent();
-                if self.idle_paused
+                if let Some(restored) = self.scheduled
+                    && restored.at_ms <= now_ms
+                {
+                    match restored.action {
+                        ScheduledAction::Settle => {
+                            self.scheduled = None;
+                            if self.state.visibility == Visibility::Hidden {
+                                self.phase = Phase::Dormant;
+                            } else {
+                                self.phase = Phase::Settle;
+                                self.settle();
+                                self.schedule_idle(now_ms);
+                            }
+                        }
+                        ScheduledAction::BlinkOpen => {
+                            self.scheduled = None;
+                            if self.state.visibility == Visibility::Present {
+                                self.state.face.eye = 1.0;
+                            }
+                            self.schedule_idle(now_ms);
+                        }
+                        _ => {
+                            if self.idle_paused {
+                                self.scheduled = None;
+                            } else {
+                                self.schedule_idle(now_ms);
+                            }
+                        }
+                    }
+                } else if self.idle_paused
                     && matches!(
                         self.scheduled.map(|s| s.action),
                         Some(
@@ -651,9 +680,7 @@ impl Engine {
                     )
                 {
                     self.scheduled = None;
-                } else if self.scheduled.is_none()
-                    || self.scheduled.is_some_and(|s| s.at_ms <= now_ms)
-                {
+                } else if self.scheduled.is_none() {
                     self.schedule_idle(now_ms);
                 }
             }
@@ -1654,6 +1681,57 @@ mod tests {
         assert!(
             intent_engine.next_deadline_ms().is_some(),
             "idle ticks must resume when EndIntent expires after idle_pause(false)"
+        );
+    }
+
+    #[test]
+    fn end_intent_executes_overdue_settle_and_blink_open_immediately() {
+        // Case 1: Click reaction (Settle at +650ms) interrupted by longer Intent (ttl 1500ms).
+        let mut engine = Engine::new(42);
+        engine
+            .apply_line(br#"{"v":1,"seq":1,"type":"event","event":"show"}"#, 0)
+            .unwrap();
+        let clicked = engine
+            .apply_line(br#"{"v":1,"seq":2,"type":"event","event":"click"}"#, 100)
+            .unwrap();
+        assert!(clicked.state.body.squash > 0.5);
+        engine
+            .apply_line(
+                br#"{"v":1,"seq":3,"type":"intent","expression":"thinking","intensity":0.5,"ttl_ms":1500}"#,
+                200,
+            )
+            .unwrap();
+        let ended = engine.tick(1700).expect("EndIntent tick at 1700ms");
+        assert_eq!(ended.state.body.squash, 0.0, "overdue Settle must clear squash");
+        assert_eq!(ended.state.pulse, 0.0, "overdue Settle must clear pulse");
+        assert_eq!(ended.state.mood, Mood::Calm);
+
+        // Case 2: Mid-blink (BlinkOpen at +120ms) interrupted by longer Intent (ttl 1000ms).
+        let mut blink_engine = Engine::new(3);
+        blink_engine
+            .apply_line(br#"{"v":1,"seq":1,"type":"event","event":"show"}"#, 0)
+            .unwrap();
+        let mut t = 0;
+        let mut closed = false;
+        for _ in 0..40 {
+            t = blink_engine.next_deadline_ms().unwrap();
+            let msg = blink_engine.tick(t).unwrap();
+            if msg.state.face.eye < 0.5 {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "expected blink close tick");
+        blink_engine
+            .apply_line(
+                br#"{"v":1,"seq":2,"type":"intent","expression":"happy","intensity":0.7,"ttl_ms":1000}"#,
+                t + 10,
+            )
+            .unwrap();
+        let after_intent = blink_engine.tick(t + 1010).expect("EndIntent tick after blink");
+        assert_eq!(
+            after_intent.state.face.eye, 1.0,
+            "overdue BlinkOpen must reopen eyes immediately on EndIntent"
         );
     }
 }

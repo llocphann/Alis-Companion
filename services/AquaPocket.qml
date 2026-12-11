@@ -30,6 +30,7 @@ Singleton {
         root._live = false
         deadline.stop()
         workerFlushTimer.stop()
+        drainingResetTimer.stop()
         if (worker.running) {
             root.draining = true
             worker.running = false
@@ -49,8 +50,9 @@ Singleton {
     }
     function close(): void {opened=false}
     function revoke(): void {
-        epoch++;pending=null;busy=false;opened=false;items=[];_queuedAddBatches=[];notice="";deadline.stop()
-        if (worker.running) {draining=true;worker.running=false}
+        epoch++;pending=null;busy=false;opened=false;items=[];_queuedAddBatches=[];notice="";deadline.stop();workerFlushTimer.stop()
+        if (worker.running) {draining=true;drainingResetTimer.restart();worker.running=false}
+        else {draining=false;drainingResetTimer.stop()}
     }
     onPermittedChanged: if (!permitted) revoke()
     function dispatch(action, extra): bool {
@@ -118,9 +120,15 @@ Singleton {
         if (job.action==="add" && _queuedAddBatches.length > 0) {
             const nextBatch = _queuedAddBatches.shift()
             _queuedAddBatches = _queuedAddBatches.slice()
-            if (addFiles(nextBatch, _queuedAddSource, false))
-                return
-            _queuedAddBatches = []
+            const nextSource = _queuedAddSource
+            const expectedEpoch = root.epoch
+            Qt.callLater(() => {
+                if (!root._live || !root.permitted || root.epoch !== expectedEpoch)
+                    return
+                if (!root.addFiles(nextBatch, nextSource, false))
+                    root._queuedAddBatches = []
+            })
+            return
         }
         notice=job.action==="add" ? "References saved. File contents stay private."
             : job.action==="remove" || job.action==="clear" ? "References removed. Original files are unchanged." : ""
@@ -131,7 +139,19 @@ Singleton {
             root.epoch++;root.pending=null;root.busy=false
             root._queuedAddBatches=[]
             root.notice="Pocket timed out. Reopen Pocket to refresh saved references."
-            if (worker.running) {root.draining=true;worker.running=false}
+            if (worker.running) {root.draining=true;drainingResetTimer.restart();worker.running=false}
+        }
+    }
+    Timer {
+        id: drainingResetTimer
+        interval: 1500
+        repeat: false
+        onTriggered: {
+            if (!root.draining)
+                return
+            if (worker.running)
+                worker.running = false
+            root.draining = false
         }
     }
     Timer {
@@ -174,6 +194,7 @@ Singleton {
         }
         onRunningChanged: if (root._live && !running && !startObserved && root.pending) root.completed("", -1, root.pending.epoch)
         onExited: (code, status) => {
+            drainingResetTimer.stop()
             if (!root._live || root.draining) {
                 root.draining = false
                 worker._finalized = true

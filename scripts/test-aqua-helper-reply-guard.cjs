@@ -39,7 +39,8 @@ assert.equal(error.ok, false);
 assert.equal(error.malformed, undefined);
 assert.equal(error.error.code, "integration_unavailable");
 assert.equal(error.error.message, "Obsidian integration is unavailable.");
-assert.equal(guard.parse("context", JSON.stringify({ok:false,error:{message:"x".repeat(161)}}), 0).malformed, true);
+assert.equal(guard.parse("context", JSON.stringify({ok:false,error:{message:"x".repeat(400)}}), 0).malformed, undefined);
+assert.equal(guard.parse("context", JSON.stringify({ok:false,error:{message:"x".repeat(401)}}), 0).malformed, true);
 
 const history = reply("history", {messages:[row],hasMore:false});
 assert.equal(history.ok, true);

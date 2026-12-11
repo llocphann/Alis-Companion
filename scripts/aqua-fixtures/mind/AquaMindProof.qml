@@ -776,9 +776,9 @@ Window {
                 const mcpOpenCul=root.named(settings,"aquaMcpOpen-computer-use-linux")
                 check(mcpSection.visible && !skillsSection.visible
                     && !!mcpCardCul && !!mcpCardPw && !!mcpCardCdt && !!mcpCardDc && !!mcpCardSys
-                    && !!mcpVerTextCul && mcpVerTextCul.text==="v1.2.0 → v1.3.0"
+                    && !!mcpVerTextCul && mcpVerTextCul.text==="v0.7.60 → v0.7.64"
                     && !!mcpUpdateCul && mcpUpdateCul.visible
-                    && !!mcpVerTextPw && mcpVerTextPw.text==="v0.0.28 → v0.0.31"
+                    && !!mcpVerTextPw && mcpVerTextPw.text==="v0.0.80 → v0.0.86"
                     && !!mcpUpdatePw && mcpUpdatePw.visible
                     && !!mcpToggleCul && !!mcpOpenCul,
                     "MCP sub-tab did not render Eyes & Hands MCP cards, version badge, or Update button")
@@ -793,17 +793,17 @@ Window {
                 const mcpUpdateCulAfter=root.named(settings,"aquaMcpUpdate-computer-use-linux")
                 const mcpVerTextPwAfter=root.named(settings,"aquaMcpVersionText-playwright-mcp")
                 const mcpUpdatePwAfter=root.named(settings,"aquaMcpUpdate-playwright-mcp")
-                check(!!mcpVerTextCulAfter && mcpVerTextCulAfter.text==="v1.3.0" && !!mcpUpdateCulAfter && !mcpUpdateCulAfter.visible
-                    && !!mcpVerTextPwAfter && mcpVerTextPwAfter.text==="v0.0.31" && !!mcpUpdatePwAfter && !mcpUpdatePwAfter.visible,
+                check(!!mcpVerTextCulAfter && mcpVerTextCulAfter.text==="v0.7.64" && !!mcpUpdateCulAfter && !mcpUpdateCulAfter.visible
+                    && !!mcpVerTextPwAfter && mcpVerTextPwAfter.text==="v0.0.86" && !!mcpUpdatePwAfter && !mcpUpdatePwAfter.visible,
                     "rapid consecutive MCP server updates did not update both version badges or hide both Update buttons")
                 AquaMind.updateMcpServer("computer-use-linux")
                 AquaMind.updateMcpServer("playwright-mcp")
                 const mergedStaleMcp=AquaMind._mergeMcpServerVersions([
-                    {name:"computer-use-linux",version:"1.2.0",latestVersion:"1.3.0",hasUpdate:true,enabled:true},
-                    {name:"playwright-mcp",version:"0.0.28",latestVersion:"0.0.31",hasUpdate:true,enabled:true}
+                    {name:"computer-use-linux",version:"0.7.60",latestVersion:"0.7.64",hasUpdate:true,enabled:true},
+                    {name:"playwright-mcp",version:"0.0.80",latestVersion:"0.0.86",hasUpdate:true,enabled:true}
                 ])
-                check(mergedStaleMcp[0].version==="1.3.0" && mergedStaleMcp[0].hasUpdate===false
-                    && mergedStaleMcp[1].version==="0.0.31" && mergedStaleMcp[1].hasUpdate===false,
+                check(mergedStaleMcp[0].version==="0.7.64" && mergedStaleMcp[0].hasUpdate===false
+                    && mergedStaleMcp[1].version==="0.0.86" && mergedStaleMcp[1].hasUpdate===false,
                     "_mergeMcpServerVersions reverted updated MCP servers back to old versions: "+JSON.stringify(mergedStaleMcp))
 
                 tabRagBtn.clicked()
@@ -1163,38 +1163,13 @@ Window {
                     "Clicking Auto in modelPickerPanel did not collapse UI Action and Deep Thinking buttons")
                 settings.visible = true
                 wait(30)
-                const toggleAliasBtn = root.named(settings, "aquaToggleModelAliasButton")
-                const renameRow = root.named(settings, "aquaSettingsModelAliasRow")
-                const aliasInput = root.named(settings, "aquaSettingsModelAliasInput")
-                const aliasSave = root.named(settings, "aquaSettingsModelAliasSave")
-                const aliasReset = root.named(settings, "aquaSettingsModelAliasReset")
                 const mcpFlickable = root.named(settings, "aquaMcpListFlickable")
-                check(!!toggleAliasBtn && toggleAliasBtn.visible && !!renameRow && !renameRow.visible
-                    && !!aliasInput && !!aliasSave && !!aliasReset && !!mcpFlickable,
-                    "Model display name icon button or collapsed rename row missing in Settings (CompanionConfig)")
-                toggleAliasBtn.clicked()
-                wait(25)
-                check(renameRow.visible, "Clicking aquaToggleModelAliasButton did not expand settingsModelAliasRow")
-                aliasInput.text = "Qwen 3.5 Pro"
-                aliasSave.clicked()
-                wait(30)
-                check(!renameRow.visible
-                    && AquaMind.modelAliasFor("tiny:local") === "Qwen 3.5 Pro"
-                    && AquaMind.currentModelLabel === "Qwen 3.5 Pro"
-                    && root.named(cloud, "aquaModelLabel-tiny:local")?.text === "Qwen 3.5 Pro",
-                    "Saving custom model display name in Settings did not update currentModelLabel, collapse row, and update Chatbox model picker option label: "
-                    + AquaMind.currentModelLabel)
-                toggleAliasBtn.clicked()
-                wait(25)
-                check(renameRow.visible && aliasReset.visible,
-                    "Re-opening settingsModelAliasRow did not show reset button")
-                aliasReset.clicked()
-                toggleAliasBtn.clicked()
-                wait(25)
-                check(!renameRow.visible
-                    && AquaMind.modelAliasFor("tiny:local") === ""
-                    && AquaMind.currentModelLabel === "Tiny fixture",
-                    "Resetting custom model display name in Settings did not restore original model label")
+                const refreshRagBtn = root.named(settings, "aquaRefreshRagButton")
+                check(!root.named(settings, "aquaToggleModelAliasButton")
+                    && !root.named(settings, "aquaSettingsModelAliasRow")
+                    && !root.named(settings, "aquaSettingsModelAliasInput")
+                    && !!mcpFlickable && !!refreshRagBtn,
+                    "Pruned model alias controls still present or RAG refresh / MCP flickable missing in CompanionConfig")
                 settings.visible = false
                 cloud.profileStage = 0
                 wait(20)

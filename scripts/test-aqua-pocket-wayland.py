@@ -119,14 +119,30 @@ def main():
                 processes.append(bus)
                 if not select.select([bus.stdout],[],[],3)[0]:raise RuntimeError('private bus did not initialize')
                 env['DBUS_SESSION_BUS_ADDRESS']=bus.stdout.readline().strip()
+                def state():
+                    try:
+                        run=subprocess.run(['qs','ipc','-p',str(shell),'call','pocketProof','state'],env=env,
+                            capture_output=True,text=True,timeout=5)
+                    except subprocess.TimeoutExpired:
+                        return {}
+                    try:return json.loads(run.stdout) if run.returncode==0 else {}
+                    except ValueError:return {}
+                def wait_loaded(previous_offset, previous_count):
+                    started=time.monotonic()
+                    def ready():
+                        if target.poll() is not None:
+                            raise RuntimeError(f'pocket target exited early with code {target.returncode}')
+                        text=targetlog.read_text(errors='replace') if targetlog.exists() else ''
+                        if 'Failed to load configuration' in text[previous_offset:]:
+                            raise RuntimeError('pocket target failed to load configuration')
+                        if text.count('Configuration Loaded') > previous_count:
+                            return True
+                        return time.monotonic() - started >= 4.0 and bool(state())
+                    until(ready,15)
                 with targetlog.open('w') as log:
                     target=subprocess.Popen(['qs','-p',str(shell)],env=env,cwd=ROOT,
                         stdout=log,stderr=subprocess.STDOUT,start_new_session=True);processes.append(target)
-                def state():
-                    run=subprocess.run(['qs','ipc','-p',str(shell),'call','pocketProof','state'],env=env,
-                        capture_output=True,text=True,timeout=2)
-                    try:return json.loads(run.stdout) if run.returncode==0 else {}
-                    except ValueError:return {}
+                wait_loaded(0,0)
                 geometry=until(lambda:(lambda s:s if s.get('ready') and s.get('enabled') else None)(state()),10)
                 with sourcelog.open('w') as log:
                     source=subprocess.Popen(source_command,env=env,cwd=ROOT,
@@ -161,7 +177,7 @@ def main():
                 after=until(lambda:(lambda s:s if s.get('count')==1 and not s.get('busy') else None)(state()))
                 assert original.read_bytes()==b'original private content\n'
                 subprocess.run(['qs','ipc','-p',str(shell),'call','pocketProof','consent','false'],env=env,
-                    check=True,capture_output=True,text=True,timeout=2)
+                    check=True,capture_output=True,text=True,timeout=5)
                 until(lambda:state().get('enabled') is False)
                 drag()
                 def results():
@@ -179,13 +195,17 @@ def main():
                     db.execute('INSERT INTO items VALUES(?,?,?,?,?,?,?)',
                         (27,str(legacy),legacy.name,16,41,43,'picker'))
                     saved=db.execute('SELECT * FROM items ORDER BY id').fetchall()
+                prior_log=targetlog.read_text(errors='replace')
+                loaded_before_restart=prior_log.count('Configuration Loaded')
+                offset_before_restart=len(prior_log)
                 with targetlog.open('a') as log:
                     target=subprocess.Popen(['qs','-p',str(shell)],env=env,cwd=ROOT,
                         stdout=log,stderr=subprocess.STDOUT,start_new_session=True);processes.append(target)
+                wait_loaded(offset_before_restart,loaded_before_restart)
                 until(lambda:state().get('enabled'),10)
                 def ipc(*arguments):
                     subprocess.run(['qs','ipc','-p',str(shell),'call','pocketProof',*arguments],env=env,
-                        check=True,capture_output=True,text=True,timeout=2)
+                        check=True,capture_output=True,text=True,timeout=5)
                 ipc('refresh');until(lambda:state().get('count')==2 and not state().get('busy'))
                 def expect(action,previous):
                     rows=until(lambda:results() if len(results())==previous+1 else None)

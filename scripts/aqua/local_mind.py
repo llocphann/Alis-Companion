@@ -388,8 +388,7 @@ def _ensure_local_provider_service(provider: str = '', endpoint_url: str = '') -
                 import desktop_control as _dc_reap
                 _dc_reap._reap_detached_proc(ollama_proc)
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
         probe_url = f'http://{host}:{port}/api/tags'
     else:
         return False
@@ -403,8 +402,7 @@ def _ensure_local_provider_service(provider: str = '', endpoint_url: str = '') -
                     if resp.status == 200:
                         return True
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
         time.sleep(0.3)
     return _port_open()
 
@@ -470,8 +468,7 @@ def _encode_image_data_uri(img_path_str: str, max_raw_bytes: int = 48000) -> str
                     finally:
                         tmp_np.unlink(missing_ok=True)
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
         if not compressed:
             try:
                 import io
@@ -489,8 +486,7 @@ def _encode_image_data_uri(img_path_str: str, max_raw_bytes: int = 48000) -> str
                             compressed = True
                             break
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
         if not compressed:
             return ''
     b64 = base64.b64encode(raw_bytes).decode('ascii')
@@ -719,9 +715,12 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                 if comp_meta.get('compacted') or len(compacted_msgs) != len(payload_obj['messages']):
                     payload_obj['messages'] = compacted_msgs
                     changed_payload = True
+                coalesced_msgs = context_policy.coalesce_adjacent_user_messages(payload_obj['messages'])
+                if len(coalesced_msgs) != len(payload_obj['messages']):
+                    payload_obj['messages'] = coalesced_msgs
+                    changed_payload = True
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
         if isinstance(payload_obj, dict) and 'attachedImages' in payload_obj:
             img_list = payload_obj.pop('attachedImages', None) or []
             changed_payload = True
@@ -767,24 +766,39 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                     print('data: [DONE]')
                 print('__ALIS_HTTP_STATUS__:200', flush=True)
                 raise SystemExit(0)
+            child_env = os.environ.copy()
             if _LAST_LMSTUDIO_LOADED_MODEL and _LAST_LMSTUDIO_LOADED_MODEL != str(payload_obj.get('model') or ''):
                 payload_obj['model'] = _LAST_LMSTUDIO_LOADED_MODEL
-                os.environ['AI_LOCAL_MODEL'] = _LAST_LMSTUDIO_LOADED_MODEL
+                child_env['AI_LOCAL_MODEL'] = _LAST_LMSTUDIO_LOADED_MODEL
                 changed_payload = True
-            active_mdl = str(payload_obj.get('model') or os.environ.get('AI_LOCAL_MODEL') or '').strip()
+            active_mdl = str(payload_obj.get('model') or child_env.get('AI_LOCAL_MODEL') or '').strip()
             if active_mdl:
-                os.environ['AI_LOCAL_MODEL'] = active_mdl
+                child_env['AI_LOCAL_MODEL'] = active_mdl
                 try:
-                    host_ai_dir = Path(__file__).resolve().parents[3] / 'Alis' / 'scripts' / 'ai'
-                    if host_ai_dir.is_dir() and str(host_ai_dir) not in sys.path:
-                        sys.path.insert(0, str(host_ai_dir))
+                    host_candidates: list[Path] = []
+                    env_alis = str(child_env.get('ALIS_ROOT') or '').strip()
+                    if env_alis:
+                        host_candidates.append(Path(env_alis))
+                    xdg_cfg = Path(child_env.get('XDG_CONFIG_HOME') or (Path.home() / '.config'))
+                    host_candidates.extend([
+                        xdg_cfg / 'quickshell' / 'alis',
+                        Path('/usr/local/share/quickshell/alis'),
+                        Path('/usr/share/quickshell/alis'),
+                        Path(__file__).resolve().parents[2].parent / 'Alis',
+                    ])
+                    for hcand in host_candidates:
+                        cand_ai = hcand / 'scripts' / 'ai'
+                        if cand_ai.is_dir():
+                            if str(cand_ai) not in sys.path:
+                                sys.path.insert(0, str(cand_ai))
+                            break
                     import local_provider as _lp
-                    ep_url = os.environ.get('AI_ENDPOINT') or 'http://127.0.0.1:1234/v1/chat/completions'
-                    verified_meta = _lp.verify('lmstudio', ep_url, active_mdl, os.environ.get('AI_LOCAL_KEY') or '', timeout=2.0)
+                    ep_url = child_env.get('AI_ENDPOINT') or 'http://127.0.0.1:1234/v1/chat/completions'
+                    verified_meta = _lp.verify('lmstudio', ep_url, active_mdl, child_env.get('AI_LOCAL_KEY') or '', timeout=2.0)
                     if verified_meta.get('fingerprint'):
-                        os.environ['AI_LOCAL_FINGERPRINT'] = str(verified_meta['fingerprint'])
+                        child_env['AI_LOCAL_FINGERPRINT'] = str(verified_meta['fingerprint'])
                 except Exception:
-                    os.environ.pop('AI_LOCAL_FINGERPRINT', None)
+                    child_env.pop('AI_LOCAL_FINGERPRINT', None)
             model_lower = str(payload_obj.get('model') or '').lower()
             is_plusiq = any(k in model_lower for k in ('plusiq', 'davidau', 'defiant-fable', 'heretic', 'neo-imatrix'))
             if not auto_thinking_enabled and 'reasoning' not in payload_obj and (not payload_obj.get('reasoning_effort') or is_plusiq):
@@ -812,8 +826,7 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                 )
                 changed_payload = True
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
         if changed_payload:
             raw_line = (json.dumps(payload_obj) + '\n').encode('utf-8')
     except SystemExit:
@@ -833,8 +846,7 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
             try:
                 proc_ref.terminate()
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
 
     try:
         signal.signal(signal.SIGTERM, _handle_wrap_cancel)
@@ -848,6 +860,7 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
             sys.argv[2:],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            env=locals().get('child_env') or os.environ.copy(),
         )
         wrap_state['proc'] = child_proc
         if child_proc.stdin is not None:
@@ -923,10 +936,10 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                 sys.stdout.write('data: [DONE]\n\n')
                 sys.stdout.flush()
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
         cancel_receipt_path = str(os.environ.get('ALIS_COMPANION_CANCEL_RECEIPT') or '').strip()
         if cancel_receipt_path:
+            tmp_r = None
             try:
                 import tempfile
                 rcpt_file = Path(cancel_receipt_path)
@@ -945,9 +958,13 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                 finally:
                     os.close(fd_r)
                 os.replace(tmp_r, rcpt_file)
+                tmp_r = None
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                if tmp_r:
+                    try:
+                        Path(tmp_r).unlink(missing_ok=True)
+                    except Exception:
+                        pass
         if os.environ.get('ALIS_COMPANION_PERSIST_CANCEL_PREFIX') == '1' and (partial_c or partial_r):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -960,8 +977,7 @@ if sys.argv[1:2] == ['--wrap-provider'] and len(sys.argv) >= 3:
                     thread_id=session_id,
                 )
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
         raise SystemExit(0)
     raise SystemExit(return_code)
 elif sys.argv[1:2] == ['--pick-image']:
@@ -1128,6 +1144,22 @@ def endpoint(value):
         return f'http://[{host}]:{port}' if ':' in host else f'http://{host}:{port}'
     except (ValueError,TypeError):raise MindError('invalid_endpoint','Use an HTTP loopback address, such as http://127.0.0.1:11434')
 
+def _classify_local_http_error(code, raw_bytes):
+    try:
+        text=raw_bytes.decode('utf-8',errors='replace')
+    except Exception:
+        text=''
+    if re.search(r'insufficient system resources|model loading guardrails|overload your system',text,re.I):
+        mem_m=re.search(r'requires approximately\s+(\d+(?:\.\d+)?\s*[GMK]i?B)',text,re.I)
+        if mem_m:
+            return f"LM Studio blocked model load (HTTP {code}): needs ~{mem_m.group(1)} memory (guardrail). Choose a smaller model/quant or lower context."
+        return f"LM Studio blocked model load (HTTP {code}): insufficient system memory (guardrail). Choose a smaller model/quant or lower context."
+    if re.search(r'context length|n_ctx|too many tokens|maximum context',text,re.I):
+        return f"Prompt exceeded local model context limit (HTTP {code}). Start a new chat or raise context length in LM Studio."
+    if re.search(r'no models? loaded|failed to load model|model.*not found',text,re.I):
+        return f"Local provider could not load the selected model (HTTP {code}). Load a compatible model in LM Studio or pick another in AI settings."
+    return f'Local model returned HTTP {code}'
+
 def request_json(base,path,payload=None,timeout=5):
     data=None if payload is None else json.dumps(payload,ensure_ascii=False).encode()
     req=urllib.request.Request(base+path,data=data,headers={'Content-Type':'application/json'})
@@ -1141,7 +1173,11 @@ def request_json(base,path,payload=None,timeout=5):
         return parsed
     except MindError:raise
     except urllib.error.HTTPError as exc:
-        raise MindError('provider_error',f'Local model returned HTTP {exc.code}')
+        try:
+            raw_err=exc.read(16384)
+        except Exception:
+            raw_err=b''
+        raise MindError('provider_error',_classify_local_http_error(exc.code,raw_err))
     except (TimeoutError,urllib.error.URLError):raise MindError('disconnected','Local model is unavailable or timed out')
     except (ValueError,UnicodeDecodeError):raise MindError('invalid_response','Local model returned invalid JSON')
 
@@ -1717,8 +1753,7 @@ def unload_llm_action(payload):
                 if 'ollama' not in providers:
                     providers.append('ollama')
             except Exception:
-                tmp_r_p = Path(tmp_r)
-                tmp_r_p.unlink(missing_ok=True)
+                pass
     except Exception:
         pass
     # 3. Lingering llama-server (`--alias aqua-local`)
@@ -1879,6 +1914,7 @@ def dispatch(payload):
     if action=='rag_action':return rag_action(payload)
     if action=='mcp_action':return mcp_action(payload)
     if action=='skill_action':return skill_action(payload)
+    if action=='profile_action':return profile_action(payload)
     if action=='swarm_action':return swarm_action(payload)
     if action=='chat_threads':return chat_threads_action(payload)
     if action=='probe':return probe(payload)
@@ -1964,6 +2000,14 @@ def rag_action(payload):
             mig=nexus_rag.migrate_legacy_rag_to_nexus(explicit_vault)
             sync_res=nexus_rag.sync_nexus_vault_index(explicit_vault,force=True)
             return {'op':'reindex_nexus','migration':mig,'storageInfo':rag_store.storage_info(),**sync_res}
+        if op=='refresh_rag':
+            import domain_rag
+            res_sync=domain_rag.sync_all(
+                allow_network=bool(payload.get('allowNetwork',True)),
+                force=bool(payload.get('force',True)),
+                explicit_vault=explicit_vault,
+            )
+            return {'op':'refresh_rag','sources':rag_store.list_sources(),'storageInfo':rag_store.storage_info(),**res_sync}
         if op=='backfill_embeddings':
             res_bf=nexus_rag.backfill_semantic_embeddings(
                 limit=int(payload.get('limit') or 128),
@@ -2002,6 +2046,13 @@ def skill_action(payload):
     try:
         return skill_store.execute_skill_action(payload,companion_root=companion_root)
     except skill_store.SkillError as exc:
+        raise MindError(exc.code,str(exc)) from exc
+
+def profile_action(payload):
+    import user_profile_store
+    try:
+        return user_profile_store.execute_profile_action(payload)
+    except user_profile_store.ProfileError as exc:
         raise MindError(exc.code,str(exc)) from exc
 
 def swarm_action(payload):
@@ -2249,6 +2300,8 @@ def agent_action(action, payload):
                     for s in skill_store.list_skills(companion_root)
                 ],
                 'workflowReflections':skill_store.list_workflow_reflections(6),
+                'skillProposals':skill_store.list_skill_proposals(status='pending',limit=12),
+                'userProfile':(__import__('user_profile_store').get_profile_summary()),
             }
     except (permission_store.AgentPermissionError,rule_store.RuleStoreError,run_store.RunStoreError) as exc:
         raise MindError(exc.code,str(exc)) from exc

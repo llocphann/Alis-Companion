@@ -131,6 +131,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "info":
             "ALIS_ROOT": str(HOST),
             "ALIS_AQUA_TEST_NO_SPAWN": "1",
             "ALIS_TEST_ISOLATED": "1",
+            "ALIS_MCP_OFFLINE": "1",
             "PATH": f"{mock_bin}:{env.get('PATH', '')}",
             "PYTHONDONTWRITEBYTECODE": "1",
         })
@@ -1507,7 +1508,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "info":
         assert pw_media["result"]["isError"] is False
 
         cul_srv = mcp_servers_map["computer-use-linux"]
-        assert cul_srv["version"] == "1.2.0" and cul_srv["latestVersion"] == "1.2.0" and cul_srv["hasUpdate"] is False
+        assert cul_srv["version"] == "0.7.64" and cul_srv["latestVersion"] == "0.7.64" and cul_srv["hasUpdate"] is False
         assert cul_srv.get("folder") and Path(cul_srv["folder"]).is_dir()
         opened_mcp_folder = run_helper({"action": "open_storage_path", "kind": "mcp", "path": cul_srv["folder"]}, env)
         assert Path(opened_mcp_folder["path"]).resolve() == Path(cul_srv["folder"]).resolve()
@@ -1594,34 +1595,34 @@ if len(sys.argv) > 1 and sys.argv[1] == "info":
             json.dumps({
                 "version": 1,
                 "servers": [
-                    {"name": "playwright-mcp", "enabled": True, "version": "0.0.28", "latestVersion": "0.0.31", "hasUpdate": False},
-                    {"name": "computer-use-linux", "enabled": True, "version": "1.2.0", "latestVersion": "1.3.0", "hasUpdate": False},
-                    {"name": "desktop-commander", "enabled": True, "version": "0.2.14", "latestVersion": "0.2.16", "hasUpdate": False},
+                    {"name": "playwright-mcp", "enabled": True, "version": "0.0.80", "latestVersion": "0.0.86", "hasUpdate": False},
+                    {"name": "computer-use-linux", "enabled": True, "version": "0.7.60", "latestVersion": "0.7.64", "hasUpdate": False},
+                    {"name": "desktop-commander", "enabled": True, "version": "0.3.2", "latestVersion": "0.3.5", "hasUpdate": False},
                 ],
             }),
             encoding="utf-8",
         )
         legacy_loaded = run_helper({"action": "agent_status"}, env)
         legacy_mcp_map = {s["name"]: s for s in legacy_loaded["mcpServers"]}
-        assert legacy_mcp_map["playwright-mcp"]["latestVersion"] == "0.0.31" and legacy_mcp_map["playwright-mcp"]["hasUpdate"] is True
-        assert legacy_mcp_map["computer-use-linux"]["latestVersion"] == "1.3.0" and legacy_mcp_map["computer-use-linux"]["hasUpdate"] is True
-        assert legacy_mcp_map["desktop-commander"]["latestVersion"] == "0.2.16" and legacy_mcp_map["desktop-commander"]["hasUpdate"] is True
+        assert legacy_mcp_map["playwright-mcp"]["latestVersion"] == "0.0.86" and legacy_mcp_map["playwright-mcp"]["hasUpdate"] is True
+        assert legacy_mcp_map["computer-use-linux"]["latestVersion"] == "0.7.64" and legacy_mcp_map["computer-use-linux"]["hasUpdate"] is True
+        assert legacy_mcp_map["desktop-commander"]["latestVersion"] == "0.3.5" and legacy_mcp_map["desktop-commander"]["hasUpdate"] is True
 
         # Check updates & update MCP server via mcp_action and /mcp update slash command
         chk_upd = run_helper({"action": "mcp_action", "op": "check_updates"}, env)
         assert chk_upd["updatesAvailable"] >= 3
 
         upd_cul = run_helper({"action": "mcp_action", "op": "update_server", "name": "computer-use-linux"}, env)
-        assert upd_cul["updated"]["previousVersion"] == "1.2.0"
-        assert upd_cul["updated"]["version"] == "1.3.0"
+        assert upd_cul["updated"]["previousVersion"] == "0.7.60"
+        assert upd_cul["updated"]["version"] == "0.7.64"
         assert upd_cul["updated"]["hasUpdate"] is False
         cul_after = next(s for s in upd_cul["servers"] if s["name"] == "computer-use-linux")
-        assert cul_after["version"] == "1.3.0" and cul_after["hasUpdate"] is False
+        assert cul_after["version"] == "0.7.64" and cul_after["hasUpdate"] is False
 
         slash_upd = run_helper({"action": "agent_turn", "prompt": "/mcp update playwright-mcp", "character": "aqua"}, env)
-        assert slash_upd["handled"] is True and "0.0.31" in slash_upd["text"], slash_upd
+        assert slash_upd["handled"] is True and "0.0.86" in slash_upd["text"], slash_upd
         pw_after = next(s for s in slash_upd["mcpServers"] if s["name"] == "playwright-mcp")
-        assert pw_after["version"] == "0.0.31" and pw_after["hasUpdate"] is False
+        assert pw_after["version"] == "0.0.86" and pw_after["hasUpdate"] is False
 
         slash_chk = run_helper({"action": "agent_turn", "prompt": "/mcp check-updates", "character": "aqua"}, env)
         assert slash_chk["handled"] is True and "desktop-commander" in slash_chk["text"], slash_chk
@@ -4212,9 +4213,10 @@ if len(sys.argv) > 1 and sys.argv[1] == "info":
 
         # Verify "can you check my configuration" inspects live Stage 2 configs and sanitizes stale 01_Core.css in run_store SQLite session_context
         stale_ctx = run_store.load_session_context()
-        stale_ctx["lastFile"] = "/home/llocphann/Shared_Documents/Obsidian-Vault/.obsidian/snippets/01_Core.css"
-        stale_ctx["lastDirectory"] = "/home/llocphann/Shared_Documents/Obsidian-Vault/.obsidian/snippets"
-        stale_ctx["recentCandidates"] = ["/home/llocphann/Shared_Documents/Obsidian-Vault/.obsidian/snippets/01_Core.css"]
+        stale_vault = Path(env["HOME"]) / "Obsidian-Vault"
+        stale_ctx["lastFile"] = str(stale_vault / ".obsidian/snippets/01_Core.css")
+        stale_ctx["lastDirectory"] = str(stale_vault / ".obsidian/snippets")
+        stale_ctx["recentCandidates"] = [str(stale_vault / ".obsidian/snippets/01_Core.css")]
         run_store.save_session_context(stale_ctx)
 
         cfg_check_turn = run_helper(

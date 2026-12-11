@@ -8,6 +8,7 @@ bounds plus clean process-group termination on panic stop or close.
 from __future__ import annotations
 
 import atexit
+import codecs
 import fcntl
 import os
 from pathlib import Path
@@ -45,6 +46,10 @@ def _strip_ansi(raw: str) -> str:
 
 
 class _PtySession:
+    _closing: bool = False
+    _wake_r: int = -1
+    _wake_w: int = -1
+
     def __init__(self, session_id: str, cwd: str, shell_bin: str = "/bin/bash") -> None:
         self.session_id = session_id
         self.cwd = cwd
@@ -52,6 +57,15 @@ class _PtySession:
         self.created_ms = int(time.time() * 1000)
         self.last_used_ms = self.created_ms
         self._lock = threading.Lock()
+        self._wake_lock = threading.Lock()
+        self._closing = False
+        self._wake_r, self._wake_w = os.pipe()
+        for wfd in (self._wake_r, self._wake_w):
+            try:
+                wfl = fcntl.fcntl(wfd, fcntl.F_GETFL)
+                fcntl.fcntl(wfd, fcntl.F_SETFL, wfl | os.O_NONBLOCK)
+            except OSError:
+                pass
 
         env = _clean_child_env() if callable(_clean_child_env) else os.environ.copy()
         env["TERM"] = "dumb"
@@ -84,6 +98,14 @@ class _PtySession:
             except OSError:
                 pass
             self.master_fd = -1
+            for wfd_attr in ("_wake_r", "_wake_w"):
+                wfd = getattr(self, wfd_attr, -1)
+                if wfd >= 0:
+                    try:
+                        os.close(wfd)
+                    except OSError:
+                        pass
+                    setattr(self, wfd_attr, -1)
             raise
         finally:
             try:
@@ -104,10 +126,15 @@ class _PtySession:
         written = 0
         deadline = time.monotonic() + max(0.2, float(timeout))
         while written < len(view):
+            if self._closing or self.master_fd < 0:
+                raise OSError("PTY session closed")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("PTY write timed out")
-            _, writable, _ = select.select([], [self.master_fd], [], min(0.1, remaining))
+            read_fds = [self._wake_r] if self._wake_r >= 0 else []
+            r_ready, writable, _ = select.select(read_fds, [self.master_fd], [], min(0.1, remaining))
+            if r_ready or self._closing or self.master_fd < 0:
+                raise OSError("PTY session closed")
             if not writable:
                 continue
             try:
@@ -122,12 +149,16 @@ class _PtySession:
         end = time.monotonic() + max(0.0, wait_sec)
         chunks: list[str] = []
         total = 0
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while time.monotonic() < end:
-            if self.master_fd < 0:
+            if self._closing or self.master_fd < 0:
                 break
-            r, _, _ = select.select([self.master_fd], [], [], 0.02)
+            read_fds = [self.master_fd] + ([self._wake_r] if self._wake_r >= 0 else [])
+            r, _, _ = select.select(read_fds, [], [], 0.02)
             if not r:
                 continue
+            if self._wake_r >= 0 and self._wake_r in r:
+                break
             try:
                 data = os.read(self.master_fd, 4096)
             except BlockingIOError:
@@ -136,11 +167,15 @@ class _PtySession:
                 break
             if not data:
                 break
-            txt = data.decode("utf-8", errors="replace")
-            chunks.append(txt)
-            total += len(txt)
+            txt = decoder.decode(data, final=False)
+            if txt:
+                chunks.append(txt)
+                total += len(txt)
             if total >= _MAX_OUTPUT_CHARS:
                 break
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            chunks.append(tail)
         return "".join(chunks)
 
     def run(self, command: str, timeout: float = 15.0) -> dict:
@@ -161,6 +196,8 @@ class _PtySession:
         marker = f"__ALIS_PTY_DONE_{uuid.uuid4().hex[:12]}__"
         eff_timeout = max(0.5, min(120.0, float(timeout or 15.0)))
         with self._lock:
+            if self._closing or self.master_fd < 0 or not self.is_alive():
+                return {"ok": False, "error": "session_exited", "sessionId": self.session_id}
             self.last_used_ms = int(time.time() * 1000)
             self._drain_available(0.01)
             wrapped = f"{cmd}\nprintf '\\n{marker}:%d:%s\\n' \"$?\" \"$PWD\"\n"
@@ -170,15 +207,19 @@ class _PtySession:
                 return {"ok": False, "error": str(exc), "sessionId": self.session_id}
 
             buf = ""
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             deadline = time.monotonic() + eff_timeout
             timed_out = False
             cancelled = False
             marker_re = re.compile(rf"{re.escape(marker)}:(-?\d+):([^\n]*)\n")
 
             while True:
+                if self._closing or self.master_fd < 0:
+                    cancelled = True
+                    break
                 if sandbox_runner is not None and getattr(sandbox_runner, "is_panic_cancelled", getattr(sandbox_runner, "_is_cancelled", lambda: False))():
                     cancelled = True
-                    self.interrupt(drain=True)
+                    self.interrupt(drain=True, _holding_lock=True)
                     break
                 m = marker_re.search(buf)
                 if m:
@@ -202,11 +243,15 @@ class _PtySession:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
-                    self.interrupt(drain=True)
+                    self.interrupt(drain=True, _holding_lock=True)
                     break
-                r, _, _ = select.select([self.master_fd], [], [], min(0.1, remaining))
+                read_fds = [self.master_fd] + ([self._wake_r] if self._wake_r >= 0 else [])
+                r, _, _ = select.select(read_fds, [], [], min(0.1, remaining))
                 if not r:
                     continue
+                if self._wake_r >= 0 and self._wake_r in r:
+                    cancelled = True
+                    break
                 try:
                     data = os.read(self.master_fd, 4096)
                 except BlockingIOError:
@@ -215,10 +260,11 @@ class _PtySession:
                     break
                 if not data:
                     break
-                buf += data.decode("utf-8", errors="replace")
+                buf += decoder.decode(data, final=False)
                 if len(buf) > _MAX_OUTPUT_CHARS * 2:
                     buf = buf[-_MAX_OUTPUT_CHARS:]
 
+            buf += decoder.decode(b"", final=True)
             clean_out = _strip_ansi(buf).strip()
             return {
                 "ok": False,
@@ -263,49 +309,72 @@ class _PtySession:
         except OSError:
             return False
 
-    def interrupt(self, *, drain: bool = True) -> None:
+    def interrupt(self, *, drain: bool = True, _holding_lock: bool = False) -> None:
         if not self.is_alive():
             return
-        fg = self._fg_pgid()
-        # Deliver Ctrl-C via PTY line discipline AND SIGINT to active foreground group
-        if self.master_fd >= 0:
-            try:
-                self._write_all(b"\x03", timeout=0.5)
-            except (OSError, TimeoutError):
-                pass
-        target_pg = fg if (fg and fg != self.proc.pid) else self.proc.pid
+        acquired = True if _holding_lock else self._lock.acquire(blocking=False)
         try:
-            os.killpg(target_pg, signal.SIGINT)
-        except OSError:
-            pass
-        if not drain:
-            return
-        # Confirm foreground child stopped and drain residual output so next command stays clean
-        wait_end = time.monotonic() + 0.35
-        while time.monotonic() < wait_end:
-            self._drain_available(0.04)
-            cur_fg = self._fg_pgid()
-            if cur_fg is None or cur_fg == self.proc.pid:
-                break
-        cur_fg = self._fg_pgid()
-        if cur_fg is not None and cur_fg != self.proc.pid and self._pg_alive(cur_fg):
+            fg = self._fg_pgid() if acquired else None
+            # Deliver Ctrl-C via PTY line discipline only when holding self._lock,
+            # and always deliver SIGINT to the active foreground / shell process group.
+            if acquired and self.master_fd >= 0:
+                try:
+                    self._write_all(b"\x03", timeout=0.5)
+                except (OSError, TimeoutError):
+                    pass
+            target_pg = fg if (fg and fg != self.proc.pid) else self.proc.pid
             try:
-                os.killpg(cur_fg, signal.SIGTERM)
+                os.killpg(target_pg, signal.SIGINT)
             except OSError:
                 pass
-            term_end = time.monotonic() + 0.25
-            while time.monotonic() < term_end:
+            if not drain or not acquired:
+                return
+            # Confirm foreground child stopped and drain residual output so next command stays clean
+            wait_end = time.monotonic() + 0.35
+            while time.monotonic() < wait_end:
                 self._drain_available(0.04)
-                if not self._pg_alive(cur_fg) or self._fg_pgid() == self.proc.pid:
+                cur_fg = self._fg_pgid()
+                if cur_fg is None or cur_fg == self.proc.pid:
                     break
-            if self._pg_alive(cur_fg):
+            cur_fg = self._fg_pgid()
+            if cur_fg is not None and cur_fg != self.proc.pid and self._pg_alive(cur_fg):
                 try:
-                    os.killpg(cur_fg, signal.SIGKILL)
+                    os.killpg(cur_fg, signal.SIGTERM)
                 except OSError:
                     pass
-        self._drain_available(0.12)
+                term_end = time.monotonic() + 0.25
+                while time.monotonic() < term_end:
+                    self._drain_available(0.04)
+                    if not self._pg_alive(cur_fg) or self._fg_pgid() == self.proc.pid:
+                        break
+                if self._pg_alive(cur_fg):
+                    try:
+                        os.killpg(cur_fg, signal.SIGKILL)
+                    except OSError:
+                        pass
+            self._drain_available(0.12)
+        finally:
+            if not _holding_lock and acquired:
+                self._lock.release()
 
     def close(self) -> None:
+        self._closing = True
+        wlock = getattr(self, "_wake_lock", None)
+        if wlock is not None:
+            with wlock:
+                wfd = getattr(self, "_wake_w", -1)
+                if isinstance(wfd, int) and wfd >= 0:
+                    try:
+                        os.write(wfd, b"\x01")
+                    except OSError:
+                        pass
+        else:
+            wfd = getattr(self, "_wake_w", -1)
+            if isinstance(wfd, int) and wfd >= 0:
+                try:
+                    os.write(wfd, b"\x01")
+                except OSError:
+                    pass
         if self.is_alive():
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)
@@ -319,12 +388,38 @@ class _PtySession:
                     self.proc.wait(timeout=1.0)
                 except Exception:
                     pass
-        if self.master_fd >= 0:
-            try:
-                os.close(self.master_fd)
-            except OSError:
-                pass
-            self.master_fd = -1
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if getattr(self, "master_fd", -1) >= 0:
+                try:
+                    os.close(self.master_fd)
+                except OSError:
+                    pass
+                self.master_fd = -1
+            if wlock is not None:
+                with wlock:
+                    for attr in ("_wake_r", "_wake_w"):
+                        fd = getattr(self, attr, -1)
+                        if isinstance(fd, int) and fd >= 0:
+                            setattr(self, attr, -1)
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+            else:
+                for attr in ("_wake_r", "_wake_w"):
+                    fd = getattr(self, attr, -1)
+                    if isinstance(fd, int) and fd >= 0:
+                        setattr(self, attr, -1)
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+        finally:
+            if lock is not None:
+                lock.release()
 
 
 def _close_all_sessions() -> None:

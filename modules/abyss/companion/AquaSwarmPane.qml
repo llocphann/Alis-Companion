@@ -2046,8 +2046,8 @@ Item {
 
                                     Rectangle {
                                         Layout.alignment: Qt.AlignVCenter
-                                        width: 7
-                                        height: 7
+                                        Layout.preferredWidth: 7
+                                        Layout.preferredHeight: 7
                                         radius: 3.5
                                         color: root.statusColor(dagNodeCard.nodeStatus)
                                     }

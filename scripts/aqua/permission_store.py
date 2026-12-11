@@ -140,10 +140,29 @@ def _normalize_loaded_state(raw, now_ms=None):
                     base["tools"][k]["allowed"] = False
 
     revoked_dirs = []
+    seen_revoked = set()
+    legacy_home_revoked = False
     if isinstance(raw.get("revokedDirectories"), list):
         for r in raw["revokedDirectories"]:
-            if isinstance(r, str) and r.strip():
-                revoked_dirs.append(r.strip())
+            if not isinstance(r, str) or not r.strip():
+                continue
+            r_clean = r.strip()
+            r_name = Path(r_clean).name
+            is_legacy_id = r_clean.startswith("perm_dir_") or (
+                r_name.startswith("perm_dir_") and not Path(r_clean).exists()
+            )
+            if is_legacy_id:
+                if r_name in ("perm_dir_home_full", "perm_dir_home_read"):
+                    legacy_home_revoked = True
+                    if home not in seen_revoked:
+                        seen_revoked.add(home)
+                        revoked_dirs.append(home)
+                continue
+            if r_clean not in seen_revoked:
+                seen_revoked.add(r_clean)
+                revoked_dirs.append(r_clean)
+    if legacy_home_revoked or home in seen_revoked:
+        merged["homeFullAccess"] = False
     merged["revokedDirectories"] = revoked_dirs
 
     dirs = []
@@ -672,13 +691,37 @@ def revoke_permission(scope_type="", target="", revoke_all=False, now_ms=None):
                 state["tools"][k]["allowed"] = False
         state["pendingConfirmations"] = []
     elif scope_type == "directory" and target:
-        resolved = str(Path(target).expanduser().resolve(strict=False))
-        state["directories"] = [
-            d for d in state["directories"]
-            if d.get("path") not in (target, resolved) and d.get("id") != target
-        ]
-        if resolved not in state.get("revokedDirectories", []):
-            state.setdefault("revokedDirectories", []).append(resolved)
+        target_s = str(target).strip()
+        is_perm_id = target_s.startswith("perm_dir_")
+        resolved = "" if is_perm_id else str(Path(target_s).expanduser().resolve(strict=False))
+        home_resolved = str(Path.home().resolve())
+        matched_dirs = []
+        kept_dirs = []
+        for d in state["directories"]:
+            d_path = str(d.get("path") or "").strip()
+            d_resolved = str(Path(d_path).expanduser().resolve(strict=False)) if d_path else ""
+            if d.get("id") == target_s or (resolved and (d_path in (target_s, resolved) or d_resolved == resolved)):
+                matched_dirs.append(d)
+            else:
+                kept_dirs.append(d)
+        state["directories"] = kept_dirs
+        revoked_list = state.setdefault("revokedDirectories", [])
+        revoked_paths = []
+        for md in matched_dirs:
+            mp = str(md.get("path") or "").strip()
+            if mp:
+                revoked_paths.append(str(Path(mp).expanduser().resolve(strict=False)))
+        if not matched_dirs and not is_perm_id and resolved:
+            revoked_paths.append(resolved)
+        elif target_s in ("perm_dir_home_full", "perm_dir_home_read"):
+            revoked_paths.append(home_resolved)
+        for rp in revoked_paths:
+            if rp and rp not in revoked_list:
+                revoked_list.append(rp)
+            if rp == home_resolved:
+                state["homeFullAccess"] = False
+        if target_s in ("perm_dir_home_full", "perm_dir_home_read") or resolved == home_resolved:
+            state["homeFullAccess"] = False
     elif scope_type == "app" and target:
         state["apps"] = [a for a in state["apps"] if a.get("appId") != target and a.get("id") != target]
     elif scope_type == "tool" and target in state["tools"]:

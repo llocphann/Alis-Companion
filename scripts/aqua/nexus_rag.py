@@ -524,32 +524,41 @@ def _chunk_note_body(body: str, default_heading: str, max_chunk_chars: int = 950
 
 
 def _init_nexus_db(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("CREATE TABLE IF NOT EXISTS nexus_meta (key TEXT PRIMARY KEY, value TEXT)")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS nexus_files ("
-        "rel_path TEXT PRIMARY KEY, "
-        "mtime_ns INTEGER NOT NULL, "
-        "size_bytes INTEGER NOT NULL, "
-        "title TEXT NOT NULL, "
-        "folder TEXT NOT NULL, "
-        "tags TEXT NOT NULL)"
-    )
-    conn.execute(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS nexus_fts USING fts5("
-        "rel_path, title, folder, tags, heading, body, folded, tokenize='unicode61')"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS nexus_embeddings ("
-        "chunk_key TEXT NOT NULL, "
-        "model_id TEXT NOT NULL, "
-        "dim INTEGER NOT NULL, "
-        "vec BLOB NOT NULL, "
-        "content_sha TEXT NOT NULL, "
-        "PRIMARY KEY(chunk_key, model_id))"
-    )
+    for attempt in range(4):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("CREATE TABLE IF NOT EXISTS nexus_meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS nexus_files ("
+                "rel_path TEXT PRIMARY KEY, "
+                "mtime_ns INTEGER NOT NULL, "
+                "size_bytes INTEGER NOT NULL, "
+                "title TEXT NOT NULL, "
+                "folder TEXT NOT NULL, "
+                "tags TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS nexus_fts USING fts5("
+                "rel_path, title, folder, tags, heading, body, folded, tokenize='unicode61')"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS nexus_embeddings ("
+                "chunk_key TEXT NOT NULL, "
+                "model_id TEXT NOT NULL, "
+                "dim INTEGER NOT NULL, "
+                "vec BLOB NOT NULL, "
+                "content_sha TEXT NOT NULL, "
+                "PRIMARY KEY(chunk_key, model_id))"
+            )
+            return
+        except sqlite3.OperationalError as exc:
+            low_err = str(exc).lower()
+            if attempt < 3 and ("locked" in low_err or "busy" in low_err):
+                time.sleep(0.06 * (attempt + 1))
+                continue
+            raise
 
 
 def _index_single_file(
@@ -572,10 +581,9 @@ def _index_single_file(
     if not chunks:
         chunks = [(title, title)]
 
-    if is_existing:
-        conn.execute("DELETE FROM nexus_fts WHERE rel_path = ?", (rel_str,))
-        prefix = f"{rel_str}\x1f"
-        conn.execute("DELETE FROM nexus_embeddings WHERE substr(chunk_key, 1, ?) = ?", (len(prefix), prefix))
+    # Always replace existing FTS rows for `rel_str` unconditionally so concurrent
+    # writers acquiring BEGIN IMMEDIATE after another writer never duplicate rows.
+    conn.execute("DELETE FROM nexus_fts WHERE rel_path = ?", (rel_str,))
     conn.execute(
         "INSERT OR REPLACE INTO nexus_files(rel_path, mtime_ns, size_bytes, title, folder, tags) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -583,8 +591,17 @@ def _index_single_file(
     )
     import knowledge_index
     rows = []
+    valid_chunk_shas: dict[str, str] = {}
+    occ_counts: dict[str, int] = {}
     folded_meta = knowledge_index.fold_text(f"{rel_str} {title} {folder} {tags_str}", include_cjk_bigrams=True)
     for hd, txt in chunks:
+        occ = occ_counts.get(hd, 0)
+        occ_counts[hd] = occ + 1
+        ck = f"{rel_str}\x1f{hd}\x1f{occ}"
+        csha = hashlib.sha256(f"{title}\n{hd}\n{txt[:1500]}".encode("utf-8", errors="replace")).hexdigest()
+        valid_chunk_shas[ck] = csha
+        if occ == 0:
+            valid_chunk_shas[f"{rel_str}\x1f{hd}"] = csha
         rows.append((
             rel_str,
             title,
@@ -594,6 +611,18 @@ def _index_single_file(
             txt,
             f"{folded_meta}\n{knowledge_index.fold_text(hd, include_cjk_bigrams=True)}\n{knowledge_index.fold_text(txt, include_cjk_bigrams=True)}",
         ))
+    prefix = f"{rel_str}\x1f"
+    existing_emb = conn.execute(
+        "SELECT chunk_key, content_sha FROM nexus_embeddings WHERE substr(chunk_key, 1, ?) = ?",
+        (len(prefix), prefix),
+    ).fetchall()
+    stale_keys = [
+        (str(ck),)
+        for ck, old_sha in existing_emb
+        if str(ck) not in valid_chunk_shas or valid_chunk_shas[str(ck)] != str(old_sha or "")
+    ]
+    if stale_keys:
+        conn.executemany("DELETE FROM nexus_embeddings WHERE chunk_key = ?", stale_keys)
     conn.executemany(
         "INSERT INTO nexus_fts(rel_path, title, folder, tags, heading, body, folded) VALUES (?, ?, ?, ?, ?, ?, ?)",
         rows,
@@ -647,22 +676,17 @@ def sync_nexus_vault_index(
                 "removedFiles": 0,
             }
 
-        if prev_vault and prev_vault != str(vault):
-            conn.execute("DELETE FROM nexus_files")
-            conn.execute("DELETE FROM nexus_fts")
-            conn.execute("DELETE FROM nexus_embeddings")
-
         existing = {
             row[0]: (int(row[1]), int(row[2]))
             for row in conn.execute("SELECT rel_path, mtime_ns, size_bytes FROM nexus_files").fetchall()
         }
 
         seen_files: set[str] = set()
-        updated = 0
+        pending_updates: list[tuple[str, Path, int, int, bool]] = []
         file_count = 0
 
         def _walk_root(walk_base: Path) -> None:
-            nonlocal updated, file_count
+            nonlocal file_count
             if not walk_base.is_dir():
                 return
             for dirpath, dirnames, filenames in os.walk(walk_base, followlinks=False):
@@ -690,16 +714,14 @@ def sync_nexus_vault_index(
                     seen_files.add(rel_str)
                     file_count += 1
                     prev_stat = existing.get(rel_str)
-                    if force or prev_stat != (int(st.st_mtime_ns), int(st.st_size)):
-                        if _index_single_file(
-                            conn,
+                    if force or (prev_vault and prev_vault != str(vault)) or prev_stat != (int(st.st_mtime_ns), int(st.st_size)):
+                        pending_updates.append((
                             rel_str,
                             full,
                             int(st.st_mtime_ns),
                             int(st.st_size),
-                            is_existing=(prev_stat is not None),
-                        ):
-                            updated += 1
+                            prev_stat is not None and not (prev_vault and prev_vault != str(vault)),
+                        ))
                     if file_count >= max_files:
                         return
                 if file_count >= max_files:
@@ -711,17 +733,68 @@ def sync_nexus_vault_index(
         if file_count < max_files:
             _walk_root(vault)
 
-        removed_paths = [rp for rp in existing if rp not in seen_files]
-        for rp in removed_paths:
-            conn.execute("DELETE FROM nexus_files WHERE rel_path = ?", (rp,))
-            conn.execute("DELETE FROM nexus_fts WHERE rel_path = ?", (rp,))
-            prefix = f"{rp}\x1f"
-            conn.execute("DELETE FROM nexus_embeddings WHERE substr(chunk_key, 1, ?) = ?", (len(prefix), prefix))
+        # Acquire exclusive write lock cleanly via BEGIN IMMEDIATE (with bounded busy retry)
+        tx_started = False
+        for _retry in range(3):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                tx_started = True
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    time.sleep(0.08)
+                    continue
+                raise
+        if not tx_started:
+            return {
+                "ok": True,
+                "cached": True,
+                "busy": True,
+                "vaultPath": str(vault),
+                "dbPath": str(db_path),
+                "indexedNotes": total_prev,
+                "updatedFiles": 0,
+                "removedFiles": 0,
+            }
 
-        conn.execute("INSERT OR REPLACE INTO nexus_meta(key, value) VALUES ('vault_path', ?)", (str(vault),))
-        conn.execute("INSERT OR REPLACE INTO nexus_meta(key, value) VALUES ('last_sync_ms', ?)", (str(now_ms),))
-        conn.execute("INSERT OR REPLACE INTO nexus_meta(key, value) VALUES ('scan_sig', ?)", (scan_sig,))
-        conn.commit()
+        updated = 0
+        try:
+            cur_meta = dict(conn.execute("SELECT key, value FROM nexus_meta").fetchall())
+            cur_vault = cur_meta.get("vault_path", "")
+            if cur_vault and cur_vault != str(vault):
+                conn.execute("DELETE FROM nexus_files")
+                conn.execute("DELETE FROM nexus_fts")
+                conn.execute("DELETE FROM nexus_embeddings")
+                live_existing: dict[str, tuple[int, int]] = {}
+            else:
+                live_existing = {
+                    row[0]: (int(row[1]), int(row[2]))
+                    for row in conn.execute("SELECT rel_path, mtime_ns, size_bytes FROM nexus_files").fetchall()
+                }
+
+            for rel_str, full, mtime_ns, size_b, _is_ex in pending_updates:
+                if not force and live_existing.get(rel_str) == (mtime_ns, size_b):
+                    continue
+                if _index_single_file(conn, rel_str, full, mtime_ns, size_b, is_existing=(rel_str in live_existing)):
+                    updated += 1
+
+            removed_paths = [rp for rp in live_existing if rp not in seen_files]
+            for rp in removed_paths:
+                conn.execute("DELETE FROM nexus_files WHERE rel_path = ?", (rp,))
+                conn.execute("DELETE FROM nexus_fts WHERE rel_path = ?", (rp,))
+                prefix = f"{rp}\x1f"
+                conn.execute("DELETE FROM nexus_embeddings WHERE substr(chunk_key, 1, ?) = ?", (len(prefix), prefix))
+
+            conn.execute("INSERT OR REPLACE INTO nexus_meta(key, value) VALUES ('vault_path', ?)", (str(vault),))
+            conn.execute("INSERT OR REPLACE INTO nexus_meta(key, value) VALUES ('last_sync_ms', ?)", (str(now_ms),))
+            conn.execute("INSERT OR REPLACE INTO nexus_meta(key, value) VALUES ('scan_sig', ?)", (scan_sig,))
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
         total_now = int(conn.execute("SELECT COUNT(*) FROM nexus_files").fetchone()[0] or 0)
         return {
             "ok": True,
@@ -754,7 +827,14 @@ def _extract_query_terms(query: str) -> list[str]:
         return terms
     folded = _fold_ascii(query)
     raw_toks = re.findall(r"[a-z0-9_+\-#.:]{2,}", folded)
-    return [t.strip(".,:") for t in raw_toks if len(t.strip(".,:")) >= 2][:6]
+    out: list[str] = []
+    for raw_t in raw_toks:
+        t = raw_t.lstrip(".,:#-+").rstrip(".,:#-")
+        if len(t) >= 2 and any(ch.isalnum() for ch in t) and t not in out:
+            out.append(t)
+        if len(out) >= 6:
+            break
+    return out
 
 
 def _search_collections_cache(cache: dict, terms: list[str], raw_query: str) -> list[dict]:
@@ -835,9 +915,10 @@ def search_nexus_knowledge(
     scored_rows: list[tuple[float, dict]] = []
     try:
         conn.execute("PRAGMA busy_timeout=5000")
+        import knowledge_index as _ki_fts
         seen_keys: set[tuple[str, str]] = set()
-        fts_expr_and = " AND ".join(f'"{t}"*' for t in terms[:6]) if terms else ""
-        fts_expr_or = " OR ".join(f'"{t}"*' for t in terms[:8]) if terms else ""
+        fts_expr_and = _ki_fts.build_fts5_match(terms[:6], operator="AND") if terms else ""
+        fts_expr_or = _ki_fts.build_fts5_match(terms[:8], operator="OR") if terms else ""
 
         def _esc_like(s: str) -> str:
             return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

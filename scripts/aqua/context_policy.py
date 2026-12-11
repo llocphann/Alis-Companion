@@ -682,10 +682,22 @@ def compact_messages_for_route(
         summary_msg = _summarize_evicted_groups(evicted_groups, max_tokens=remaining_for_summary)
 
     compacted_list: list[dict] = list(system_prefix)
-    if summary_msg is not None:
-        compacted_list.append(summary_msg)
+    retained_flat: list[dict] = []
     for grp in retained_rev:
-        compacted_list.extend(grp)
+        retained_flat.extend(grp)
+    if summary_msg is not None:
+        if retained_flat and isinstance(retained_flat[0], dict) and retained_flat[0].get("role") == "user":
+            first_u = dict(retained_flat[0])
+            sum_txt = str(summary_msg.get("content") or "")
+            orig_c = first_u.get("content")
+            if isinstance(orig_c, list):
+                first_u["content"] = [{"type": "text", "text": sum_txt + "\n\n"}] + list(orig_c)
+            else:
+                first_u["content"] = f"{sum_txt}\n\n{str(orig_c or '')}" if orig_c else sum_txt
+            retained_flat[0] = first_u
+        else:
+            compacted_list.append(summary_msg)
+    compacted_list.extend(retained_flat)
 
     tokens_after = estimate_messages_tokens(compacted_list)
     return compacted_list, {
@@ -952,6 +964,29 @@ def inject_context_update_message(messages: list[dict], context_block: str) -> l
         out.insert(len(out) - 1, ctx_msg)
         return out
     out.append(ctx_msg)
+    return out
+
+
+def coalesce_adjacent_user_messages(messages: list[dict]) -> list[dict]:
+    """Merge consecutive `role == 'user'` messages so strict providers never see adjacent user turns."""
+    out: list[dict] = []
+    for raw in (messages or []):
+        if not isinstance(raw, dict):
+            continue
+        msg = dict(raw)
+        if msg.get("role") == "user" and out and out[-1].get("role") == "user":
+            prev_c = out[-1].get("content")
+            cur_c = msg.get("content")
+            if isinstance(prev_c, list) or isinstance(cur_c, list):
+                prev_list = list(prev_c) if isinstance(prev_c, list) else ([{"type": "text", "text": str(prev_c)}] if prev_c else [])
+                cur_list = list(cur_c) if isinstance(cur_c, list) else ([{"type": "text", "text": str(cur_c)}] if cur_c else [])
+                out[-1]["content"] = prev_list + cur_list
+            else:
+                p_str = str(prev_c or "").strip()
+                c_str = str(cur_c or "")
+                out[-1]["content"] = f"{p_str}\n\n{c_str}" if (p_str and c_str) else (p_str or c_str)
+            continue
+        out.append(msg)
     return out
 
 

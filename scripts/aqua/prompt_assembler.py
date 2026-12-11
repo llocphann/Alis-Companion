@@ -113,6 +113,7 @@ def assemble_messages(
     user_prompt: str = "",
     env_delta: str | dict | None = "",
     untrusted_blocks: list[tuple[str, str]] | None = None,
+    user_profile_context: str = "",
     directive_prefix: str = "",
     system_max_chars: int = 4000,
 ) -> list[dict]:
@@ -143,7 +144,12 @@ def assemble_messages(
     if env_block:
         user_parts.append(env_block)
 
-    untrusted_md = wrap_untrusted_blocks(untrusted_blocks)
+    blocks = list(untrusted_blocks or [])
+    profile_clean = str(user_profile_context or "").strip()[:900]
+    if profile_clean and not any(src == "user_profile" for src, _ in blocks):
+        blocks.append(("user_profile", profile_clean))
+
+    untrusted_md = wrap_untrusted_blocks(blocks)
     if untrusted_md:
         user_parts.append(untrusted_md)
 

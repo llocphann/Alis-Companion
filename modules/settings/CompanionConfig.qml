@@ -125,7 +125,6 @@ ContentPage {
     property int memoryTtlDays: 7
     property double memoryEditingId: 0
     property bool confirmForgetMemories: false
-    property bool modelAliasExpanded: false
     property string activeStorageTab: "skills"
     property real targetEmbeddedHeight: 0
     readonly property real availableRowWidth: root.embedded ? Math.max(0, root.width) : Math.max(0, root.width - 2 * root._horizontalMargin - 48)
@@ -1261,12 +1260,14 @@ ContentPage {
                         text: AquaMind.voiceInstallHint || "Hint: Install whisper-cli + a .ggml model, enter a Local STT HTTP endpoint URL above, or enable Allow cloud voice (STT/TTS) below."
                     }
 
-                    RowLayout {
+                    ToggleGrid {
                         Layout.fillWidth: true
-                        spacing: 12
+                        Layout.preferredWidth: 1
+                        Layout.minimumWidth: 0
                         CompactToggle {
                             objectName: "companionContinuousVoice"
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             buttonIcon: "hearing"
                             text: Translation.tr("Continuous voice follow-up")
                             tooltipText: "Automatically listen for a follow-up voice prompt after Companion finishes speaking (opt-in)."
@@ -1276,6 +1277,7 @@ ContentPage {
                         CompactToggle {
                             objectName: "companionAllowCloudVoice"
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             buttonIcon: "cloud_queue"
                             text: Translation.tr("Allow cloud voice (STT/TTS)")
                             tooltipText: "Allow Gemini/Groq/OpenAI speech-to-text and Edge Neural TTS even while Local-only chat is enabled."
@@ -1756,7 +1758,6 @@ ContentPage {
                         let visCount = 0;
                         const parts = [
                             aiModelGrid,
-                            settingsModelAliasRow,
                             dualModelRoutingGrid,
                             aiSlidersGrid,
                             aiDesktopAccessGrid,
@@ -1889,27 +1890,6 @@ ContentPage {
                             onClicked: AquaMind.refreshAvailableModels(true)
                         }
                         CompactIconButton {
-                            id: toggleModelAliasBtn
-                            objectName: "aquaToggleModelAliasButton"
-                            visible: AquaMind.model.length > 0
-                            iconName: "edit_note"
-                            tooltipText: "Customize model display name"
-                            toggled: root.modelAliasExpanded
-                            colBackground: SettingsMaterialPreset.controlSurface
-                            colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
-                            colBackgroundToggled: SettingsMaterialPreset.pillSelectedColor
-                            colBackgroundToggledHover: SettingsMaterialPreset.pillSelectedHoverColor
-                            onClicked: {
-                                root.modelAliasExpanded = !root.modelAliasExpanded;
-                                if (root.modelAliasExpanded) {
-                                    Qt.callLater(() => {
-                                        if (!root._destroyed && settingsModelAliasInput)
-                                            settingsModelAliasInput.forceActiveFocus();
-                                    });
-                                }
-                            }
-                        }
-                        CompactIconButton {
                             objectName: "aquaClearConversation"
                             visible: false
                             width: 0
@@ -1922,116 +1902,6 @@ ContentPage {
                             iconName: "delete_sweep"
                             tooltipText: Translation.tr("Clear conversation")
                             onClicked: AquaMind.clearConversation()
-                        }
-                    }
-                }
-
-                // ROW 1A: Custom Model Display Name (Alias) for long model identifiers (toggled by icon button)
-                RowLayout {
-                    id: settingsModelAliasRow
-                    objectName: "aquaSettingsModelAliasRow"
-                    visible: root.modelAliasExpanded && AquaMind.model.length > 0
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    Layout.minimumWidth: 0
-                    spacing: 8
-                    readonly property string currentSavedAlias: (AquaMind.modelAliases, AquaMind.modelAliasFor(AquaMind.model))
-                    Connections {
-                        target: AquaMind
-                        function onModelChanged(): void {
-                            settingsModelAliasInput.text = AquaMind.modelAliasFor(AquaMind.model);
-                        }
-                        function onModelAliasesChanged(): void {
-                            if (!settingsModelAliasInput.activeFocus) {
-                                settingsModelAliasInput.text = AquaMind.modelAliasFor(AquaMind.model);
-                            }
-                        }
-                    }
-                    MaterialSymbol {
-                        text: "edit_note"
-                        iconSize: 17
-                        color: Appearance.colors.colPrimary
-                    }
-                    StyledText {
-                        text: "Model display name"
-                        color: Appearance.colors.colSubtext
-                        font.pixelSize: Appearance.font.pixelSize.smaller
-                    }
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 1
-                        Layout.minimumWidth: 80
-                        implicitWidth: 120
-                        implicitHeight: 34
-                        radius: 10
-                        color: Appearance.colors.colLayer1
-                        border.width: 1
-                        border.color: Qt.alpha(Appearance.colors.colPrimary, settingsModelAliasInput.activeFocus ? .8 : .3)
-                        StyledTextInput {
-                            id: settingsModelAliasInput
-                            objectName: "aquaSettingsModelAliasInput"
-                            property string placeholderText: AquaMind.rawModelDisplayName(AquaMind.model, "Custom display name...", true)
-                            anchors.fill: parent
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 10
-                            verticalAlignment: Text.AlignVCenter
-                            clip: true
-                            selectByMouse: true
-                            activeFocusOnTab: true
-                            maximumLength: 80
-                            text: settingsModelAliasRow.currentSavedAlias
-                            onAccepted: {
-                                AquaMind.setModelAlias(AquaMind.model, text);
-                                root.modelAliasExpanded = false;
-                            }
-                        }
-                        StyledText {
-                            anchors.fill: settingsModelAliasInput
-                            verticalAlignment: Text.AlignVCenter
-                            visible: settingsModelAliasInput.text.length === 0
-                            elide: Text.ElideRight
-                            text: settingsModelAliasInput.placeholderText
-                            color: Appearance.colors.colSubtext
-                            font.pixelSize: Appearance.font.pixelSize.smaller
-                        }
-                    }
-                    RippleButton {
-                        id: settingsModelAliasSaveBtn
-                        objectName: "aquaSettingsModelAliasSave"
-                        Layout.fillWidth: false
-                        Layout.preferredWidth: 58
-                        Layout.preferredHeight: 32
-                        implicitWidth: 58
-                        implicitHeight: 32
-                        buttonRadius: 9
-                        colBackground: SettingsMaterialPreset.pillSelectedColor
-                        colBackgroundHover: SettingsMaterialPreset.pillSelectedHoverColor
-                        onClicked: {
-                            AquaMind.setModelAlias(AquaMind.model, settingsModelAliasInput.text);
-                            root.modelAliasExpanded = false;
-                        }
-                        contentItem: Item {
-                            anchors.fill: parent
-                            StyledText {
-                                anchors.centerIn: parent
-                                text: "Save"
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
-                                font.pixelSize: Appearance.font.pixelSize.smaller
-                                font.weight: Font.DemiBold
-                                color: SettingsMaterialPreset.pillSelectedTextColor
-                            }
-                        }
-                    }
-                    CompactIconButton {
-                        id: settingsModelAliasResetBtn
-                        objectName: "aquaSettingsModelAliasReset"
-                        visible: settingsModelAliasRow.currentSavedAlias.length > 0 || settingsModelAliasInput.text.trim().length > 0
-                        iconName: "restart_alt"
-                        tooltipText: "Reset to original model name"
-                        onClicked: {
-                            settingsModelAliasInput.text = "";
-                            AquaMind.setModelAlias(AquaMind.model, "");
                         }
                     }
                 }
@@ -3027,6 +2897,7 @@ ContentPage {
                         implicitHeight: 32
                         implicitWidth: width
                         buttonRadius: 10
+                        enabled: !AquaMind.mcpCheckingUpdates
                         colBackground: SettingsMaterialPreset.controlSurface
                         colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
                         onClicked: AquaMind.checkMcpUpdates()
@@ -3050,7 +2921,7 @@ ContentPage {
                                 StyledText {
                                     anchors.verticalCenter: parent.verticalCenter
                                     verticalAlignment: Text.AlignVCenter
-                                    text: root.embedded ? "Updates" : "Check Updates"
+                                    text: AquaMind.mcpCheckingUpdates ? "Checking..." : (root.embedded ? "Updates" : "Check Updates")
                                     color: SettingsMaterialPreset.textColor
                                     font.pixelSize: Appearance.font.pixelSize.smallest
                                 }
@@ -3194,6 +3065,13 @@ ContentPage {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
                             }
+                            CompactIconButton {
+                                objectName: "aquaScanSkillProposalsButton"
+                                iconName: "auto_fix_high"
+                                tooltipText: "Scan recent workflow reflections for new or refined skill proposals"
+                                enabled: AquaMind.agentToolsEnabled && !AquaMind.busy
+                                onClicked: AquaMind.scanSkillProposals()
+                            }
                             CompactToggle {
                                 objectName: "aquaAgentSkillsToggle"
                                 Layout.fillWidth: false
@@ -3204,6 +3082,124 @@ ContentPage {
                                 enabled: AquaMind.agentToolsEnabled
                                 checked: AquaMind.agentSkillsEnabled
                                 onToggledByUser: checked => AquaMind.agentSkillsEnabled = checked
+                            }
+                        }
+
+                        StyledText {
+                            visible: AquaMind.skillProposalNotice.length > 0
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: AquaMind.skillProposalNotice
+                            font.pixelSize: Appearance.font.pixelSize.smaller
+                            color: Appearance.colors.colSubtext
+                        }
+
+                        Rectangle {
+                            id: skillProposalsSection
+                            objectName: "aquaSkillProposalsSection"
+                            visible: Array.isArray(AquaMind.skillProposals) && AquaMind.skillProposals.length > 0
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            Layout.minimumWidth: 0
+                            implicitHeight: skillProposalsCol.implicitHeight + 16
+                            radius: 10
+                            color: Appearance.colors.colLayer2
+                            border.width: 1
+                            border.color: Qt.alpha(Appearance.colors.colPrimary, 0.35)
+
+                            ColumnLayout {
+                                id: skillProposalsCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: 8
+                                spacing: 6
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+                                    MaterialSymbol {
+                                        text: "auto_fix_high"
+                                        iconSize: 16
+                                        color: Appearance.colors.colPrimary
+                                    }
+                                    StyledText {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        elide: Text.ElideRight
+                                        text: "Pending Skill Proposals (" + String(Array.isArray(AquaMind.skillProposals) ? AquaMind.skillProposals.length : 0) + ")"
+                                        font.weight: Font.DemiBold
+                                        font.pixelSize: Appearance.font.pixelSize.smaller
+                                    }
+                                }
+
+                                Repeater {
+                                    model: Array.isArray(AquaMind.skillProposals) ? AquaMind.skillProposals.slice(0, 6) : []
+                                    RowLayout {
+                                        required property var modelData
+                                        required property int index
+                                        objectName: "aquaSkillProposalRow-" + String(modelData?.id ?? index)
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: 6
+
+                                        Rectangle {
+                                            Layout.preferredHeight: 20
+                                            Layout.preferredWidth: propModeTxt.implicitWidth + 10
+                                            radius: 6
+                                            color: Qt.alpha(Appearance.colors.colPrimary, 0.16)
+                                            StyledText {
+                                                id: propModeTxt
+                                                anchors.centerIn: parent
+                                                text: String(modelData?.mode ?? "create") === "patch" ? "Refine" : "New"
+                                                font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                                                font.weight: Font.DemiBold
+                                                color: Appearance.colors.colPrimary
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            spacing: 1
+                                            StyledText {
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                elide: Text.ElideRight
+                                                textFormat: Text.PlainText
+                                                text: String(modelData?.skillName ?? "") + " (" + String(modelData?.occurrences ?? 1) + "x)"
+                                                font.weight: Font.DemiBold
+                                                font.pixelSize: Appearance.font.pixelSize.smaller
+                                            }
+                                            StyledText {
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                elide: Text.ElideRight
+                                                textFormat: Text.PlainText
+                                                text: String(modelData?.workflowSignature || modelData?.description || "")
+                                                font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                                                color: Appearance.colors.colSubtext
+                                            }
+                                        }
+
+                                        CompactIconButton {
+                                            objectName: "aquaApproveSkillProposal-" + String(modelData?.id ?? index)
+                                            iconName: "check"
+                                            tooltipText: "Approve & install verified skill"
+                                            enabled: !AquaMind.busy
+                                            onClicked: AquaMind.approveSkillProposal(String(modelData?.id ?? ""))
+                                        }
+                                        CompactIconButton {
+                                            objectName: "aquaDismissSkillProposal-" + String(modelData?.id ?? index)
+                                            iconName: "close"
+                                            tooltipText: "Dismiss skill proposal"
+                                            enabled: !AquaMind.busy
+                                            onClicked: AquaMind.dismissSkillProposal(String(modelData?.id ?? ""))
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -3580,7 +3576,9 @@ ContentPage {
                                                 RippleButton {
                                                     id: mcpUpdateBtn
                                                     objectName: "aquaMcpUpdate-" + mcpCard.serverName
+                                                    readonly property bool isUpdating: AquaMind.isMcpServerUpdating(mcpCard.serverName)
                                                     visible: mcpCard.hasUpdate
+                                                    enabled: !isUpdating
                                                     Layout.preferredHeight: 24
                                                     Layout.preferredWidth: mcpUpdateBtnRow.implicitWidth + 12
                                                     implicitHeight: 24
@@ -3609,7 +3607,7 @@ ContentPage {
                                                             StyledText {
                                                                 anchors.verticalCenter: parent.verticalCenter
                                                                 verticalAlignment: Text.AlignVCenter
-                                                                text: "Update"
+                                                                text: mcpUpdateBtn.isUpdating ? "Updating..." : "Update"
                                                                 font.pixelSize: Appearance.font.pixelSize.smallest - 1
                                                                 font.weight: Font.DemiBold
                                                                 color: Appearance.colors.colOnPrimary
@@ -3740,76 +3738,132 @@ ContentPage {
                         anchors.margins: 10
                         spacing: 8
 
-                        RowLayout {
+                        GridLayout {
+                            id: ragHeaderGrid
                             Layout.fillWidth: true
                             Layout.preferredWidth: 1
                             Layout.minimumWidth: 0
-                            spacing: 8
-                            MaterialSymbol {
-                                text: "library_books"
-                                iconSize: 18
-                                color: Appearance.colors.colPrimary
-                            }
-                            StyledText {
-                                objectName: "aquaRagSectionHeader"
+                            columns: width >= 620 * Appearance.fontSizeScale ? 2 : 1
+                            columnSpacing: 10
+                            rowSpacing: 8
+
+                            RowLayout {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                elide: Text.ElideRight
-                                text: "RAG & State Storage"
-                                font.weight: Font.DemiBold
-                            }
-                            RippleButton {
-                                id: buildSemanticIdxBtn
-                                objectName: "aquaBuildSemanticIndexButton"
-                                Layout.preferredHeight: 28
-                                Layout.preferredWidth: semanticIdxRow.implicitWidth + 16
-                                implicitHeight: 28
-                                implicitWidth: Layout.preferredWidth
-                                buttonRadius: 9
-                                enabled: !AquaMind.semanticBackfillBusy && AquaMind.agentToolsEnabled
-                                colBackground: SettingsMaterialPreset.cardColor
-                                colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
-                                onClicked: AquaMind.triggerSemanticBackfill()
-                                StyledToolTip {
-                                    extraVisibleCondition: buildSemanticIdxBtn.hovered
-                                    text: "Generate local vector embeddings for vault notes"
+                                spacing: 8
+                                MaterialSymbol {
+                                    text: "library_books"
+                                    iconSize: 18
+                                    color: Appearance.colors.colPrimary
                                 }
-                                contentItem: Item {
-                                    implicitWidth: semanticIdxRow.implicitWidth
-                                    implicitHeight: semanticIdxRow.implicitHeight
-                                    Row {
-                                        id: semanticIdxRow
-                                        anchors.centerIn: parent
-                                        spacing: 4
-                                        MaterialSymbol {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: "auto_awesome"
-                                            iconSize: 14
-                                            color: Appearance.colors.colPrimary
-                                        }
-                                        StyledText {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            verticalAlignment: Text.AlignVCenter
-                                            text: AquaMind.semanticBackfillBusy ? "Indexing..." : "Build semantic index"
-                                            font.pixelSize: Appearance.font.pixelSize.smallest
-                                            color: Appearance.colors.colOnLayer2
+                                StyledText {
+                                    objectName: "aquaRagSectionHeader"
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    elide: Text.ElideRight
+                                    text: "RAG & State Storage"
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+
+                            Flow {
+                                id: ragHeaderControlsFlow
+                                Layout.fillWidth: ragHeaderGrid.columns === 1
+                                Layout.minimumWidth: 0
+                                Layout.alignment: ragHeaderGrid.columns > 1 ? (Qt.AlignRight | Qt.AlignVCenter) : Qt.AlignLeft
+                                spacing: 8
+
+                                RippleButton {
+                                    id: refreshRagBtn
+                                    objectName: "aquaRefreshRagButton"
+                                    height: 28
+                                    implicitHeight: 28
+                                    implicitWidth: refreshRagRow.implicitWidth + 16
+                                    width: ragHeaderControlsFlow.width > 0 ? Math.min(ragHeaderControlsFlow.width, implicitWidth) : implicitWidth
+                                    buttonRadius: 9
+                                    enabled: !AquaMind.ragRefreshBusy && AquaMind.agentToolsEnabled
+                                    colBackground: SettingsMaterialPreset.cardColor
+                                    colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                                    onClicked: AquaMind.refreshRagKnowledge()
+                                    StyledToolTip {
+                                        extraVisibleCondition: refreshRagBtn.hovered
+                                        text: "Sync canonical docs, personal machine context, and Nexus vault index"
+                                    }
+                                    contentItem: Item {
+                                        implicitWidth: refreshRagRow.implicitWidth
+                                        implicitHeight: refreshRagRow.implicitHeight
+                                        Row {
+                                            id: refreshRagRow
+                                            anchors.centerIn: parent
+                                            spacing: 4
+                                            MaterialSymbol {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "sync"
+                                                iconSize: 14
+                                                color: Appearance.colors.colPrimary
+                                            }
+                                            StyledText {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                                text: AquaMind.ragRefreshBusy ? "Refreshing..." : "Refresh RAG"
+                                                font.pixelSize: Appearance.font.pixelSize.smallest
+                                                color: Appearance.colors.colOnLayer2
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            CompactToggle {
-                                objectName: "aquaAgentDocRagToggle"
-                                Layout.fillWidth: false
-                                Layout.minimumWidth: 80
-                                buttonIcon: "library_books"
-                                text: "Docs RAG"
-                                tooltipText: "Retrieve grounded snippets with citations across Companion docs, AquaPocket files, and user RAG folders."
-                                enabled: AquaMind.agentToolsEnabled
-                                checked: AquaMind.agentDocRagEnabled
-                                onToggledByUser: checked => {
-                                    AquaMind.agentDocRagEnabled = checked;
-                                    if (checked)
-                                        AquaMind.evaluateToolRouting("How does Companion architecture work?", true);
+                                RippleButton {
+                                    id: buildSemanticIdxBtn
+                                    objectName: "aquaBuildSemanticIndexButton"
+                                    height: 28
+                                    implicitHeight: 28
+                                    implicitWidth: semanticIdxRow.implicitWidth + 16
+                                    width: ragHeaderControlsFlow.width > 0 ? Math.min(ragHeaderControlsFlow.width, implicitWidth) : implicitWidth
+                                    buttonRadius: 9
+                                    enabled: !AquaMind.semanticBackfillBusy && AquaMind.agentToolsEnabled
+                                    colBackground: SettingsMaterialPreset.cardColor
+                                    colBackgroundHover: SettingsMaterialPreset.controlSurfaceHover
+                                    onClicked: AquaMind.triggerSemanticBackfill()
+                                    StyledToolTip {
+                                        extraVisibleCondition: buildSemanticIdxBtn.hovered
+                                        text: "Generate local vector embeddings for vault notes"
+                                    }
+                                    contentItem: Item {
+                                        implicitWidth: semanticIdxRow.implicitWidth
+                                        implicitHeight: semanticIdxRow.implicitHeight
+                                        Row {
+                                            id: semanticIdxRow
+                                            anchors.centerIn: parent
+                                            spacing: 4
+                                            MaterialSymbol {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "auto_awesome"
+                                                iconSize: 14
+                                                color: Appearance.colors.colPrimary
+                                            }
+                                            StyledText {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                                text: AquaMind.semanticBackfillBusy ? "Indexing..." : "Build semantic index"
+                                                font.pixelSize: Appearance.font.pixelSize.smallest
+                                                color: Appearance.colors.colOnLayer2
+                                            }
+                                        }
+                                    }
+                                }
+                                CompactToggle {
+                                    objectName: "aquaAgentDocRagToggle"
+                                    width: ragHeaderControlsFlow.width > 0 ? Math.min(ragHeaderControlsFlow.width, Math.max(108, naturalWidth)) : Math.max(108, naturalWidth)
+                                    buttonIcon: "library_books"
+                                    text: "Docs RAG"
+                                    tooltipText: "Retrieve grounded snippets with citations across Companion docs, AquaPocket files, and user RAG folders."
+                                    enabled: AquaMind.agentToolsEnabled
+                                    checked: AquaMind.agentDocRagEnabled
+                                    onToggledByUser: checked => {
+                                        AquaMind.agentDocRagEnabled = checked;
+                                        if (checked)
+                                            AquaMind.evaluateToolRouting("How does Companion architecture work?", true);
+                                    }
                                 }
                             }
                         }
@@ -4319,6 +4373,168 @@ ContentPage {
                         }
                     }
                 }
+                    }
+                }
+
+                Rectangle {
+                    id: userProfileSection
+                    objectName: "aquaUserProfileSection"
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    Layout.minimumWidth: 0
+                    implicitHeight: userProfileCol.implicitHeight + 16
+                    radius: 12
+                    color: SettingsMaterialPreset.controlSurface
+                    border.width: 1
+                    border.color: SettingsMaterialPreset.controlBorderColor
+
+                    ColumnLayout {
+                        id: userProfileCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 8
+                        spacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            spacing: 8
+                            MaterialSymbol {
+                                text: "person_search"
+                                iconSize: 18
+                                color: Appearance.colors.colPrimary
+                            }
+                            StyledText {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideRight
+                                textFormat: Text.PlainText
+                                text: {
+                                    const confLen = Array.isArray(AquaMind.userProfileConfirmed) ? AquaMind.userProfileConfirmed.length : 0;
+                                    const pendLen = Array.isArray(AquaMind.userProfilePending) ? AquaMind.userProfilePending.length : 0;
+                                    return "User Profile (" + confLen + " confirmed" + (pendLen > 0 ? " · " + pendLen + " pending" : "") + ")";
+                                }
+                                font.weight: Font.DemiBold
+                            }
+                            CompactIconButton {
+                                objectName: "aquaRefreshUserProfileButton"
+                                iconName: "auto_awesome"
+                                tooltipText: "Scan memories & Nexus topics for user profile suggestions"
+                                enabled: AquaMind.memoryEnabled && !AquaMind.busy
+                                onClicked: AquaMind.refreshUserProfile(true)
+                            }
+                        }
+
+                        StyledText {
+                            visible: AquaMind.userProfileNotice.length > 0
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: AquaMind.userProfileNotice
+                            font.pixelSize: Appearance.font.pixelSize.smaller
+                            color: Appearance.colors.colSubtext
+                        }
+
+                        Flickable {
+                            id: userProfileFlickable
+                            visible: (Array.isArray(AquaMind.userProfilePending) && AquaMind.userProfilePending.length > 0) || (Array.isArray(AquaMind.userProfileConfirmed) && AquaMind.userProfileConfirmed.length > 0)
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            Layout.minimumWidth: 0
+                            readonly property real maxH: root.embedded ? 84 : 180
+                            implicitHeight: Math.min(userProfileListCol.implicitHeight, maxH)
+                            Layout.preferredHeight: implicitHeight
+                            Layout.maximumHeight: maxH
+                            contentWidth: width
+                            contentHeight: userProfileListCol.implicitHeight
+                            clip: true
+                            boundsBehavior: Flickable.StopAtBounds
+                            interactive: contentHeight > height + 1
+                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AlwaysOff; visible: false; width: 0 }
+                            ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AlwaysOff; visible: false; height: 0 }
+
+                            ColumnLayout {
+                                id: userProfileListCol
+                                width: userProfileFlickable.width
+                                spacing: 4
+
+                                Repeater {
+                                    model: Array.isArray(AquaMind.userProfilePending) ? AquaMind.userProfilePending : []
+                                    RowLayout {
+                                        required property var modelData
+                                        required property int index
+                                        objectName: "aquaPendingTrait-" + String(modelData?.id ?? index)
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: 6
+                                        Rectangle {
+                                            Layout.preferredHeight: 18
+                                            Layout.preferredWidth: pendCatTxt.implicitWidth + 8
+                                            radius: 5
+                                            color: Qt.alpha(Appearance.colors.colPrimary, 0.16)
+                                            StyledText {
+                                                id: pendCatTxt
+                                                anchors.centerIn: parent
+                                                text: "Pending · " + String(modelData?.category ?? "")
+                                                font.pixelSize: Appearance.font.pixelSize.smallest - 1
+                                                color: Appearance.colors.colPrimary
+                                            }
+                                        }
+                                        StyledText {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            elide: Text.ElideRight
+                                            textFormat: Text.PlainText
+                                            text: String(modelData?.value ?? "") + (modelData?.conflictsWith ? " (updates existing)" : "")
+                                            font.pixelSize: Appearance.font.pixelSize.smaller
+                                        }
+                                        CompactIconButton {
+                                            objectName: "aquaConfirmTrait-" + String(modelData?.id ?? index)
+                                            iconName: "check"
+                                            tooltipText: "Confirm trait into local prompt profile"
+                                            enabled: !AquaMind.busy
+                                            onClicked: AquaMind.confirmProfileTrait(String(modelData?.id ?? ""))
+                                        }
+                                        CompactIconButton {
+                                            objectName: "aquaRejectTrait-" + String(modelData?.id ?? index)
+                                            iconName: "close"
+                                            tooltipText: "Dismiss suggestion"
+                                            enabled: !AquaMind.busy
+                                            onClicked: AquaMind.rejectProfileTrait(String(modelData?.id ?? ""))
+                                        }
+                                    }
+                                }
+
+                                Repeater {
+                                    model: Array.isArray(AquaMind.userProfileConfirmed) ? AquaMind.userProfileConfirmed : []
+                                    RowLayout {
+                                        required property var modelData
+                                        required property int index
+                                        objectName: "aquaConfirmedTrait-" + String(modelData?.id ?? index)
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: 6
+                                        StyledText {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            elide: Text.ElideRight
+                                            textFormat: Text.PlainText
+                                            text: String(modelData?.category ?? "general") + " · " + String(modelData?.value ?? "")
+                                            font.pixelSize: Appearance.font.pixelSize.smaller
+                                        }
+                                        CompactIconButton {
+                                            objectName: "aquaDeleteTrait-" + String(modelData?.id ?? index)
+                                            iconName: "delete"
+                                            tooltipText: "Remove trait from profile"
+                                            enabled: !AquaMind.busy
+                                            onClicked: AquaMind.deleteProfileTrait(String(modelData?.id ?? ""))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                     }

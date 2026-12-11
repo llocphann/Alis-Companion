@@ -379,9 +379,14 @@ def _test_offscreen_qml_load(tmp_dir: Path) -> None:
 
     shell_dir = tmp_dir / "shell"
     shell_dir.mkdir(exist_ok=True)
-    for name in ("modules", "services", "scripts", "defaults", "translations", "assets", "sdata", "qmldir", "optional"):
+    for name in ("modules", "services", "scripts", "defaults", "translations", "assets", "sdata", "qmldir"):
         if (ALIS_ROOT / name).exists() and not (shell_dir / name).exists():
             (shell_dir / name).symlink_to(ALIS_ROOT / name)
+    opt_dir = shell_dir / "optional"
+    opt_dir.mkdir(exist_ok=True)
+    comp_opt_src = (ALIS_ROOT / "optional" / "alis-companion") if (ALIS_ROOT / "optional" / "alis-companion").exists() else ROOT
+    if not (opt_dir / "alis-companion").exists():
+        (opt_dir / "alis-companion").symlink_to(comp_opt_src)
     for src in ALIS_ROOT.glob("*.qml"):
         if src.name != "shell.qml" and not (shell_dir / src.name).exists():
             (shell_dir / src.name).symlink_to(src)
@@ -485,14 +490,25 @@ ShellRoot {
     (tmp_dir / "cfg_qml" / "alis" / "config.json").write_text(json.dumps(opts))
 
     with private_wayland(tmp_dir / "wl", isolate_xdg=False) as wl_env:
-        env = os.environ.copy()
+        if not wl_env:
+            print("SKIP: private Wayland session unavailable for QML check")
+            raise SystemExit(77)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("WAYLAND_DISPLAY", "DISPLAY", "QS_CONFIG_NAME", "QS_CONFIG_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH")
+        }
         for k in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "QT_QPA_PLATFORM"):
-            if wl_env and k in wl_env:
+            if k in wl_env:
                 env[k] = wl_env[k]
+        for sub in ("cfg_qml", "state_qml", "data_qml", "cache_qml"):
+            (tmp_dir / sub).mkdir(parents=True, exist_ok=True)
         env["QT_NO_XDG_DESKTOP_PORTAL"] = "1"
         env["NIRI_SOCKET"] = str(tmp_dir / "no-niri.sock")
         env["XDG_CONFIG_HOME"] = str(tmp_dir / "cfg_qml")
         env["XDG_STATE_HOME"] = str(tmp_dir / "state_qml")
+        env["XDG_DATA_HOME"] = str(tmp_dir / "data_qml")
+        env["XDG_CACHE_HOME"] = str(tmp_dir / "cache_qml")
         env["ALIS_COMPANION_SOURCE"] = str(ROOT)
         env["ALIS_GGUF_ROOTS"] = "[]"
 
@@ -520,8 +536,11 @@ def main() -> None:
         os.environ["ALIS_TEST_ISOLATED"] = "1"
         os.environ["XDG_STATE_HOME"] = str(tmp_dir / "state")
         os.environ["XDG_CONFIG_HOME"] = str(tmp_dir / "config")
+        os.environ["XDG_DATA_HOME"] = str(tmp_dir / "data")
+        os.environ["XDG_CACHE_HOME"] = str(tmp_dir / "cache")
         os.environ["XDG_RUNTIME_DIR"] = str(tmp_dir / "rt")
-        Path(os.environ["XDG_RUNTIME_DIR"]).mkdir(parents=True, exist_ok=True)
+        for sub in ("state", "config", "data", "cache", "rt"):
+            (tmp_dir / sub).mkdir(parents=True, exist_ok=True)
         os.environ["ALIS_THINKING_ROUTER_DISABLE_ML"] = "1"
         os.environ["ALIS_THINKING_ROUTER_DIR"] = str(tmp_dir / "router")
         os.environ["ALIS_THINKING_ROUTER_SOCK"] = str(tmp_dir / "rt" / "router.sock")
