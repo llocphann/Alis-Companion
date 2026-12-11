@@ -7,36 +7,32 @@
 
 Ambient 3D liquid companions (**Aqua**, **Octo**, **Finn**, **Moby**, **Raya**, and **Chomp**) and a local-first AI assistant for [**Alis**](https://github.com/llocphann/Alis) (`hostApi: 1`).
 
-## Highlights
-
-- **6-Cast & 6-Tier Wardrobe** — Switch across Aqua, Octo, Finn, Moby, Raya, and Chomp with Bubble-Integrated Thinking, 3D screen-door camera occlusion fade, and Common -> Mythic Wardrobe perks.
-- **Frameless Chat, Ambient Cloud & Pocket** — Non-overlapping remark cloud, inline Left Edgebar Pocket, and Journal Mood/Energy/Weight check-in chips.
-- **Standalone `/swarm` Workspace** — Multi-agent `Board | Members | Graph` right sidebar featuring a layered DAG topology graph, symmetric role chips, and consolidated kickoff briefs synced directly with the Chatbox composer.
-- **Unified Nexus Vault RAG** — Indexes `<vault>/90_System/99_RAG/` via external FTS5 SQLite (`nexus_rag.db`) with live Alis telemetry tools.
-- **Voice & Adaptive Reasoning** — Sound-reactive waveform capture, `en-US-AvaMultilingualNeural` streaming TTS, and mmBERT Auto Thinking Effort.
-
 ## Visual Showcase
 
-| Desktop Companion & Settings | Frameless Chatbox & Check-ins |
-| :---: | :---: |
-| ![Alis-Companion Desktop & Settings](assets/screenshots/companion-cast-thinking.png) | ![Alis-Companion Chatbox](assets/screenshots/companion-chat-swarm.png) |
-
-| Standalone `/swarm` · Board, Members & DAG Graph | |
-| :---: | :---: |
-| ![Alis-Companion Swarm DAG Graph](assets/screenshots/companion-swarm-graph.png) | |
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/companion-cast-thinking.png" alt="Alis-Companion Desktop & Settings" /></td>
+    <td width="50%"><img src="assets/screenshots/companion-chat-swarm.png" alt="Alis-Companion Chatbox & Check-ins" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="assets/screenshots/companion-swarm-graph.png" alt="Alis-Companion Swarm DAG Graph" /></td>
+  </tr>
+</table>
 
 ## Installation
 
 ```sh
-python3 scripts/install.py install
-python3 scripts/install.py uninstall
+make install
+make uninstall
 ```
 
-Configure **Companion** and **AI** inside **Alis Settings → Abyss & Bar**.
+Builds `alis-companiond` and stages the package via `scripts/install.py`. Apply changes with `alis ipc alisCompanion refresh` or by restarting `alis.service`, then configure **Companion** and **AI** inside **Alis Settings → Abyss & Bar**.
 
-## Documentation & Links
+## Documentation
 
-- [Documentation Index](docs/README.md) — runtime boundaries, Unified Nexus RAG storage layout, and context protocol reference
+- [Documentation Index](docs/README.md) — runtime architecture, `Alis Files` picker integration, Cloud/Local LLM routing, standalone `/swarm`, MCP registry & upgrades, Unified Nexus Vault RAG, security hardening, and Rust daemon internals
+- [Context Protocol v1](docs/ALIS_COMPANION_CONTEXT_PROTOCOL_V1.md) — opt-in host-to-companion behavioral signal contract (`AquaContextProtocol.js`)
+- [Scripts & Validation Reference](scripts/README.md) — isolated qualification suite (`validate.py`), installer, commit attribution checks, and authoring tools
 - [Alis-Companion GitHub Issues](https://github.com/llocphann/Alis-Companion/issues) — active bug reports and feature tracking
 - [Alis Core Shell](https://github.com/llocphann/Alis) — Wayland host shell (`dev` / `stable`)
 

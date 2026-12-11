@@ -1,8 +1,8 @@
 # Alis-Companion context protocol v1
 
-Status: **dormant receiving contract**, not a running host bridge. The implementation is [AquaContextProtocol.js](../modules/abyss/companion/AquaContextProtocol.js); its synthetic regression is [test-aqua-context-protocol.cjs](../scripts/test-aqua-context-protocol.cjs). Open work is tracked in [Alis-Companion GitHub Issues](https://github.com/llocphann/Alis-Companion/issues).
+Status: **opt-in receiving contract (`contextApiVersion: 1`)**, default-disabled until explicit user consent. The receiver library is [AquaContextProtocol.js](../modules/abyss/companion/AquaContextProtocol.js), imported by [AlisSession.qml](../AlisSession.qml); its regressions are [test-aqua-context-protocol.cjs](../scripts/test-aqua-context-protocol.cjs) and [test-aqua-context-runtime.py](../scripts/test-aqua-context-runtime.py). Open work is tracked in [Alis-Companion GitHub Issues](https://github.com/llocphann/Alis-Companion/issues).
 
-The receiver feeds the existing Behavior Director. It neither creates a second actor nor owns movement, presentation, input, a process or a timer. No production QML imports it. Alis must own permission, semantic reduction, peer authentication and transport before any live integration. The optional host/package API remains v1; this document versions a separate future event frame.
+The receiver feeds the existing Behavior Director (`modules/abyss/companion/AquaBehaviorDirector.js`), which `AlisSession.qml` observes and forwards to [AquaCoworkController.qml](../services/AquaCoworkController.qml) (`modules/abyss/companion/AquaLaptopProp.qml`). It neither creates a second actor nor owns movement, presentation, input, a process, or a timer. Alis owns permission, semantic reduction, peer verification, and transport (`host.contextSource` gated on `contextEnabled` plus `contextFocusEnabled` or `contextAiEnabled`). The optional host/package API remains v1; this document versions the bounded contextual event frame.
 
 ## Owner boundary
 
@@ -48,6 +48,6 @@ A connection expires after more than 15 seconds without an accepted frame. A fut
 
 Receipts contain only acceptance/reason and a bounded success eligibility boolean. Packet payloads are not logged or persisted. The actor's cast, shader, authored clips, portal policy, native process and AI provider remain owned by their existing components.
 
-## Integration still required
+## External transport & acceptance boundaries
 
-The contract does not supply a compositor monitor, coding-agent hook, permission UI, peer credential verification or a heartbeat source. These need an independently reviewed Alis integration and owned-host lifecycle/visibility tests. The laptop prop and contextual animation are not implemented by this protocol. Synthetic PASS cannot qualify desktop observation, user-visible animation, hardware cost or permission grant.
+In-process QML delivery from Alis (`host.contextSource` via `AlisSession.qml`) uses trusted owner assertion (`peerVerified`), reduced focus categories, and bounded cowork cues (`AquaCoworkController.qml` / `AquaLaptopProp.qml`) while keeping AI text output unable to drive the prop directly. Any future out-of-process Unix-socket bridge or external coding-agent hook still requires native peer credential verification, bounded byte framing before UTF-16 decoding, and an independently reviewed Alis host transport. Synthetic protocol/runtime PASS cannot replace real Niri/Quickshell visual, hardware-cost, and Owner acceptance.
